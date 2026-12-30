@@ -25,11 +25,12 @@ pub use pipeline::{
     VideoProcBind, VideoProcCtrl, VideoProcPath, default_dual_stream_pools,
     default_dual_stream_with_snapshot_pools, dual_stream_pools_for_sensor, raw_blk_cnt_for_sensor,
 };
-pub use ring::{MmapRingBuf, PackData};
+pub use ring::PackData;
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ring::MmapRingBuf;
     use nvt_hdal_sys::{
         H264_NALU_IDR, H264_NALU_PPS, H264_NALU_SPS, H265_NALU_IDR_W_RADL, H265_NALU_PPS,
         H265_NALU_SPS, H265_NALU_VPS, HD_CODEC_TYPE_H264, HD_CODEC_TYPE_H265, HD_DAL_VIDEOENC_BASE,

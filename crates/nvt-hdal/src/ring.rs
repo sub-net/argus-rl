@@ -85,7 +85,11 @@ impl<'a> PackData<'a> {
 }
 
 /// RAII wrapper around `hd_common_mem_mmap` / `hd_common_mem_munmap` for an encoder ring buffer.
-pub struct MmapRingBuf<B: HdalBackend> {
+///
+/// Crate-private (`pub(crate)`) so safe external callers can only read DMA slices through
+/// RAII-pinned guards (`BitstreamGuard::pack_data`, `AudioBitstreamGuard::data`) whose lifetimes
+/// guarantee the underlying kernel buffer stays pinned until `Drop`.
+pub(crate) struct MmapRingBuf<B: HdalBackend> {
     backend: Arc<B>,
     phy_base: u32,
     vir_base: *mut u8,
@@ -93,13 +97,14 @@ pub struct MmapRingBuf<B: HdalBackend> {
 }
 
 // SAFETY: The mapped DMA buffer is only read through shared `&self` slices while pinned
-// by a live `BitstreamGuard`; `vir_base` is unmapped exclusively on `Drop`.
+// by a live `BitstreamGuard` / `AudioBitstreamGuard` (or under `ctrl_lock` after `TRIG_SNAPSHOT`
+// + `flush_cache_range`); `vir_base` is unmapped exclusively on `Drop`.
 unsafe impl<B: HdalBackend> Send for MmapRingBuf<B> {}
 unsafe impl<B: HdalBackend> Sync for MmapRingBuf<B> {}
 
 impl<B: HdalBackend> MmapRingBuf<B> {
     /// Maps an encoder bitstream ring buffer described by `HdVideoencBufInfo`.
-    pub fn map(backend: Arc<B>, info: HdVideoencBufInfo) -> Result<Self> {
+    pub(crate) fn map(backend: Arc<B>, info: HdVideoencBufInfo) -> Result<Self> {
         if info.buf_size == 0 || (info.buf_size as usize) > (isize::MAX as usize) {
             return Err(HdalError::InvalidConfig(
                 "BUFINFO buf_size must be in 1..=isize::MAX",
@@ -124,22 +129,28 @@ impl<B: HdalBackend> MmapRingBuf<B> {
         })
     }
 
+    #[cfg(test)]
     #[inline]
-    pub fn phy_base(&self) -> u32 {
+    pub(crate) fn phy_base(&self) -> u32 {
         self.phy_base
     }
 
+    #[cfg(test)]
     #[inline]
-    pub fn size(&self) -> u32 {
+    pub(crate) fn size(&self) -> u32 {
         self.size
     }
 
     /// Resolves `(phy_addr, len)` inside the ring buffer into a zero-allocation `PackData` view.
     ///
+    /// Crate-private: callers MUST hold a live pinned buffer guard (`BitstreamGuard`,
+    /// `AudioBitstreamGuard`, or serialized `ReusableSnapshotSlot`) for the entire lifetime of
+    /// the returned `PackData` so hardware DMA cannot overwrite the slice while borrowed.
+    ///
     /// Rejects addresses before `phy_base`, offsets at or past `size`, and lengths larger than
     /// the ring buffer itself. Note: `05` §4 `[V]` confirms `kflow_videoenc` packs do not wrap
     /// past `phy_addr + buf_size`, while wrap handling here remains as a defensive guard.
-    pub fn slice(&self, phy_addr: u32, len: u32) -> Result<PackData<'_>> {
+    pub(crate) fn slice(&self, phy_addr: u32, len: u32) -> Result<PackData<'_>> {
         if len == 0 {
             return Ok(PackData::Contiguous(&[]));
         }
@@ -179,7 +190,7 @@ impl<B: HdalBackend> MmapRingBuf<B> {
     }
     /// Flushes/invalidates CPU cache for `(phy_addr, len)` inside this cacheable (`mem_type = 0`)
     /// ring buffer, splitting cleanly across any wrap boundary.
-    pub fn flush_cache_range(&self, phy_addr: u32, len: u32) -> Result<()> {
+    pub(crate) fn flush_cache_range(&self, phy_addr: u32, len: u32) -> Result<()> {
         if len == 0 {
             return Ok(());
         }

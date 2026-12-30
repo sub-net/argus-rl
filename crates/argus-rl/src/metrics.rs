@@ -17,6 +17,7 @@ pub struct StreamCounters {
     pub frames: AtomicU64,
     pub bytes: AtomicU64,
     pub idr: AtomicU64,
+    pub stalled: AtomicBool,
 }
 
 impl StreamCounters {
@@ -27,6 +28,17 @@ impl StreamCounters {
         if is_idr {
             self.idr.fetch_add(1, Ordering::Relaxed);
         }
+        self.stalled.store(false, Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub fn set_stalled(&self, stalled: bool) {
+        self.stalled.store(stalled, Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub fn is_stalled(&self) -> bool {
+        self.stalled.load(Ordering::Relaxed)
     }
 }
 
@@ -195,17 +207,39 @@ impl DaemonMetrics {
                 rtsp_clients,
             );
         } else {
-            let _ = write!(
-                out,
-                "{{\"status\":\"ok\",\"sensor\":\"{sensor}\",\"uptime_s\":{},\"main_frames\":{},\"sub_frames\":{},\"ir_mode\":\"{}\",\"ir_state\":\"{}\",\"motion_active\":{},\"rtsp_clients\":{}}}",
-                self.uptime_secs(),
-                self.main.frames.load(Ordering::Relaxed),
-                self.sub.frames.load(Ordering::Relaxed),
-                self.ir_mode().as_str(),
-                self.ir_state_str(),
-                self.motion_active(),
-                rtsp_clients,
-            );
+            let main_stalled = self.main.is_stalled();
+            let sub_stalled = self.sub.is_stalled();
+            let stall_label = match (main_stalled, sub_stalled) {
+                (true, true) => Some("main,sub"),
+                (true, false) => Some("main"),
+                (false, true) => Some("sub"),
+                (false, false) => None,
+            };
+            if let Some(stalled) = stall_label {
+                let _ = write!(
+                    out,
+                    "{{\"status\":\"degraded\",\"stalled_streams\":\"{stalled}\",\"sensor\":\"{sensor}\",\"uptime_s\":{},\"main_frames\":{},\"sub_frames\":{},\"ir_mode\":\"{}\",\"ir_state\":\"{}\",\"motion_active\":{},\"rtsp_clients\":{}}}",
+                    self.uptime_secs(),
+                    self.main.frames.load(Ordering::Relaxed),
+                    self.sub.frames.load(Ordering::Relaxed),
+                    self.ir_mode().as_str(),
+                    self.ir_state_str(),
+                    self.motion_active(),
+                    rtsp_clients,
+                );
+            } else {
+                let _ = write!(
+                    out,
+                    "{{\"status\":\"ok\",\"sensor\":\"{sensor}\",\"uptime_s\":{},\"main_frames\":{},\"sub_frames\":{},\"ir_mode\":\"{}\",\"ir_state\":\"{}\",\"motion_active\":{},\"rtsp_clients\":{}}}",
+                    self.uptime_secs(),
+                    self.main.frames.load(Ordering::Relaxed),
+                    self.sub.frames.load(Ordering::Relaxed),
+                    self.ir_mode().as_str(),
+                    self.ir_state_str(),
+                    self.motion_active(),
+                    rtsp_clients,
+                );
+            }
         }
         out
     }
@@ -257,6 +291,22 @@ impl DaemonMetrics {
         let _ = writeln!(out, "# TYPE argus_rl_idr_total counter");
         let _ = writeln!(out, "argus_rl_idr_total{{stream=\"main\"}} {main_idr}");
         let _ = writeln!(out, "argus_rl_idr_total{{stream=\"sub\"}} {sub_idr}");
+
+        let _ = writeln!(
+            out,
+            "# HELP argus_rl_stream_stalled Video encoder stream stall state (1 = stalled, 0 = healthy)."
+        );
+        let _ = writeln!(out, "# TYPE argus_rl_stream_stalled gauge");
+        let _ = writeln!(
+            out,
+            "argus_rl_stream_stalled{{stream=\"main\"}} {}",
+            u8::from(self.main.is_stalled())
+        );
+        let _ = writeln!(
+            out,
+            "argus_rl_stream_stalled{{stream=\"sub\"}} {}",
+            u8::from(self.sub.is_stalled())
+        );
 
         let _ = writeln!(
             out,
@@ -469,5 +519,22 @@ mod tests {
         assert!(prom.contains("argus_rl_motion_events_total 1\n"));
         assert!(prom.contains("argus_rl_uptime_seconds "));
         assert!(prom.contains("argus_rl_rss_bytes "));
+        assert!(prom.contains("argus_rl_stream_stalled{stream=\"main\"} 0\n"));
+        assert!(prom.contains("argus_rl_stream_stalled{stream=\"sub\"} 0\n"));
+
+        // Stream stall degrades `/healthz`, and receiving a frame auto-recovers to `"ok"`.
+        m.main.set_stalled(true);
+        let degraded = m.format_healthz_json(2);
+        assert!(degraded.contains("\"status\":\"degraded\""));
+        assert!(degraded.contains("\"stalled_streams\":\"main\""));
+        assert!(
+            m.format_prometheus(2, 5)
+                .contains("argus_rl_stream_stalled{stream=\"main\"} 1\n")
+        );
+
+        m.main.record_frame(1000, false);
+        let recovered = m.format_healthz_json(2);
+        assert!(recovered.contains("\"status\":\"ok\""));
+        assert!(!recovered.contains("stalled_streams"));
     }
 }

@@ -37,22 +37,21 @@ impl BasicAuth {
         if !scheme.eq_ignore_ascii_case("Basic") {
             return false;
         }
-        ct_eq(token.trim().as_bytes(), self.expected_token.as_bytes())
+        ct_eq(self.expected_token.as_bytes(), token.trim().as_bytes())
     }
 }
 
-/// Constant-time byte slice equality (avoids early-exit timing leaks).
+/// Constant-time byte slice equality whose loop count depends strictly on `expected.len()`.
+///
+/// Avoids both early-exit timing leaks and attacker-controlled loop amplification.
 #[inline(never)]
-pub fn ct_eq(a: &[u8], b: &[u8]) -> bool {
-    let len_diff = a.len() ^ b.len();
-    let max_len = a.len().max(b.len());
-    let mut diff: usize = len_diff;
-    for i in 0..max_len {
-        let x = a.get(i).copied().unwrap_or(0);
-        let y = b.get(i).copied().unwrap_or(0);
-        diff |= usize::from(x ^ y);
+pub fn ct_eq(expected: &[u8], provided: &[u8]) -> bool {
+    let mut diff = u8::from(expected.len() != provided.len());
+    for (i, &exp) in expected.iter().enumerate() {
+        let got = provided.get(i).copied().unwrap_or(0);
+        diff |= std::hint::black_box(exp ^ got);
     }
-    diff == 0
+    std::hint::black_box(diff) == 0
 }
 
 #[cfg(test)]
@@ -75,6 +74,9 @@ mod tests {
         assert!(ct_eq(b"abc", b"abc"));
         assert!(!ct_eq(b"abc", b"abd"));
         assert!(!ct_eq(b"abc", b"ab"));
+        assert!(!ct_eq(b"abc", b"abcd"));
+        assert!(!ct_eq(b"abc", b""));
+        assert!(!ct_eq(b"", b"a"));
         assert!(ct_eq(b"", b""));
     }
 }

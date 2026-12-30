@@ -203,7 +203,7 @@ struct ServerShared {
 }
 
 impl ServerShared {
-    fn try_acquire_conn(&self) -> Option<ConnSlotGuard<'_>> {
+    fn try_acquire_conn(self: &Arc<Self>) -> Option<ConnSlotGuard> {
         let mut cur = self.active_conns.load(Ordering::Relaxed);
         loop {
             if cur >= self.max_clients {
@@ -215,18 +215,22 @@ impl ServerShared {
                 Ordering::AcqRel,
                 Ordering::Relaxed,
             ) {
-                Ok(_) => return Some(ConnSlotGuard { shared: self }),
+                Ok(_) => {
+                    return Some(ConnSlotGuard {
+                        shared: Arc::clone(self),
+                    });
+                }
                 Err(actual) => cur = actual,
             }
         }
     }
 }
 
-struct ConnSlotGuard<'a> {
-    shared: &'a ServerShared,
+struct ConnSlotGuard {
+    shared: Arc<ServerShared>,
 }
 
-impl Drop for ConnSlotGuard<'_> {
+impl Drop for ConnSlotGuard {
     fn drop(&mut self) {
         self.shared.active_conns.fetch_sub(1, Ordering::AcqRel);
     }
@@ -281,15 +285,21 @@ impl RtspServer {
 
             match self.listener.accept() {
                 Ok((stream, _peer)) => {
+                    // Acquire connection slot BEFORE spawning a worker thread to prevent
+                    // thread-burst stack OOM DoS on low-RAM embedded targets (Grok H3).
+                    let Some(slot) = self.shared.try_acquire_conn() else {
+                        drop(stream);
+                        continue;
+                    };
                     let shared = Arc::clone(&self.shared);
                     match thread::Builder::new()
                         .name("rtsp-client".to_owned())
                         .stack_size(WORKER_STACK_BYTES)
-                        .spawn(move || handle_client(stream, shared))
+                        .spawn(move || handle_client(stream, shared, slot))
                     {
                         Ok(h) => workers.push(h),
                         Err(_) => {
-                            // Closure (and its owned `stream`) is dropped here, closing the socket.
+                            // Closure (and its owned `stream` + `slot`) is dropped here.
                         }
                     }
                 }
@@ -376,21 +386,31 @@ enum ReadReqResult {
 #[derive(Debug, Clone, Copy)]
 struct TrackSetup {
     rtp_channel: u8,
+    rtcp_channel: u8,
     ssrc: u32,
 }
 
-fn handle_client(stream: TcpStream, shared: Arc<ServerShared>) {
+#[inline]
+fn channels_overlap(rtp: u8, rtcp: u8, other: TrackSetup) -> bool {
+    rtp == other.rtp_channel
+        || rtp == other.rtcp_channel
+        || rtcp == other.rtp_channel
+        || rtcp == other.rtcp_channel
+}
+
+#[inline]
+fn session_header_matches(req: &RtspRequest, expected_sid: &str) -> bool {
+    match req.header("session") {
+        None => true,
+        Some(raw) => raw.split(';').next().unwrap_or("").trim() == expected_sid,
+    }
+}
+
+fn handle_client(stream: TcpStream, shared: Arc<ServerShared>, _slot: ConnSlotGuard) {
     let _ = stream.set_nonblocking(false);
     let _ = stream.set_nodelay(true);
     let _ = stream.set_read_timeout(Some(HANDSHAKE_READ_TIMEOUT));
     let _ = stream.set_write_timeout(Some(SOCKET_WRITE_TIMEOUT));
-
-    let Some(_slot) = shared.try_acquire_conn() else {
-        let mut s = stream;
-        let _ = write_simple_response(&mut s, 503, "Service Unavailable", "0", None, &[]);
-        let _ = s.shutdown(Shutdown::Both);
-        return;
-    };
 
     let Ok(read_stream) = stream.try_clone() else {
         let _ = stream.shutdown(Shutdown::Both);
@@ -407,8 +427,9 @@ fn handle_client(stream: TcpStream, shared: Arc<ServerShared>) {
     while !shared.shutdown.load(Ordering::Relaxed) {
         let req = match read_rtsp_request(&mut reader) {
             ReadReqResult::Request(r) => r,
-            ReadReqResult::Timeout => continue,
-            ReadReqResult::Eof => break,
+            // Close idle pre-PLAY connections on the first read timeout so slow/idle
+            // peers cannot pin worker slots indefinitely (Grok H3).
+            ReadReqResult::Timeout | ReadReqResult::Eof => break,
             ReadReqResult::BadRequest => {
                 if let Ok(mut w) = writer.lock() {
                     let _ = write_simple_response(&mut w, 400, "Bad Request", "0", None, &[]);
@@ -534,11 +555,11 @@ fn handle_client(stream: TcpStream, shared: Arc<ServerShared>) {
                     continue;
                 };
 
-                // Reject colliding interleaved RTP channels between video and audio.
+                // Reject colliding interleaved RTP or RTCP channels between video and audio (M4).
                 let channel_conflict = if is_audio {
-                    video_setup.is_some_and(|v| v.rtp_channel == ch_rtp)
+                    video_setup.is_some_and(|v| channels_overlap(ch_rtp, ch_rtcp, v))
                 } else {
-                    audio_setup.is_some_and(|a| a.rtp_channel == ch_rtp)
+                    audio_setup.is_some_and(|a| channels_overlap(ch_rtp, ch_rtcp, a))
                 };
                 if channel_conflict {
                     if let Ok(mut w) = writer.lock() {
@@ -563,6 +584,7 @@ fn handle_client(stream: TcpStream, shared: Arc<ServerShared>) {
                 let ssrc = shared.next_ssrc.fetch_add(1, Ordering::Relaxed);
                 let ts = TrackSetup {
                     rtp_channel: ch_rtp,
+                    rtcp_channel: ch_rtcp,
                     ssrc,
                 };
                 if is_audio {
@@ -613,6 +635,34 @@ fn handle_client(stream: TcpStream, shared: Arc<ServerShared>) {
                             Some(sid),
                             &[],
                         );
+                    }
+                    continue;
+                }
+                if !session_header_matches(&req, sid) {
+                    if let Ok(mut w) = writer.lock() {
+                        let _ = write_simple_response(
+                            &mut w,
+                            454,
+                            "Session Not Found",
+                            &cseq,
+                            None,
+                            &[],
+                        );
+                    }
+                    continue;
+                }
+                // Validate PLAY presentation URI matches the set-up session path (M5).
+                let (play_stream, play_track_id) = extract_stream_and_track_id(&req.uri);
+                let play_track_valid = match play_track_id {
+                    None => true,
+                    Some(0) => video_setup.is_some(),
+                    Some(1) => audio_setup.is_some(),
+                    Some(_) => false,
+                };
+                if play_stream != track.name() || !play_track_valid {
+                    if let Ok(mut w) = writer.lock() {
+                        let _ =
+                            write_simple_response(&mut w, 404, "Not Found", &cseq, Some(sid), &[]);
                     }
                     continue;
                 }
@@ -681,6 +731,87 @@ fn handle_client(stream: TcpStream, shared: Arc<ServerShared>) {
                 }
             }
             "TEARDOWN" => {
+                if let Some(ref sid) = session_id
+                    && !session_header_matches(&req, sid)
+                {
+                    if let Ok(mut w) = writer.lock() {
+                        let _ = write_simple_response(
+                            &mut w,
+                            454,
+                            "Session Not Found",
+                            &cseq,
+                            None,
+                            &[],
+                        );
+                    }
+                    continue;
+                }
+                if let Some(ref track) = setup_stream {
+                    let (td_stream, td_track_id) = extract_stream_and_track_id(&req.uri);
+                    if td_stream != track.name() {
+                        if let Ok(mut w) = writer.lock() {
+                            let _ = write_simple_response(
+                                &mut w,
+                                404,
+                                "Not Found",
+                                &cseq,
+                                session_id.as_deref(),
+                                &[],
+                            );
+                        }
+                        continue;
+                    }
+                    match td_track_id {
+                        Some(0) => {
+                            video_setup = None;
+                            if let Ok(mut w) = writer.lock() {
+                                let _ = write_simple_response(
+                                    &mut w,
+                                    200,
+                                    "OK",
+                                    &cseq,
+                                    session_id.as_deref(),
+                                    &[],
+                                );
+                            }
+                            if audio_setup.is_some() {
+                                continue;
+                            }
+                            break;
+                        }
+                        Some(1) => {
+                            audio_setup = None;
+                            if let Ok(mut w) = writer.lock() {
+                                let _ = write_simple_response(
+                                    &mut w,
+                                    200,
+                                    "OK",
+                                    &cseq,
+                                    session_id.as_deref(),
+                                    &[],
+                                );
+                            }
+                            if video_setup.is_some() {
+                                continue;
+                            }
+                            break;
+                        }
+                        Some(_) => {
+                            if let Ok(mut w) = writer.lock() {
+                                let _ = write_simple_response(
+                                    &mut w,
+                                    404,
+                                    "Not Found",
+                                    &cseq,
+                                    session_id.as_deref(),
+                                    &[],
+                                );
+                            }
+                            continue;
+                        }
+                        None => {}
+                    }
+                }
                 if let Ok(mut w) = writer.lock() {
                     let _ =
                         write_simple_response(&mut w, 200, "OK", &cseq, session_id.as_deref(), &[]);
@@ -722,7 +853,12 @@ fn run_playing_session(
     let _ = reader.get_ref().set_read_timeout(Some(PLAY_READ_TIMEOUT));
 
     let stop_client = Arc::new(AtomicBool::new(false));
+    let video_active = Arc::new(AtomicBool::new(video_setup.is_some()));
+    let audio_active = Arc::new(AtomicBool::new(audio_setup.is_some()));
     let reader_stop = Arc::clone(&stop_client);
+    let reader_video_active = Arc::clone(&video_active);
+    let reader_audio_active = Arc::clone(&audio_active);
+    let reader_stream_name = track.name().to_owned();
     let reader_shared = Arc::clone(shared);
     let reader_writer = Arc::clone(&writer);
     let reader_inbox = Arc::clone(sub.inbox());
@@ -753,6 +889,19 @@ fn run_playing_session(
                             }
                             continue;
                         }
+                        if req.method != "OPTIONS" && !session_header_matches(&req, &session_id) {
+                            if let Ok(mut w) = reader_writer.lock() {
+                                let _ = write_simple_response(
+                                    &mut w,
+                                    454,
+                                    "Session Not Found",
+                                    &cseq,
+                                    None,
+                                    &[],
+                                );
+                            }
+                            continue;
+                        }
                         match req.method.as_str() {
                             "GET_PARAMETER" | "OPTIONS" => {
                                 if let Ok(mut w) = reader_writer.lock()
@@ -770,24 +919,93 @@ fn run_playing_session(
                                 }
                             }
                             "TEARDOWN" => {
-                                if let Ok(mut w) = reader_writer.lock() {
-                                    let _ = write_simple_response(
-                                        &mut w,
-                                        200,
-                                        "OK",
-                                        &cseq,
-                                        Some(&session_id),
-                                        &[],
-                                    );
+                                let (td_stream, td_track_id) =
+                                    extract_stream_and_track_id(&req.uri);
+                                if td_stream != reader_stream_name {
+                                    if let Ok(mut w) = reader_writer.lock() {
+                                        let _ = write_simple_response(
+                                            &mut w,
+                                            404,
+                                            "Not Found",
+                                            &cseq,
+                                            Some(&session_id),
+                                            &[],
+                                        );
+                                    }
+                                    continue;
                                 }
-                                break;
+                                match td_track_id {
+                                    Some(0) => {
+                                        reader_video_active.store(false, Ordering::SeqCst);
+                                        if let Ok(mut w) = reader_writer.lock()
+                                            && write_simple_response(
+                                                &mut w,
+                                                200,
+                                                "OK",
+                                                &cseq,
+                                                Some(&session_id),
+                                                &[],
+                                            )
+                                            .is_err()
+                                        {
+                                            break;
+                                        }
+                                        if !reader_audio_active.load(Ordering::SeqCst) {
+                                            break;
+                                        }
+                                    }
+                                    Some(1) => {
+                                        reader_audio_active.store(false, Ordering::SeqCst);
+                                        if let Ok(mut w) = reader_writer.lock()
+                                            && write_simple_response(
+                                                &mut w,
+                                                200,
+                                                "OK",
+                                                &cseq,
+                                                Some(&session_id),
+                                                &[],
+                                            )
+                                            .is_err()
+                                        {
+                                            break;
+                                        }
+                                        if !reader_video_active.load(Ordering::SeqCst) {
+                                            break;
+                                        }
+                                    }
+                                    Some(_) => {
+                                        if let Ok(mut w) = reader_writer.lock() {
+                                            let _ = write_simple_response(
+                                                &mut w,
+                                                404,
+                                                "Not Found",
+                                                &cseq,
+                                                Some(&session_id),
+                                                &[],
+                                            );
+                                        }
+                                    }
+                                    None => {
+                                        if let Ok(mut w) = reader_writer.lock() {
+                                            let _ = write_simple_response(
+                                                &mut w,
+                                                200,
+                                                "OK",
+                                                &cseq,
+                                                Some(&session_id),
+                                                &[],
+                                            );
+                                        }
+                                        break;
+                                    }
+                                }
                             }
                             _ => {
                                 if let Ok(mut w) = reader_writer.lock() {
                                     let _ = write_simple_response(
                                         &mut w,
-                                        200,
-                                        "OK",
+                                        501,
+                                        "Not Implemented",
                                         &cseq,
                                         Some(&session_id),
                                         &[],
@@ -823,6 +1041,9 @@ fn run_playing_session(
     while !stop_client.load(Ordering::Relaxed) && !shared.shutdown.load(Ordering::Relaxed) {
         match sub.inbox().pop_wait(SENDER_WAIT_INTERVAL) {
             PopItem::Video(frame) => {
+                if !video_active.load(Ordering::Relaxed) {
+                    continue;
+                }
                 let Some(ref mut pkt) = video_pkt else {
                     continue;
                 };
@@ -849,6 +1070,9 @@ fn run_playing_session(
                 }
             }
             PopItem::Audio(frame) => {
+                if !audio_active.load(Ordering::Relaxed) {
+                    continue;
+                }
                 let Some(ref mut pkt) = audio_pkt else {
                     continue;
                 };
@@ -1112,9 +1336,12 @@ pub(crate) fn parse_tcp_transport(header: &str) -> Option<(u8, u8)> {
                     rtcp_ch = b.trim().parse().ok()?;
                 } else {
                     rtp_ch = v.parse().ok()?;
-                    rtcp_ch = rtp_ch.saturating_add(1);
+                    rtcp_ch = rtp_ch.checked_add(1)?;
                 }
             }
+        }
+        if rtp_ch == rtcp_ch {
+            return None;
         }
         return Some((rtp_ch, rtcp_ch));
     }

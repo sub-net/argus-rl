@@ -11,10 +11,10 @@ members = [
 ]
 
 [workspace.package]
-version = "0.4.1"
+version = "0.4.2"
 edition = "2024"
 authors = ["Sub-Net e.U. <office@sub-net.at>"]
-license-file = "LICENSE"
+license = "MIT"
 publish = false
 repository = "https://git.exil.es/Sub-Net-Public/argus-rl"
 

@@ -113,24 +113,27 @@ fn run_smoke_at(bin: &Path, args: &[&str]) -> Result<String, SmokeSpawnError> {
             }
         })?;
 
-    let mut stdout_pipe = child.stdout.take();
-    let mut stderr_pipe = child.stderr.take();
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
 
     let mut out_bytes = Vec::new();
     let mut err_bytes = Vec::new();
+    let mut out_truncated = false;
+    let mut err_truncated = false;
 
-    // Read stdout and stderr concurrently with strict 32 KiB per-stream caps (64 KiB total)
-    // so neither pipe can deadlock or OOM 75 MiB RAM.
-    let half_cap = (MAX_SMOKE_OUTPUT_BYTES / 2) as u64;
+    // Read stdout and stderr concurrently with strict 32 KiB per-stream capture caps
+    // (64 KiB total) while ALWAYS draining remaining bytes to EOF so a verbose child
+    // (> 32 KiB + OS pipe buffer) can never deadlock waiting on a full pipe.
+    let half_cap = MAX_SMOKE_OUTPUT_BYTES / 2;
     std::thread::scope(|s| {
         let t_out = s.spawn(|| {
-            if let Some(ref mut pipe) = stdout_pipe {
-                let _ = pipe.take(half_cap).read_to_end(&mut out_bytes);
+            if let Some(pipe) = stdout_pipe {
+                out_truncated = read_capped_and_drain(pipe, half_cap, &mut out_bytes);
             }
         });
         let t_err = s.spawn(|| {
-            if let Some(ref mut pipe) = stderr_pipe {
-                let _ = pipe.take(half_cap).read_to_end(&mut err_bytes);
+            if let Some(pipe) = stderr_pipe {
+                err_truncated = read_capped_and_drain(pipe, half_cap, &mut err_bytes);
             }
         });
         let _ = t_out.join();
@@ -142,13 +145,16 @@ fn run_smoke_at(bin: &Path, args: &[&str]) -> Result<String, SmokeSpawnError> {
         .map_err(|e| SmokeSpawnError::Other(format!("failed waiting on {}: {e}", bin.display())))?;
     let code = status.code().unwrap_or(-1);
 
-    let mut report = String::with_capacity(128 + out_bytes.len() + err_bytes.len());
+    let mut report = String::with_capacity(192 + out_bytes.len() + err_bytes.len());
     report.push_str(&format!("binary: {}\nexit_code: {code}\n", bin.display()));
     if !out_bytes.is_empty() {
         report.push_str("\n--- stdout ---\n");
         report.push_str(&String::from_utf8_lossy(&out_bytes));
         if !report.ends_with('\n') {
             report.push('\n');
+        }
+        if out_truncated {
+            report.push_str(&format!("[stdout truncated at {half_cap} bytes]\n"));
         }
     }
     if !err_bytes.is_empty() {
@@ -157,8 +163,37 @@ fn run_smoke_at(bin: &Path, args: &[&str]) -> Result<String, SmokeSpawnError> {
         if !report.ends_with('\n') {
             report.push('\n');
         }
+        if err_truncated {
+            report.push_str(&format!("[stderr truncated at {half_cap} bytes]\n"));
+        }
     }
     Ok(report)
+}
+
+/// Capture up to `cap` bytes into `dst`, then drain all remaining bytes to EOF
+/// into a stack buffer so child processes never block on a full OS pipe.
+fn read_capped_and_drain<R: Read>(mut reader: R, cap: usize, dst: &mut Vec<u8>) -> bool {
+    let mut buf = [0u8; 4096];
+    let mut truncated = false;
+    loop {
+        match reader.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                if dst.len() < cap {
+                    let take = n.min(cap - dst.len());
+                    dst.extend_from_slice(&buf[..take]);
+                    if take < n {
+                        truncated = true;
+                    }
+                } else {
+                    truncated = true;
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        }
+    }
+    truncated
 }
 
 #[cfg(test)]
@@ -203,5 +238,30 @@ mod tests {
         assert!(out.contains("staged-ok --frames 50"), "{out}");
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn verbose_child_over_128kib_drains_without_deadlock_and_caps_memory() {
+        // Emit 160 KiB to stdout AND 160 KiB to stderr (far exceeding both the
+        // 32 KiB capture cap and the 64 KiB Linux pipe buffer).
+        let out = run_smoke_at(
+            Path::new("/bin/sh"),
+            &[
+                "-c",
+                "dd if=/dev/zero bs=1024 count=160 2>/dev/null | tr '\\0' 'A'; \
+                 dd if=/dev/zero bs=1024 count=160 2>/dev/null | tr '\\0' 'B' >&2",
+            ],
+        )
+        .ok()
+        .unwrap();
+
+        assert!(out.contains("exit_code: 0"), "{out}");
+        assert!(out.contains("[stdout truncated at 32768 bytes]"));
+        assert!(out.contains("[stderr truncated at 32768 bytes]"));
+        assert!(
+            out.len() < MAX_SMOKE_OUTPUT_BYTES + 1024,
+            "captured report should stay bounded, got {} bytes",
+            out.len()
+        );
     }
 }

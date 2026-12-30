@@ -14,10 +14,13 @@
 # its normal signal loop (reboot/poweroff/shutdown).
 
 set -u
+trap 'exit 0' EXIT
 
 LOG_FILE="/mnt/tmp/argus-rl.log"
+LOG_MAX_BYTES=524288
 SD_MOUNT="/mnt/tmp/sd"
 PARA_ENV="/mnt/para/argus-rl.env"
+PARA_AUTH_ENV="/mnt/para/auth.env"
 
 # Universal fleet defaults: restore factory MAC from mtd7, run DHCP first via udhcpc,
 # and fall back to generic static CAM_IP (192.168.0.3) only if DHCP fails (never bricks).
@@ -103,8 +106,149 @@ apply_static_ip() {
     fi
 }
 
-# Atomically persist microSD auth.env to writable YAFFS2 flash (/mnt/para/argus-rl.env)
-# when missing or changed, using verified BusyBox applets only. Never logs file contents.
+# Rotate /mnt/tmp/argus-rl.log to .old when it reaches LOG_MAX_BYTES so the 20 MiB
+# tmpfs cannot fill up over long soaks. Uses verified ls + awk applets only.
+rotate_log_if_needed() {
+    [ -f "$LOG_FILE" ] || return 0
+    # shellcheck disable=SC2012 # LOG_FILE is a fixed path and BusyBox lacks stat
+    log_size="$(ls -ln "$LOG_FILE" 2>/dev/null | awk '{print $5}')"
+    case "$log_size" in
+        ''|*[!0-9]*) return 0 ;;
+    esac
+    if [ "$log_size" -ge "$LOG_MAX_BYTES" ]; then
+        mv -f "$LOG_FILE" "${LOG_FILE}.old" 2>/dev/null || : > "$LOG_FILE"
+    fi
+}
+
+# Decode a single/double/unquoted KEY=VALUE value without shell evaluation.
+# Never expands $VAR, $(...), or backticks; decodes POSIX '\'' inside single quotes
+# and \", \\, \$, \` inside double quotes.
+unquote_env_value() {
+    raw="$1"
+    cr="$(printf '\r')"
+    case "$raw" in
+        *"$cr") raw="${raw%"$cr"}" ;;
+    esac
+
+    case "$raw" in
+        \'*\')
+            inner="${raw#\'}"
+            inner="${inner%\'}"
+            sq_esc="'\\''"
+            out=""
+            while :; do
+                case "$inner" in
+                    *"$sq_esc"*)
+                        out="${out}${inner%%"$sq_esc"*}'"
+                        inner="${inner#*"$sq_esc"}"
+                        ;;
+                    *)
+                        out="${out}${inner}"
+                        break
+                        ;;
+                esac
+            done
+            UNQUOTED_VAL="$out"
+            ;;
+        \"*\")
+            inner="${raw#\"}"
+            inner="${inner%\"}"
+            out=""
+            while :; do
+                case "$inner" in
+                    *\\*)
+                        prefix="${inner%%\\*}"
+                        rest="${inner#*\\}"
+                        out="${out}${prefix}"
+                        case "$rest" in
+                            \"*) out="${out}\""; inner="${rest#\"}" ;;
+                            \\*) out="${out}\\"; inner="${rest#\\}" ;;
+                            \$*) out="${out}\$"; inner="${rest#\$}" ;;
+                            \`*) out="${out}\`"; inner="${rest#\`}" ;;
+                            '')  out="${out}\\"; inner="" ;;
+                            *)   out="${out}\\"; inner="$rest" ;;
+                        esac
+                        ;;
+                    *)
+                        out="${out}${inner}"
+                        break
+                        ;;
+                esac
+            done
+            UNQUOTED_VAL="$out"
+            ;;
+        *)
+            UNQUOTED_VAL="$raw"
+            ;;
+    esac
+}
+
+# Parse an optional KEY=VALUE env file safely without shell sourcing (`.`) or `eval`.
+# Only allowlisted configuration keys are accepted; values are never logged.
+load_env_file() {
+    env_file="$1"
+    [ -r "$env_file" ] || return 0
+    printf '[vg_boot] loading %s\n' "$env_file" >> "$LOG_FILE"
+    cr="$(printf '\r')"
+    tab="$(printf '\t')"
+    while IFS= read -r line || [ -n "$line" ]; do
+        case "$line" in
+            *"$cr") line="${line%"$cr"}" ;;
+        esac
+        while :; do
+            case "$line" in
+                ' '*|"$tab"*) line="${line#?}" ;;
+                *) break ;;
+            esac
+        done
+        case "$line" in
+            ''|'#'*) continue ;;
+        esac
+        case "$line" in
+            export' '*|export"$tab"*)
+                line="${line#export}"
+                while :; do
+                    case "$line" in
+                        ' '*|"$tab"*) line="${line#?}" ;;
+                        *) break ;;
+                    esac
+                done
+                ;;
+        esac
+        case "$line" in
+            *=*) ;;
+            *) continue ;;
+        esac
+        key="${line%%=*}"
+        raw_val="${line#*=}"
+        case "$key" in
+            CAM_IP|CAM_NETMASK|CAM_GW|CAM_MAC|CAM_DHCP|CAM_AUTH_USER|ARGUS_RL_USER|ARGUS_RL_PASS|CAM_NO_AUDIO|CAM_WATCHDOG|CAM_IR_MODE|CAM_IR_LED_PERCENT|CAM_USE_SD_BIN)
+                unquote_env_value "$raw_val"
+                case "$key" in
+                    CAM_IP)             CAM_IP="$UNQUOTED_VAL" ;;
+                    CAM_NETMASK)        CAM_NETMASK="$UNQUOTED_VAL" ;;
+                    CAM_GW)             CAM_GW="$UNQUOTED_VAL" ;;
+                    CAM_MAC)            CAM_MAC="$UNQUOTED_VAL" ;;
+                    CAM_DHCP)           CAM_DHCP="$UNQUOTED_VAL" ;;
+                    CAM_AUTH_USER)      CAM_AUTH_USER="$UNQUOTED_VAL" ;;
+                    ARGUS_RL_USER)      ARGUS_RL_USER="$UNQUOTED_VAL" ;;
+                    ARGUS_RL_PASS)      ARGUS_RL_PASS="$UNQUOTED_VAL" ;;
+                    CAM_NO_AUDIO)       CAM_NO_AUDIO="$UNQUOTED_VAL" ;;
+                    CAM_WATCHDOG)       CAM_WATCHDOG="$UNQUOTED_VAL" ;;
+                    CAM_IR_MODE)        CAM_IR_MODE="$UNQUOTED_VAL" ;;
+                    CAM_IR_LED_PERCENT) CAM_IR_LED_PERCENT="$UNQUOTED_VAL" ;;
+                    CAM_USE_SD_BIN)     CAM_USE_SD_BIN="$UNQUOTED_VAL" ;;
+                esac
+                ;;
+            *)
+                ;;
+        esac
+    done < "$env_file"
+}
+
+# Atomically persist microSD auth.env to dedicated YAFFS2 flash (/mnt/para/auth.env)
+# so it never clobbers static network/runtime config in /mnt/para/argus-rl.env.
+# Uses verified BusyBox applets only. Never logs file contents.
 persist_sd_auth_env() {
     sd_auth="$1"
     if [ ! -r "$sd_auth" ] || [ ! -s "$sd_auth" ]; then
@@ -112,21 +256,29 @@ persist_sd_auth_env() {
     fi
     sd_md5="$(md5sum "$sd_auth" 2>/dev/null | awk '{print $1}')"
     para_md5=""
-    if [ -r "$PARA_ENV" ]; then
-        para_md5="$(md5sum "$PARA_ENV" 2>/dev/null | awk '{print $1}')"
+    if [ -r "$PARA_AUTH_ENV" ]; then
+        para_md5="$(md5sum "$PARA_AUTH_ENV" 2>/dev/null | awk '{print $1}')"
     fi
     if [ -z "$sd_md5" ] || [ "$sd_md5" = "$para_md5" ]; then
         return 0
     fi
-    tmp_env="${PARA_ENV}.tmp"
-    if cp "$sd_auth" "$tmp_env" && chmod 600 "$tmp_env" && mv -f "$tmp_env" "$PARA_ENV"; then
+    tmp_env="${PARA_AUTH_ENV}.tmp"
+    if ( umask 077 && cat "$sd_auth" > "$tmp_env" ) && chmod 600 "$tmp_env" && mv -f "$tmp_env" "$PARA_AUTH_ENV"; then
         sync
-        printf '[vg_boot] persisted auth.env to %s\n' "$PARA_ENV" >> "$LOG_FILE"
+        printf '[vg_boot] persisted auth.env to %s\n' "$PARA_AUTH_ENV" >> "$LOG_FILE"
     else
         rm -f "$tmp_env" 2>/dev/null || true
-        printf '[vg_boot] warning: failed to persist auth.env to %s\n' "$PARA_ENV" >> "$LOG_FILE"
+        printf '[vg_boot] warning: failed to persist auth.env to %s\n' "$PARA_AUTH_ENV" >> "$LOG_FILE"
     fi
 }
+
+# 0. Early-boot IR-cut safety: de-energize H-bridge GPIOs 34/35 (if exported) so a
+# warm reboot after a crash can never leave the IR-cut solenoid coil energized.
+for gpio_val in /sys/class/gpio/gpio34/value /sys/class/gpio/gpio35/value; do
+    if [ -w "$gpio_val" ]; then
+        printf '0\n' > "$gpio_val" 2>/dev/null || true
+    fi
+done
 
 # 1. Restore factory MAC from mtd7 (sp) and bring up loopback first.
 ifconfig lo 127.0.0.1 up >/dev/null 2>&1 || true
@@ -135,7 +287,8 @@ if [ -n "$FACTORY_MAC" ]; then
     apply_mac_if_valid "$FACTORY_MAC"
 fi
 
-# 2. Wait up to 5 s for async mmc_na51055 card enumeration, then mount FAT32 microSD read-only.
+# 2. Wait up to 5 s for async mmc_na51055 partition enumeration (/dev/mmcblk0p1),
+# falling back to whole-disk /dev/mmcblk0 only after the full poll window expires.
 SD_DEV=""
 i=0
 while [ "$i" -lt 5 ]; do
@@ -143,13 +296,12 @@ while [ "$i" -lt 5 ]; do
         SD_DEV="/dev/mmcblk0p1"
         break
     fi
-    if [ -b /dev/mmcblk0 ] && [ "$i" -ge 2 ]; then
-        SD_DEV="/dev/mmcblk0"
-        break
-    fi
     sleep 1
     i=$((i + 1))
 done
+if [ -z "$SD_DEV" ] && [ -b /dev/mmcblk0 ]; then
+    SD_DEV="/dev/mmcblk0"
+fi
 
 if [ -n "$SD_DEV" ]; then
     mkdir -p "$SD_MOUNT"
@@ -164,13 +316,10 @@ else
     ls -la /dev/mmc* >> "$LOG_FILE" 2>&1 || true
 fi
 
-# 3. Load baked-in /mnt/app/auth.env default first, then persisted flash env, then optional microSD overrides (never log contents).
-for env_file in /mnt/app/auth.env "$PARA_ENV" "$SD_MOUNT/argus-rl/net.env" "$SD_MOUNT/argus-rl/auth.env"; do
-    if [ -r "$env_file" ]; then
-        printf '[vg_boot] sourcing %s\n' "$env_file" >> "$LOG_FILE"
-        # shellcheck disable=SC1090 # runtime-provided optional override files on camera
-        . "$env_file"
-    fi
+# 3. Load baked-in /mnt/app/auth.env default first, then persisted network/runtime env,
+# then persisted auth env, then optional microSD overrides (allowlist parser; never logs contents).
+for env_file in /mnt/app/auth.env "$PARA_ENV" "$PARA_AUTH_ENV" "$SD_MOUNT/argus-rl/net.env" "$SD_MOUNT/argus-rl/auth.env"; do
+    load_env_file "$env_file"
 done
 
 # 4. Apply optional explicit MAC override before DHCP/static network configuration.
@@ -208,9 +357,13 @@ fi
 # 7. Background supervisor loop: runs flashed /mnt/app/argus-rl by default so OTA
 # upgrades are never shadowed by an older binary left on microSD. Set CAM_USE_SD_BIN=1
 # in net.env to explicitly override with the microSD binary (staged into /mnt/tmp RAM).
+# Redirects per-iteration so log rotation moves onto a fresh inode cleanly.
 (
+    trap - EXIT
     export ARGUS_RL_PASS
     while true; do
+        rotate_log_if_needed
+
         BIN="/mnt/app/argus-rl"
         if [ "$CAM_USE_SD_BIN" = "1" ] && [ -r "$SD_MOUNT/argus-rl/argus-rl" ]; then
             if cp "$SD_MOUNT/argus-rl/argus-rl" /mnt/tmp/argus-rl && chmod 755 /mnt/tmp/argus-rl; then
@@ -235,12 +388,13 @@ fi
             set -- "$@" --watchdog
         fi
 
-        printf '[vg_boot] starting %s\n' "$BIN"
-        "$@"
+        printf '[vg_boot] starting %s\n' "$BIN" >> "$LOG_FILE" 2>&1
+        "$@" >> "$LOG_FILE" 2>&1
         rc=$?
-        printf '[vg_boot] %s exited rc=%s; restarting in 2s\n' "$BIN" "$rc"
+        rotate_log_if_needed
+        printf '[vg_boot] %s exited rc=%s; restarting in 2s\n' "$BIN" "$rc" >> "$LOG_FILE" 2>&1
         sleep 2
     done
-) >> "$LOG_FILE" 2>&1 &
+) </dev/null >/dev/null 2>&1 &
 
 exit 0

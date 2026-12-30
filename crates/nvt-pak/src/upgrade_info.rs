@@ -4,7 +4,7 @@
 //! Strictly derived from `abi-spec/01-system.md` `[V]`.
 
 use crate::crc32::crc32_uninverted;
-use crate::format::PakError;
+use crate::format::{IPC_56064M8MP_PARTITIONS, PakError};
 
 /// `upgrade_info_t` header magic (`0x4255_5053`, `"SPUB"` little-endian). `[V]`
 pub const UPGRADE_INFO_MAGIC: u32 = 0x4255_5053;
@@ -91,6 +91,20 @@ impl UpgradeInfo {
             if e.addr >= MTD9_FLASH_BASE {
                 return Err(PakError::InvalidUpgradeInfo(
                     "entry target addr must be below mtd9 (0x02480000)",
+                ));
+            }
+            // Defense-in-depth (B3): require every staged flash target to match the
+            // authoritative IPC_56064M8MP partition table (`0x02cc..0x060f` in v1 .pak is
+            // outside the CRC32 domain and must never be trusted blindly).
+            let spec = IPC_56064M8MP_PARTITIONS
+                .iter()
+                .find(|p| p.name == e.name && p.flash_addr != 0xffff_ffff)
+                .ok_or(PakError::InvalidUpgradeInfo(
+                    "entry name is not a known IPC_56064M8MP flash partition",
+                ))?;
+            if e.addr != spec.flash_addr || e.partition_size != spec.partition_size {
+                return Err(PakError::InvalidUpgradeInfo(
+                    "entry addr/partition_size does not match authoritative IPC_56064M8MP partition table",
                 ));
             }
         }
@@ -269,6 +283,30 @@ mod tests {
         assert!(matches!(
             UpgradeInfo::from_bytes(&corrupt),
             Err(PakError::CrcMismatch { .. })
+        ));
+
+        // Tampered target flash addr or partition_size rejected against authoritative spec (B3)
+        assert!(matches!(
+            UpgradeInfo::new(vec![UpgradeInfoEntry {
+                name: "app".to_owned(),
+                size: 0x0010_0000,
+                start: MTD9_PAYLOAD_FLASH_BASE,
+                crc32: 0x1234_5678,
+                addr: 0x0008_0000, // forged uboot addr for "app"
+                partition_size: 0x00b0_0000,
+            }]),
+            Err(PakError::InvalidUpgradeInfo(_))
+        ));
+        assert!(matches!(
+            UpgradeInfo::new(vec![UpgradeInfoEntry {
+                name: "app".to_owned(),
+                size: 0x0010_0000,
+                start: MTD9_PAYLOAD_FLASH_BASE,
+                crc32: 0x1234_5678,
+                addr: 0x0148_0000,
+                partition_size: 0x00c0_0000, // forged partition_size
+            }]),
+            Err(PakError::InvalidUpgradeInfo(_))
         ));
     }
 }

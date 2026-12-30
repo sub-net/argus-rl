@@ -16,14 +16,14 @@ use nvt_hdal::sys::{
     HD_CODEC_TYPE_H264, HD_CODEC_TYPE_H265, HD_COMMON_MEM_DDR_ID_0, HD_H264E_CABAC_CODING,
     HD_H264E_LEVEL_3_1, HD_H264E_MAIN_PROFILE, HD_H265E_CABAC_CODING, HD_H265E_LEVEL_5_0,
     HD_H265E_MAIN_PROFILE, HD_RC_MODE_CBR, HD_VIDEO_PXLFMT_RAW12, HD_VIDEO_PXLFMT_YUV420,
-    HD_VIDEO_PXLFMT_YUV420_NVX2, HD_VIDEOCAP_0_CTRL, HD_VIDEOCAP_0_IN_0, HD_VIDEOCAP_0_OUT_0,
-    HD_VIDEOCAP_CTRL_FUNC_AE, HD_VIDEOCAP_CTRL_FUNC_AWB, HD_VIDEOCAP_SEN_MODE_AUTO,
-    HD_VIDEOENC_0_IN_0, HD_VIDEOENC_0_IN_1, HD_VIDEOENC_0_OUT_0, HD_VIDEOENC_0_OUT_1,
-    HD_VIDEOPROC_0_CTRL, HD_VIDEOPROC_0_IN_0, HD_VIDEOPROC_0_OUT_0, HD_VIDEOPROC_0_OUT_4,
-    HD_VIDEOPROC_CTRL_FUNC_3DNR, HD_VIDEOPROC_PIPE_RAWALL, HdDim, HdH26xEncRcCbr, HdVideocapCtrl,
-    HdVideocapDrvConfig, HdVideocapFuncConfig, HdVideocapIn, HdVideocapOut, HdVideoencIn,
-    HdVideoencOutH26x, HdVideoencPathConfig, HdVideoprocCtrl, HdVideoprocDevConfig,
-    HdVideoprocFuncConfigCtrl, HdVideoprocOut, hd_video_frc_ratio,
+    HD_VIDEOCAP_0_CTRL, HD_VIDEOCAP_0_IN_0, HD_VIDEOCAP_0_OUT_0, HD_VIDEOCAP_CTRL_FUNC_AE,
+    HD_VIDEOCAP_CTRL_FUNC_AWB, HD_VIDEOCAP_SEN_MODE_AUTO, HD_VIDEOENC_0_IN_0, HD_VIDEOENC_0_IN_1,
+    HD_VIDEOENC_0_OUT_0, HD_VIDEOENC_0_OUT_1, HD_VIDEOPROC_0_CTRL, HD_VIDEOPROC_0_IN_0,
+    HD_VIDEOPROC_0_OUT_0, HD_VIDEOPROC_0_OUT_4, HD_VIDEOPROC_CTRL_FUNC_3DNR,
+    HD_VIDEOPROC_PIPE_RAWALL, HdDim, HdH26xEncRcCbr, HdVideocapCtrl, HdVideocapDrvConfig,
+    HdVideocapFuncConfig, HdVideocapIn, HdVideocapOut, HdVideoencIn, HdVideoencOutH26x,
+    HdVideoencPathConfig, HdVideoprocCtrl, HdVideoprocDevConfig, HdVideoprocFuncConfigCtrl,
+    HdVideoprocOut, hd_video_frc_ratio,
 };
 use nvt_hdal::{
     HdalBackend, HdalContext, MemPools, StartedVideoEnc, VideoCap, VideoEnc, VideoProc,
@@ -205,7 +205,7 @@ where
         .map_err(|e| e.to_string())?;
 
     // -----------------------------------------------------------------------
-    // 4. Configure videoproc (main 4K NVX2 on OUT_4 + 3DNR ref, sub 640x360@7fps NV12 on OUT_0)
+    // 4. Configure videoproc (main 4K YUV420 on OUT_4 + 3DNR ref, sub 640x360@7fps NV12 on OUT_0)
     // -----------------------------------------------------------------------
     let proc_ctrl = proc
         .open_ctrl(HD_VIDEOPROC_0_CTRL)
@@ -247,7 +247,7 @@ where
                 w: MAIN_WIDTH,
                 h: MAIN_HEIGHT,
             },
-            pxlfmt: HD_VIDEO_PXLFMT_YUV420_NVX2,
+            pxlfmt: HD_VIDEO_PXLFMT_YUV420,
             dir: 0,
             frc: 0,
             depth: 0,
@@ -299,7 +299,7 @@ where
                 w: MAIN_WIDTH,
                 h: MAIN_HEIGHT,
             },
-            pxl_fmt: HD_VIDEO_PXLFMT_YUV420_NVX2,
+            pxl_fmt: HD_VIDEO_PXLFMT_YUV420,
             dir: 0,
             frc: hd_video_frc_ratio(1, 1),
         })

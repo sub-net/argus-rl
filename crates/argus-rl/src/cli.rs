@@ -85,6 +85,8 @@ pub struct CliArgs {
     pub recovery_on_hdal_error: bool,
     /// Target MTD device (or host test file) for streaming `POST /api/v1/ota/pak` staging.
     pub ota_mtd9_device: Option<PathBuf>,
+    /// Explicitly allow mutating/admin HTTP endpoints when Basic auth is disabled.
+    pub allow_unauthenticated_admin: bool,
     /// Run full daemon with `nvt-hdal`'s `MockBackend` and a temporary board sysfs directory.
     pub dry_run_mock: bool,
 }
@@ -108,6 +110,7 @@ impl Default for CliArgs {
             watchdog: false,
             recovery_on_hdal_error: false,
             ota_mtd9_device: None,
+            allow_unauthenticated_admin: false,
             dry_run_mock: false,
         }
     }
@@ -140,6 +143,7 @@ Options:
   --watchdog               Enable /dev/watchdog petting (magic-close on clean shutdown)
   --recovery-on-hdal-error Keep HTTP running in degraded recovery mode if HDAL init fails
   --ota-mtd9-device <PATH> Enable POST /api/v1/ota/pak staging to MTD device (e.g. /dev/mtd9)
+  --allow-unauthenticated-admin Allow admin/mutating HTTP endpoints when auth is unset
   --dry-run-mock           Run full daemon with MockBackend + temporary board sysfs
   -h, --help               Print this help message
   -V, --version            Print version information";
@@ -204,6 +208,10 @@ where
             args.recovery_on_hdal_error = true;
             continue;
         }
+        if s == "--allow-unauthenticated-admin" {
+            args.allow_unauthenticated_admin = true;
+            continue;
+        }
         if s == "--dry-run-mock" {
             args.dry_run_mock = true;
             continue;
@@ -224,6 +232,10 @@ where
                 return Err(format!("unknown argument: {other}"));
             }
         }
+    }
+
+    if args.dry_run_mock && args.ota_mtd9_device.is_some() {
+        return Err("--ota-mtd9-device cannot be combined with --dry-run-mock".to_owned());
     }
 
     Ok(ParseOutcome::Run(args))
@@ -368,7 +380,7 @@ mod tests {
                 "--watchdog",
                 "--recovery-on-hdal-error",
                 "--ota-mtd9-device=/dev/mtd9",
-                "--dry-run-mock",
+                "--allow-unauthenticated-admin",
             ],
             Some("env-user".to_owned()),
             Some("env-pass".to_owned()),
@@ -390,7 +402,17 @@ mod tests {
                 watchdog: true,
                 recovery_on_hdal_error: true,
                 ota_mtd9_device: Some(PathBuf::from("/dev/mtd9")),
+                allow_unauthenticated_admin: true,
+                dry_run_mock: false,
+            })
+        );
+
+        let mock_out = parse_args_with_env(["--dry-run-mock"], None, None).unwrap();
+        assert_eq!(
+            mock_out,
+            ParseOutcome::Run(CliArgs {
                 dry_run_mock: true,
+                ..CliArgs::default()
             })
         );
     }
@@ -406,6 +428,14 @@ mod tests {
         assert!(parse_args_with_env(["--ir-led-percent", "101"], None, None).is_err());
         assert!(parse_args_with_env(["--ir-led-percent", "-1"], None, None).is_err());
         assert!(parse_args_with_env(["--unknown"], None, None).is_err());
+        assert!(
+            parse_args_with_env(
+                ["--dry-run-mock", "--ota-mtd9-device=/dev/mtd9"],
+                None,
+                None
+            )
+            .is_err()
+        );
     }
 
     #[test]

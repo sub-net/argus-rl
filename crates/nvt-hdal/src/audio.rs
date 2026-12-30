@@ -466,11 +466,6 @@ impl<'a, B: HdalBackend> StartedAudioEnc<'a, B> {
         self.path.path_id
     }
 
-    #[inline]
-    pub fn ring_buf(&self) -> &MmapRingBuf<B> {
-        &self.ring
-    }
-
     /// Pulls the next encoded audio packet with zero heap allocations.
     ///
     /// Returns `Err(HdalError::TimedOut)` (`-15`) if `wait_ms >= 0` expires without a packet.

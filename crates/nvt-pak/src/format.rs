@@ -8,8 +8,8 @@ use std::io::{self, Read, Write};
 
 use crate::crc32::UninvertedCrc32;
 use crate::upgrade_info::{
-    MTD9_FLASH_BASE, MTD9_MAX_STAGING_BYTES, MTD9_PAYLOAD_OFFSET, UpgradeInfo, UpgradeInfoEntry,
-    align_up_4, align_up_peb,
+    MTD9_FLASH_BASE, MTD9_MAX_STAGING_BYTES, MTD9_PAYLOAD_OFFSET, NAND_PEB_SIZE, UpgradeInfo,
+    UpgradeInfoEntry, align_up_4, align_up_peb,
 };
 
 /// Standard v1 `.pak` magic (`0x3272_5913`, little-endian). `[V]`
@@ -71,11 +71,12 @@ const _: () = {
     assert!(PAK_HEADER_LEN == 1552);
 };
 
-/// Verified payload magic bytes (`abi-spec/01-system.md`).
+/// Verified payload magic bytes (`abi-spec/01-system.md` & `00-ipc-nt18-family-preliminary.md`).
 pub const MAGIC_FDT: [u8; 4] = [0xd0, 0x0d, 0xfe, 0xed];
 pub const MAGIC_BCL1: [u8; 4] = *b"BCL1";
 pub const MAGIC_UIMAGE: [u8; 4] = [0x27, 0x05, 0x19, 0x56];
 pub const MAGIC_UBI: [u8; 4] = *b"UBI#";
+pub const MAGIC_SQUASHFS: [u8; 4] = *b"hsqs";
 
 /// Named flash partition slots in the `IPC_56064M8MP` v1 `.pak` layout.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -229,6 +230,14 @@ pub enum PakError {
         size: u64,
         safe_max: u32,
     },
+    UnalignedUbiPayload {
+        name: String,
+        size: u64,
+    },
+    PartitionTableMismatch {
+        idx: usize,
+        field: &'static str,
+    },
     InvalidPayloadMagic {
         name: String,
         expected: &'static str,
@@ -314,6 +323,14 @@ impl fmt::Display for PakError {
             Self::AppExceedsSafeUbiLimit { size, safe_max } => write!(
                 f,
                 "app payload ({size} B) exceeds safe 83-PEB UBI limit ({safe_max} B / 0x{safe_max:x}, preserving 3 bad-block PEBs); pass allow_unsafe_app_size to override up to < 0x{APP_HARD_LIMIT_BYTES:x}"
+            ),
+            Self::UnalignedUbiPayload { name, size } => write!(
+                f,
+                "UBI partition {name:?} payload ({size} B) must be a multiple of 128 KiB SPI-NAND PEB size (0x{NAND_PEB_SIZE:x})"
+            ),
+            Self::PartitionTableMismatch { idx, field } => write!(
+                f,
+                "unauthenticated v1 .pak partition table slot {idx} field {field:?} does not match authoritative IPC_56064M8MP partition table"
             ),
             Self::InvalidPayloadMagic {
                 name,
@@ -448,20 +465,75 @@ impl PakHeader {
         Self::from_bytes(header_bytes)
     }
 
+    /// Validate every slot in the unauthenticated partition table (`0x02cc..0x060f`,
+    /// which is excluded from the v1 `.pak` CRC32 domain) against the authoritative
+    /// `IPC_56064M8MP_PARTITIONS` table.
+    pub fn validate_partition_table_against_spec(&self) -> Result<(), PakError> {
+        for (idx, (part, spec)) in self
+            .partitions
+            .iter()
+            .zip(IPC_56064M8MP_PARTITIONS.iter())
+            .enumerate()
+        {
+            if part.name != spec.name {
+                return Err(PakError::PartitionTableMismatch { idx, field: "name" });
+            }
+            if part.flash_addr != spec.flash_addr {
+                return Err(PakError::PartitionTableMismatch {
+                    idx,
+                    field: "flash_addr",
+                });
+            }
+            if part.mtd_dev != spec.mtd_dev {
+                return Err(PakError::PartitionTableMismatch {
+                    idx,
+                    field: "mtd_dev",
+                });
+            }
+            if part.dst_addr != spec.dst_addr {
+                return Err(PakError::PartitionTableMismatch {
+                    idx,
+                    field: "dst_addr",
+                });
+            }
+            if part.partition_size != spec.partition_size {
+                return Err(PakError::PartitionTableMismatch {
+                    idx,
+                    field: "partition_size",
+                });
+            }
+        }
+        Ok(())
+    }
+
+    /// Validate header metadata against an expected total `.pak` file length BEFORE
+    /// touching `/dev/mtd9`, enforcing the safe 83-PEB `app` ceiling (`0x00a6_0000`).
+    pub fn validate_for_total_len(
+        &self,
+        total_len: u64,
+    ) -> Result<Vec<ActiveSlotLayout>, PakError> {
+        self.validate_for_total_len_with_options(total_len, false)
+    }
+
     /// Validate header metadata against an expected total `.pak` file length BEFORE
     /// touching `/dev/mtd9`.
     ///
     /// Enforces:
     /// - `total_len > PAK_HEADER_LEN`
     /// - `board_id` is `0x40` (`IPC_56064M8MP`) or wildcard `0x01`
+    /// - Unauthenticated partition table (`0x02cc..0x060f`) matches authoritative
+    ///   `IPC_56064M8MP_PARTITIONS` verbatim
     /// - At least 1 active slot (`size > 0`)
     /// - Every unused slot (`size == 0`) has empty `image.name == ""` (critical U-Boot rule)
-    /// - Every active slot has matching `image.name == part.name`, strictly
-    ///   `0 < size < partition_size`, tightly concatenated sequential `start` offsets from
-    ///   `0x0610` summing to `total_len - 0x0610`, and total PEB-aligned size fitting in `mtd9`
-    pub fn validate_for_total_len(
+    /// - Every active slot has matching `image.name == spec.name`, strictly
+    ///   `0 < size < spec.partition_size`, 128 KiB PEB alignment for UBI (`app`/`rootfs`),
+    ///   `size <= APP_SAFE_MAX_BYTES` for `app` (unless `allow_unsafe_app_size`),
+    ///   tightly concatenated sequential `start` offsets from `0x0610` summing to
+    ///   `total_len - 0x0610`, and total PEB-aligned size fitting in `mtd9`
+    pub fn validate_for_total_len_with_options(
         &self,
         total_len: u64,
+        allow_unsafe_app_size: bool,
     ) -> Result<Vec<ActiveSlotLayout>, PakError> {
         if total_len < PAK_HEADER_LEN as u64 {
             return Err(PakError::TruncatedHeader {
@@ -477,19 +549,22 @@ impl PakHeader {
             });
         }
 
+        // Critical (B3): partition table `0x02cc..0x060f` is OUTSIDE the v1 `.pak` CRC32.
+        // Reject any tampered entry before computing layout or building `"SPUB"`.
+        self.validate_partition_table_against_spec()?;
+
         let mut active = Vec::new();
         let mut cursor = PAK_HEADER_LEN as u64;
         let mut mtd9_offset: u64 = u64::from(MTD9_PAYLOAD_OFFSET);
 
-        for idx in 0..NUM_SLOTS {
+        for (idx, spec) in IPC_56064M8MP_PARTITIONS.iter().enumerate() {
             let img = &self.images[idx];
-            let part = &self.partitions[idx];
 
             if img.size == 0 {
                 // Critical U-Boot gate (`01-system.md`): if an unused slot keeps a name matching
                 // `partition_table[idx].name`, `upgrade` stages it with `size = 0` and U-Boot
                 // aborts the entire flash!
-                if !img.name.is_empty() && img.name == part.name {
+                if !img.name.is_empty() && img.name == spec.name {
                     return Err(PakError::UnusedSlotHasName {
                         idx,
                         name: img.name.clone(),
@@ -498,19 +573,41 @@ impl PakHeader {
                 continue;
             }
 
-            if img.name != part.name {
+            if img.name != spec.name {
                 return Err(PakError::SlotNameMismatch {
                     idx,
                     image: img.name.clone(),
-                    part: part.name.clone(),
+                    part: spec.name.to_owned(),
+                });
+            }
+            if spec.flash_addr == 0xffff_ffff {
+                return Err(PakError::PartitionTableMismatch {
+                    idx,
+                    field: "flash_addr",
                 });
             }
             // U-Boot enforces strictly `0 < size < partition_size`.
-            if part.partition_size == 0 || img.size >= part.partition_size {
+            if spec.partition_size == 0 || img.size >= spec.partition_size {
                 return Err(PakError::PayloadTooLarge {
                     name: img.name.clone(),
                     size: u64::from(img.size),
-                    max: part.partition_size,
+                    max: spec.partition_size,
+                });
+            }
+            // Safe UBI bad-block reserve & 128 KiB PEB alignment gates (H4).
+            if matches!(spec.name, "app" | "rootfs") && !img.size.is_multiple_of(NAND_PEB_SIZE) {
+                return Err(PakError::UnalignedUbiPayload {
+                    name: img.name.clone(),
+                    size: u64::from(img.size),
+                });
+            }
+            if idx == PartitionSlot::App.index()
+                && !allow_unsafe_app_size
+                && img.size > APP_SAFE_MAX_BYTES
+            {
+                return Err(PakError::AppExceedsSafeUbiLimit {
+                    size: u64::from(img.size),
+                    safe_max: APP_SAFE_MAX_BYTES,
                 });
             }
             if u64::from(img.start) != cursor {
@@ -543,17 +640,19 @@ impl PakHeader {
                 });
             }
 
+            // Copy authoritative flash geometry from `IPC_56064M8MP_PARTITIONS`, never the
+            // unauthenticated header copy.
             active.push(ActiveSlotLayout {
                 index: idx,
-                name: img.name.clone(),
-                mtd_dev: part.mtd_dev.clone(),
+                name: spec.name.to_owned(),
+                mtd_dev: spec.mtd_dev.to_owned(),
                 pak_offset: img.start,
                 size: img.size,
                 aligned_size: aligned4,
                 peb_span,
                 mtd9_rel_offset: mtd9_offset as u32,
-                flash_addr: part.flash_addr,
-                partition_size: part.partition_size,
+                flash_addr: spec.flash_addr,
+                partition_size: spec.partition_size,
             });
 
             cursor = end;
@@ -685,6 +784,7 @@ pub enum PayloadFormat {
     Bcl1Uboot,
     LegacyUImage,
     Ubi,
+    SquashFs,
     Other,
 }
 
@@ -696,6 +796,7 @@ impl fmt::Display for PayloadFormat {
             Self::Bcl1Uboot => f.write_str("BCL1 U-Boot"),
             Self::LegacyUImage => f.write_str("uImage (0x27051956)"),
             Self::Ubi => f.write_str("UBI# v1"),
+            Self::SquashFs => f.write_str("SquashFS 4.0 (hsqs)"),
             Self::Other => f.write_str("raw"),
         }
     }
@@ -819,10 +920,20 @@ pub struct StreamingPakVerifier {
 
 impl StreamingPakVerifier {
     /// Construct a streaming verifier from the first `0x0610` (1,552) header bytes and
-    /// expected total `.pak` file length (`Content-Length`).
+    /// expected total `.pak` file length (`Content-Length`), enforcing the safe 83-PEB `app` ceiling.
     pub fn new(header_bytes: &[u8; PAK_HEADER_SIZE], total_len: u64) -> Result<Self, PakError> {
+        Self::new_with_options(header_bytes, total_len, false)
+    }
+
+    /// Construct a streaming verifier with explicit `allow_unsafe_app_size` override.
+    pub fn new_with_options(
+        header_bytes: &[u8; PAK_HEADER_SIZE],
+        total_len: u64,
+        allow_unsafe_app_size: bool,
+    ) -> Result<Self, PakError> {
         let header = PakHeader::parse(header_bytes)?;
-        let active = header.validate_for_total_len(total_len)?;
+        let active =
+            header.validate_for_total_len_with_options(total_len, allow_unsafe_app_size)?;
 
         let mut image_table_raw = [0u8; NUM_SLOTS * IMAGE_DESC_LEN];
         image_table_raw.copy_from_slice(&header_bytes[IMAGE_TABLE_OFFSET..PART_TABLE_OFFSET]);
@@ -1107,6 +1218,14 @@ impl PakBuilder {
                 max: spec.partition_size,
             });
         }
+        if matches!(slot, PartitionSlot::App | PartitionSlot::Rootfs)
+            && !(data.len() as u64).is_multiple_of(u64::from(NAND_PEB_SIZE))
+        {
+            return Err(PakError::UnalignedUbiPayload {
+                name: spec.name.to_owned(),
+                size: data.len() as u64,
+            });
+        }
         if slot == PartitionSlot::App
             && !self.allow_unsafe_app_size
             && data.len() as u64 > u64::from(APP_SAFE_MAX_BYTES)
@@ -1140,6 +1259,14 @@ impl PakBuilder {
                         name: spec.name.to_owned(),
                         size: bytes.len() as u64,
                         max: spec.partition_size,
+                    });
+                }
+                if matches!(spec.name, "app" | "rootfs")
+                    && !(bytes.len() as u64).is_multiple_of(u64::from(NAND_PEB_SIZE))
+                {
+                    return Err(PakError::UnalignedUbiPayload {
+                        name: spec.name.to_owned(),
+                        size: bytes.len() as u64,
                     });
                 }
                 if idx == PartitionSlot::App.index()
@@ -1225,90 +1352,49 @@ impl PakBuilder {
     }
 }
 
-/// Verify a v1 `.pak` byte slice completely (header, bounds, overlaps, payload magics, CRC32).
+/// Verify a v1 `.pak` byte slice completely (authoritative partition table, board ID,
+/// safe app ceiling, UBI PEB alignment, contiguous layout, mtd9 staging bounds, payload
+/// magics, and CRC32).
 pub fn verify_pak_bytes(data: &[u8]) -> Result<VerifiedPak, PakError> {
+    verify_pak_bytes_with_options(data, false)
+}
+
+/// Verify a v1 `.pak` byte slice with explicit `allow_unsafe_app_size` override.
+pub fn verify_pak_bytes_with_options(
+    data: &[u8],
+    allow_unsafe_app_size: bool,
+) -> Result<VerifiedPak, PakError> {
     let header = PakHeader::from_bytes(data)?;
     let file_len = data.len() as u64;
 
-    let mut active_ranges: Vec<(usize, u64, u64)> = Vec::new();
+    // Unified header/layout/partition-table/board-ID/staging verification (B3, H4, M10).
+    let active = header.validate_for_total_len_with_options(file_len, allow_unsafe_app_size)?;
+
+    let mut formats = [None; NUM_SLOTS];
+    for layout in &active {
+        let start = layout.pak_offset as usize;
+        let end = start + layout.size as usize;
+        formats[layout.index] = Some(validate_payload_magic(&layout.name, &data[start..end])?);
+    }
+
     let mut slots = Vec::with_capacity(NUM_SLOTS);
-
-    for idx in 0..NUM_SLOTS {
+    for (idx, spec) in IPC_56064M8MP_PARTITIONS.iter().enumerate() {
         let img = &header.images[idx];
-        let part = &header.partitions[idx];
-
-        let format = if img.size > 0 {
-            if img.name != part.name {
-                return Err(PakError::SlotNameMismatch {
-                    idx,
-                    image: img.name.clone(),
-                    part: part.name.clone(),
-                });
-            }
-            // U-Boot requires strictly `0 < size < partition_size`.
-            if part.partition_size == 0 || img.size >= part.partition_size {
-                return Err(PakError::PayloadTooLarge {
-                    name: img.name.clone(),
-                    size: u64::from(img.size),
-                    max: part.partition_size,
-                });
-            }
-            let start = u64::from(img.start);
-            let end = start
-                .checked_add(u64::from(img.size))
-                .ok_or(PakError::OutOfBounds {
-                    idx,
-                    name: img.name.clone(),
-                    start: img.start,
-                    size: img.size,
-                    file_len,
-                })?;
-            if start < PAK_HEADER_LEN as u64 || end > file_len {
-                return Err(PakError::OutOfBounds {
-                    idx,
-                    name: img.name.clone(),
-                    start: img.start,
-                    size: img.size,
-                    file_len,
-                });
-            }
-            active_ranges.push((idx, start, end));
-            let payload = &data[start as usize..end as usize];
-            Some(validate_payload_magic(&img.name, payload)?)
-        } else {
-            if !img.name.is_empty() && img.name == part.name {
-                return Err(PakError::UnusedSlotHasName {
-                    idx,
-                    name: img.name.clone(),
-                });
-            }
-            None
-        };
-
         slots.push(VerifiedSlot {
             index: idx,
             name: if img.size > 0 {
                 img.name.clone()
             } else {
-                part.name.clone()
+                spec.name.to_owned()
             },
-            mtd_dev: part.mtd_dev.clone(),
+            mtd_dev: spec.mtd_dev.to_owned(),
             version: img.version.clone(),
             start: img.start,
             size: img.size,
-            flash_addr: part.flash_addr,
-            partition_size: part.partition_size,
-            format,
+            flash_addr: spec.flash_addr,
+            partition_size: spec.partition_size,
+            format: formats[idx],
         });
-    }
-
-    active_ranges.sort_by_key(|&(_, start, _)| start);
-    for pair in active_ranges.windows(2) {
-        let (a_idx, _, a_end) = pair[0];
-        let (b_idx, b_start, _) = pair[1];
-        if a_end > b_start {
-            return Err(PakError::OverlappingRanges { a_idx, b_idx });
-        }
     }
 
     let mut crc = UninvertedCrc32::new();
@@ -1394,11 +1480,12 @@ mod tests {
 
     #[test]
     fn header_size_and_mtd5_only_unused_slot_starts_and_empty_names() {
+        let peb = NAND_PEB_SIZE as usize;
         let mut b = PakBuilder::new();
-        b.set_partition(PartitionSlot::App, fake_ubi(4096)).unwrap();
+        b.set_partition(PartitionSlot::App, fake_ubi(peb)).unwrap();
         let (bytes, hdr) = b.build_vec().unwrap();
 
-        assert_eq!(bytes.len(), PAK_HEADER_LEN + 4096);
+        assert_eq!(bytes.len(), PAK_HEADER_LEN + peb);
         assert_eq!(hdr.magic, PAK_MAGIC_STANDARD);
         assert_eq!(hdr.board_ver, BOARD_VER_IPC_56064M8MP);
         assert_eq!(hdr.board_id(), 0x40);
@@ -1406,8 +1493,8 @@ mod tests {
 
         // Verify `01-system.md` `[V]` exact `mtd5`-only layout:
         // slots 0..4: name="", start=0x0610, size=0
-        // slot 5:     name="app", start=0x0610, size=4096
-        // slots 6..10: name="", start=0x0610+4096 (EOF), size=0
+        // slot 5:     name="app", start=0x0610, size=128 KiB
+        // slots 6..10: name="", start=0x0610+128 KiB (EOF), size=0
         for (idx, img) in hdr.images.iter().enumerate() {
             if idx < PartitionSlot::App.index() {
                 assert_eq!(img.name, "");
@@ -1418,7 +1505,7 @@ mod tests {
                 assert_eq!(img.name, "app");
                 assert_eq!(img.version, DEFAULT_IMAGE_VERSION);
                 assert_eq!(img.start, PAK_HEADER_LEN as u32);
-                assert_eq!(img.size, 4096);
+                assert_eq!(img.size, NAND_PEB_SIZE);
             } else {
                 assert_eq!(img.name, "");
                 assert_eq!(img.version, "");
@@ -1435,17 +1522,17 @@ mod tests {
 
     #[test]
     fn round_trip_build_and_verify_app_only_and_multi_partition() {
+        let peb = NAND_PEB_SIZE as usize;
         let mut b1 = PakBuilder::new()
             .with_version("v2.0.0.1")
             .unwrap()
             .with_board_ver(0x0000_4002);
-        b1.set_partition(PartitionSlot::App, fake_ubi(16_384))
-            .unwrap();
+        b1.set_partition(PartitionSlot::App, fake_ubi(peb)).unwrap();
         let (pak1, _) = b1.build_vec().unwrap();
         let v1 = verify_pak_bytes(&pak1).unwrap();
         assert_eq!(v1.computed_crc32, v1.header.crc32);
         assert_eq!(v1.slots[5].format, Some(PayloadFormat::Ubi));
-        assert_eq!(v1.slots[5].size, 16_384);
+        assert_eq!(v1.slots[5].size, NAND_PEB_SIZE);
         assert_eq!(v1.slots[0].size, 0);
 
         let mut b2 = PakBuilder::new().with_magic(PAK_MAGIC_OFFLINE).unwrap();
@@ -1457,10 +1544,9 @@ mod tests {
             .unwrap();
         b2.set_partition(PartitionSlot::Kernel, fake_kernel(12_288))
             .unwrap();
-        b2.set_partition(PartitionSlot::Rootfs, fake_ubi(24_576))
+        b2.set_partition(PartitionSlot::Rootfs, fake_ubi(2 * peb))
             .unwrap();
-        b2.set_partition(PartitionSlot::App, fake_ubi(16_384))
-            .unwrap();
+        b2.set_partition(PartitionSlot::App, fake_ubi(peb)).unwrap();
         let (pak2, _) = b2.build_vec().unwrap();
         let v2 = verify_pak_bytes(&pak2).unwrap();
         assert_eq!(v2.header.magic, PAK_MAGIC_OFFLINE);
@@ -1474,10 +1560,11 @@ mod tests {
     }
 
     #[test]
-    fn detects_bit_flip_crc_failure_and_excludes_partition_table() {
+    fn detects_bit_flip_crc_failure_and_rejects_tampered_partition_table() {
+        let peb = NAND_PEB_SIZE as usize;
         let mut b = PakBuilder::new();
-        b.set_partition(PartitionSlot::App, fake_ubi(4096)).unwrap();
-        let (pak, _) = b.build_vec().unwrap();
+        b.set_partition(PartitionSlot::App, fake_ubi(peb)).unwrap();
+        let (pak, hdr) = b.build_vec().unwrap();
 
         let mut bad_payload = pak.clone();
         bad_payload[PAK_HEADER_LEN + 100] ^= 0x01;
@@ -1494,29 +1581,109 @@ mod tests {
             Err(PakError::CrcMismatch { .. })
         ));
 
-        let mut mod_part_tbl = pak;
-        let unused_part_off = PART_TABLE_OFFSET + 10 * PART_DESC_LEN;
-        mod_part_tbl[unused_part_off] = b'X';
-        assert!(verify_pak_bytes(&mod_part_tbl).is_ok());
+        // B3 critical security regression: `0x02cc..0x060f` is outside the v1 `.pak` CRC32
+        // domain, so tampering with `flash_addr` or `partition_size` leaves CRC32 valid —
+        // both `verify_pak_bytes` and `StreamingPakVerifier` MUST still reject it!
+        let mut tampered_addr = pak.clone();
+        let slot5_flash_addr_off = PART_TABLE_OFFSET + 5 * PART_DESC_LEN + 0x20;
+        tampered_addr[slot5_flash_addr_off..slot5_flash_addr_off + 4]
+            .copy_from_slice(&0x0008_0000u32.to_le_bytes()); // redirect mtd5 -> uboot!
+        // Confirm CRC32 itself is unchanged (proving partition table is outside CRC domain)
+        let mut check_crc = UninvertedCrc32::new();
+        check_crc.update(&tampered_addr[PAK_HEADER_LEN..]);
+        check_crc.update(&CRC_DOMAIN_WORD.to_le_bytes());
+        check_crc.update(&tampered_addr[IMAGE_TABLE_OFFSET..PART_TABLE_OFFSET]);
+        assert_eq!(check_crc.finalize(), hdr.crc32);
+
+        assert!(matches!(
+            verify_pak_bytes(&tampered_addr),
+            Err(PakError::PartitionTableMismatch {
+                idx: 5,
+                field: "flash_addr"
+            })
+        ));
+        let h_tampered: &[u8; PAK_HEADER_SIZE] =
+            tampered_addr[..PAK_HEADER_SIZE].try_into().unwrap();
+        assert!(matches!(
+            StreamingPakVerifier::new(h_tampered, tampered_addr.len() as u64),
+            Err(PakError::PartitionTableMismatch {
+                idx: 5,
+                field: "flash_addr"
+            })
+        ));
+
+        // Tampered `partition_size` on slot 5 is also rejected
+        let mut tampered_psize = pak.clone();
+        let slot5_psize_off = PART_TABLE_OFFSET + 5 * PART_DESC_LEN + 0x48;
+        tampered_psize[slot5_psize_off..slot5_psize_off + 4]
+            .copy_from_slice(&0x00f0_0000u32.to_le_bytes());
+        assert!(matches!(
+            verify_pak_bytes(&tampered_psize),
+            Err(PakError::PartitionTableMismatch {
+                idx: 5,
+                field: "partition_size"
+            })
+        ));
+
+        // Tampered `mtd_dev` on slot 5 is also rejected
+        let mut tampered_mtd = pak.clone();
+        let slot5_mtd_off = PART_TABLE_OFFSET + 5 * PART_DESC_LEN + 0x24;
+        tampered_mtd[slot5_mtd_off..slot5_mtd_off + 9].copy_from_slice(b"/dev/mtd2");
+        assert!(matches!(
+            verify_pak_bytes(&tampered_mtd),
+            Err(PakError::PartitionTableMismatch {
+                idx: 5,
+                field: "mtd_dev"
+            })
+        ));
+
+        // Invalid board_id rejected by unified `verify_pak_bytes` (M10)
+        let mut bad_board = pak;
+        bad_board[8..12].copy_from_slice(&0x0000_9902u32.to_le_bytes());
+        assert!(matches!(
+            verify_pak_bytes(&bad_board),
+            Err(PakError::InvalidBoardId { board_id: 0x99, .. })
+        ));
     }
 
     #[test]
-    fn rejects_safe_and_hard_app_size_limits_and_bad_magic() {
-        // Exceeds safe 83-PEB UBI ceiling (0x00a6_0000) by default
+    fn rejects_safe_and_hard_app_size_limits_peb_alignment_and_bad_magic() {
+        let peb = NAND_PEB_SIZE as usize;
+        // Unaligned UBI payload (not a multiple of 128 KiB PEB) rejected at build & verify (H4)
         let mut b = PakBuilder::new();
-        let over_safe = fake_ubi(APP_SAFE_MAX_BYTES as usize + 4);
+        assert!(matches!(
+            b.set_partition(PartitionSlot::App, fake_ubi(4096)),
+            Err(PakError::UnalignedUbiPayload { .. })
+        ));
+        assert!(matches!(
+            b.set_partition(PartitionSlot::Rootfs, fake_ubi(4096)),
+            Err(PakError::UnalignedUbiPayload { .. })
+        ));
+
+        // Exceeds safe 83-PEB UBI ceiling (0x00a6_0000) by default (84 PEBs = 0x00a8_0000)
+        let over_safe = fake_ubi(APP_SAFE_MAX_BYTES as usize + peb);
         assert!(matches!(
             b.set_partition(PartitionSlot::App, over_safe.clone()),
             Err(PakError::AppExceedsSafeUbiLimit { .. })
         ));
 
-        // Explicit opt-in allows between safe ceiling and hard `< 0x00b0_0000`
+        // Explicit opt-in allows between safe ceiling and hard `< 0x00b0_0000`,
+        // while default verifiers still reject > APP_SAFE_MAX_BYTES (H4)!
         let mut b_unsafe = PakBuilder::new().allow_unsafe_app_size(true);
-        assert!(
-            b_unsafe
-                .set_partition(PartitionSlot::App, over_safe)
-                .is_ok()
-        );
+        b_unsafe
+            .set_partition(PartitionSlot::App, over_safe)
+            .unwrap();
+        let (unsafe_pak, _) = b_unsafe.build_vec().unwrap();
+        assert!(matches!(
+            verify_pak_bytes(&unsafe_pak),
+            Err(PakError::AppExceedsSafeUbiLimit { .. })
+        ));
+        let h_unsafe: &[u8; PAK_HEADER_SIZE] = unsafe_pak[..PAK_HEADER_SIZE].try_into().unwrap();
+        assert!(matches!(
+            StreamingPakVerifier::new(h_unsafe, unsafe_pak.len() as u64),
+            Err(PakError::AppExceedsSafeUbiLimit { .. })
+        ));
+        assert!(verify_pak_bytes_with_options(&unsafe_pak, true).is_ok());
 
         // Equal to 0x00b0_0000 is ALWAYS rejected (U-Boot requires strictly `< partition_size`)
         let at_hard = fake_ubi(APP_HARD_LIMIT_BYTES as usize);
@@ -1527,7 +1694,7 @@ mod tests {
 
         // Bad UBI# magic on app
         assert!(matches!(
-            b.set_partition(PartitionSlot::App, vec![0xde, 0xad, 0xbe, 0xef, 0x00]),
+            b.set_partition(PartitionSlot::App, vec![0xde; peb]),
             Err(PakError::InvalidPayloadMagic { .. })
         ));
 
@@ -1542,8 +1709,9 @@ mod tests {
 
     #[test]
     fn streaming_verifier_handles_app_only_and_6part_and_upgrade_info() {
-        // 1. App-only .pak streamed in tiny 137-byte chunks
-        let app_payload = fake_ubi(8192);
+        let peb = NAND_PEB_SIZE as usize;
+        // 1. App-only .pak streamed in tiny 4093-byte chunks
+        let app_payload = fake_ubi(peb);
         let mut b1 = PakBuilder::new();
         b1.set_partition(PartitionSlot::App, app_payload.clone())
             .unwrap();
@@ -1551,7 +1719,7 @@ mod tests {
 
         let h1: &[u8; PAK_HEADER_SIZE] = pak1[..PAK_HEADER_SIZE].try_into().unwrap();
         let mut sv1 = StreamingPakVerifier::new(h1, pak1.len() as u64).unwrap();
-        for chunk in pak1[PAK_HEADER_SIZE..].chunks(137) {
+        for chunk in pak1[PAK_HEADER_SIZE..].chunks(4093) {
             sv1.feed(chunk).unwrap();
         }
         let res1 = sv1.finish().unwrap();
@@ -1574,7 +1742,7 @@ mod tests {
         assert_eq!(reparsed.entries[0].name, "app");
         assert_eq!(reparsed.entries[0].start, MTD9_PAYLOAD_FLASH_BASE);
 
-        // 2. Full 6-partition .pak streamed in arbitrary chunks (including unaligned length)
+        // 2. Full 6-partition .pak streamed in arbitrary chunks (including unaligned fdt length)
         let mut b6 = PakBuilder::new();
         b6.set_partition(PartitionSlot::Loader, vec![0x55; 1024])
             .unwrap();
@@ -1583,15 +1751,14 @@ mod tests {
             .unwrap();
         b6.set_partition(PartitionSlot::Kernel, fake_kernel(6144))
             .unwrap();
-        b6.set_partition(PartitionSlot::Rootfs, fake_ubi(8192))
+        b6.set_partition(PartitionSlot::Rootfs, fake_ubi(peb))
             .unwrap();
-        b6.set_partition(PartitionSlot::App, fake_ubi(4096))
-            .unwrap();
+        b6.set_partition(PartitionSlot::App, fake_ubi(peb)).unwrap();
         let (pak6, hdr6) = b6.build_vec().unwrap();
 
         let h6: &[u8; PAK_HEADER_SIZE] = pak6[..PAK_HEADER_SIZE].try_into().unwrap();
         let mut sv6 = StreamingPakVerifier::new(h6, pak6.len() as u64).unwrap();
-        for chunk in pak6[PAK_HEADER_SIZE..].chunks(251) {
+        for chunk in pak6[PAK_HEADER_SIZE..].chunks(4099) {
             sv6.feed(chunk).unwrap();
         }
         let res6 = sv6.finish().unwrap();
@@ -1606,8 +1773,9 @@ mod tests {
 
     #[test]
     fn streaming_verifier_detects_bit_flip_truncation_and_named_zero_slot() {
+        let peb = NAND_PEB_SIZE as usize;
         let mut b = PakBuilder::new();
-        b.set_partition(PartitionSlot::App, fake_ubi(4096)).unwrap();
+        b.set_partition(PartitionSlot::App, fake_ubi(peb)).unwrap();
         let (pak, _) = b.build_vec().unwrap();
 
         // Bit flip -> CrcMismatch on finish

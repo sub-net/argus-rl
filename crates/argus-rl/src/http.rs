@@ -20,7 +20,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use rtsp_server::BasicAuth;
 
@@ -28,7 +28,7 @@ use crate::cli::IrModeArg;
 use crate::ir_json::{IrUpdate, format_ir_status_json, parse_ir_update};
 use crate::metrics::{DaemonMetrics, escape_json_str};
 use crate::net::{bind_tcp_with_ipv6_fallback, configure_client_socket, poll_readable};
-use crate::ota::{OtaError, stage_ota_pak, validate_ota_content_length};
+use crate::ota::{OtaError, OtaOutcome, stage_ota_pak, validate_ota_content_length};
 
 /// `WWW-Authenticate` header value returned on `401 Unauthorized`.
 const WWW_AUTHENTICATE: &str = "Basic realm=\"argus-rl\"";
@@ -100,8 +100,22 @@ pub trait HttpHooks: Send + Sync + 'static {
     /// Run `hdal-smoke --frames 50` (invoked only in degraded recovery mode).
     fn run_smoke(&self) -> Result<String, String>;
 
-    /// Target `/dev/mtd9` device (or host test file) for `POST /api/v1/ota/pak`.
+    /// Target `/dev/mtd9` device for `POST /api/v1/ota/pak` (`None` disables OTA).
     fn ota_mtd9_path(&self) -> Option<&Path>;
+
+    /// Stream and stage a `.pak` payload to the configured OTA target.
+    ///
+    /// Production hooks always use the live MTD character-device sink (`stage_ota_pak`).
+    fn stage_ota(
+        &self,
+        content_length: u64,
+        reader: &mut dyn Read,
+    ) -> Result<OtaOutcome, OtaError> {
+        let Some(mtd9_path) = self.ota_mtd9_path() else {
+            return Err(OtaError::Internal("OTA staging disabled".to_owned()));
+        };
+        stage_ota_pak(mtd9_path, content_length, reader)
+    }
 
     /// Trigger graceful daemon shutdown followed by `sync()` + `reboot`.
     fn request_reboot(&self);
@@ -120,6 +134,7 @@ pub fn is_valid_jpeg(bytes: &[u8]) -> bool {
 struct ServerState<H: HttpHooks> {
     metrics: Arc<DaemonMetrics>,
     auth: Option<BasicAuth>,
+    allow_unauthenticated_admin: bool,
     hooks: Arc<H>,
     ota_in_progress: AtomicBool,
 }
@@ -159,19 +174,22 @@ impl WorkQueue {
     fn pop(&self) -> Option<TcpStream> {
         let mut q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
         loop {
-            if let Some(s) = q.pop_front() {
-                return Some(s);
-            }
             if self.closed.load(Ordering::Acquire) {
                 return None;
+            }
+            if let Some(s) = q.pop_front() {
+                return Some(s);
             }
             q = self.cvar.wait(q).unwrap_or_else(|e| e.into_inner());
         }
     }
 
     fn close(&self) {
-        let _q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+        let mut q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
         self.closed.store(true, Ordering::Release);
+        for stream in q.drain(..) {
+            let _ = stream.shutdown(Shutdown::Both);
+        }
         self.cvar.notify_all();
     }
 }
@@ -191,6 +209,7 @@ impl HttpServerHandle {
         bind_addr: SocketAddr,
         metrics: Arc<DaemonMetrics>,
         auth: Option<BasicAuth>,
+        allow_unauthenticated_admin: bool,
         hooks: Arc<H>,
         shutdown: Arc<AtomicBool>,
     ) -> io::Result<Self> {
@@ -200,6 +219,7 @@ impl HttpServerHandle {
         let state = Arc::new(ServerState {
             metrics,
             auth,
+            allow_unauthenticated_admin,
             hooks,
             ota_in_progress: AtomicBool::new(false),
         });
@@ -209,23 +229,43 @@ impl HttpServerHandle {
         for idx in 0..HTTP_WORKERS {
             let q = Arc::clone(&work_queue);
             let st = Arc::clone(&state);
-            let handle = thread::Builder::new()
+            match thread::Builder::new()
                 .name(format!("http-w{idx}"))
                 .stack_size(HTTP_THREAD_STACK_BYTES)
                 .spawn(move || {
                     while let Some(stream) = q.pop() {
                         handle_connection(stream, &st);
                     }
-                })?;
-            workers.push(handle);
+                }) {
+                Ok(handle) => workers.push(handle),
+                Err(err) => {
+                    shutdown.store(true, Ordering::SeqCst);
+                    work_queue.close();
+                    for w in workers {
+                        let _ = w.join();
+                    }
+                    return Err(err);
+                }
+            }
         }
 
         let accept_shutdown = Arc::clone(&shutdown);
         let accept_queue = Arc::clone(&work_queue);
-        let accept_thread = thread::Builder::new()
+        let accept_thread = match thread::Builder::new()
             .name("http-accept".to_owned())
             .stack_size(HTTP_THREAD_STACK_BYTES)
-            .spawn(move || accept_loop(listener, accept_shutdown, accept_queue))?;
+            .spawn(move || accept_loop(listener, accept_shutdown, accept_queue))
+        {
+            Ok(handle) => handle,
+            Err(err) => {
+                shutdown.store(true, Ordering::SeqCst);
+                work_queue.close();
+                for w in workers {
+                    let _ = w.join();
+                }
+                return Err(err);
+            }
+        };
 
         Ok(Self {
             local_addr,
@@ -243,10 +283,10 @@ impl HttpServerHandle {
     /// Signal stop (if not already set) and join the accept thread and all workers.
     pub fn stop_and_join(mut self) {
         self.shutdown.store(true, Ordering::SeqCst);
+        self.work_queue.close();
         if let Some(t) = self.accept_thread.take() {
             let _ = t.join();
         }
-        self.work_queue.close();
         for w in self.workers.drain(..) {
             let _ = w.join();
         }
@@ -368,22 +408,57 @@ fn handle_connection<H: HttpHooks>(mut stream: TcpStream, state: &ServerState<H>
 }
 
 fn read_http_head(stream: &mut TcpStream) -> Result<ParsedHead, ParseError> {
+    let deadline = Instant::now() + CLIENT_IO_TIMEOUT;
+    let res = read_http_head_with_deadline(stream, deadline, |s, rem| {
+        let _ = s.set_read_timeout(Some(rem));
+    });
+    // Restore standard client I/O timeout for any subsequent body reads.
+    let _ = stream.set_read_timeout(Some(CLIENT_IO_TIMEOUT));
+    res
+}
+
+fn read_http_head_with_deadline<R: Read>(
+    stream: &mut R,
+    deadline: Instant,
+    mut set_timeout: impl FnMut(&mut R, Duration),
+) -> Result<ParsedHead, ParseError> {
     let mut buf = Vec::with_capacity(1024);
     let mut tmp = [0u8; 1024];
 
     let header_end = loop {
         if let Some(pos) = find_crlf_crlf(&buf) {
+            if pos + 4 > MAX_HEADER_BYTES {
+                return Err(ParseError::HeaderTooLarge);
+            }
             break pos;
         }
         if buf.len() >= MAX_HEADER_BYTES {
             return Err(ParseError::HeaderTooLarge);
         }
+        // Enforce a total per-header wall-clock deadline so slowloris trickling
+        // (e.g. 1 byte every 4 s) cannot wedge HTTP worker threads indefinitely.
+        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+            return Err(ParseError::Closed);
+        };
+        if remaining.is_zero() {
+            return Err(ParseError::Closed);
+        }
+        set_timeout(stream, remaining);
+
         match stream.read(&mut tmp) {
             Ok(0) => return Err(ParseError::Closed),
             Ok(n) => {
-                let to_take = n.min(MAX_HEADER_BYTES - buf.len());
-                buf.extend_from_slice(&tmp[..to_take]);
-                if to_take < n && find_crlf_crlf(&buf).is_none() {
+                // Keep all `n` bytes (`buf.len()` stays <= MAX_HEADER_BYTES + 1024)
+                // so body bytes arriving in the same read past byte 8192 are never
+                // discarded when `\r\n\r\n` finishes within `MAX_HEADER_BYTES`.
+                buf.extend_from_slice(&tmp[..n]);
+                if let Some(pos) = find_crlf_crlf(&buf) {
+                    if pos + 4 > MAX_HEADER_BYTES {
+                        return Err(ParseError::HeaderTooLarge);
+                    }
+                    break pos;
+                }
+                if buf.len() >= MAX_HEADER_BYTES {
                     return Err(ParseError::HeaderTooLarge);
                 }
             }
@@ -493,6 +568,36 @@ fn check_auth(head: &ParsedHead, auth: Option<&BasicAuth>) -> bool {
     expected.verify_header(head.authorization.as_deref())
 }
 
+/// Fail-closed gate for mutating/admin endpoints (`POST /api/v1/ota/pak`,
+/// `POST /api/v1/reboot`, `POST /api/v1/smoke`, `POST /api/v1/ir`, `GET /api/v1/diag`).
+///
+/// - When Basic auth is configured: validates credentials (`401 Unauthorized` on failure).
+/// - When Basic auth is unset and `--allow-unauthenticated-admin` is false: rejects with
+///   `403 Forbidden` so unauthenticated deployments never expose flash/reboot/diag control.
+fn check_admin_auth<H: HttpHooks>(
+    stream: &mut TcpStream,
+    head: &ParsedHead,
+    state: &ServerState<H>,
+) -> bool {
+    if state.auth.is_some() {
+        if !check_auth(head, state.auth.as_ref()) {
+            let _ = write_unauthorized(stream);
+            return false;
+        }
+        return true;
+    }
+    if !state.allow_unauthenticated_admin {
+        let _ = write_json_error(
+            stream,
+            403,
+            "Forbidden",
+            "authentication required; set ARGUS_RL_PASS or pass --allow-unauthenticated-admin",
+        );
+        return false;
+    }
+    true
+}
+
 /// Dispatch a parsed HTTP request. Returns `true` if the caller should trigger reboot after flush.
 fn dispatch_request<H: HttpHooks>(
     stream: &mut TcpStream,
@@ -593,11 +698,11 @@ fn dispatch_request<H: HttpHooks>(
                 let _ = write_method_not_allowed(stream);
                 return false;
             }
-            if !check_auth(&head, state.auth.as_ref()) {
-                let _ = write_unauthorized(stream);
-                return false;
-            }
             if head.method == "GET" {
+                if !check_auth(&head, state.auth.as_ref()) {
+                    let _ = write_unauthorized(stream);
+                    return false;
+                }
                 match state.hooks.get_ir() {
                     Ok(view) => {
                         let body = format_ir_status_json(
@@ -620,6 +725,9 @@ fn dispatch_request<H: HttpHooks>(
                     }
                 }
             } else {
+                if !check_admin_auth(stream, &head, state) {
+                    return false;
+                }
                 let body = match read_small_body(stream, &head) {
                     Ok(b) => b,
                     Err(ParseError::PayloadTooLarge) => {
@@ -672,8 +780,7 @@ fn dispatch_request<H: HttpHooks>(
                 let _ = write_method_not_allowed(stream);
                 return false;
             }
-            if !check_auth(&head, state.auth.as_ref()) {
-                let _ = write_unauthorized(stream);
+            if !check_admin_auth(stream, &head, state) {
                 return false;
             }
             let report = state.hooks.collect_diag();
@@ -691,8 +798,7 @@ fn dispatch_request<H: HttpHooks>(
                 let _ = write_method_not_allowed(stream);
                 return false;
             }
-            if !check_auth(&head, state.auth.as_ref()) {
-                let _ = write_unauthorized(stream);
+            if !check_admin_auth(stream, &head, state) {
                 return false;
             }
             if !state.hooks.is_degraded() {
@@ -725,11 +831,10 @@ fn dispatch_request<H: HttpHooks>(
                 let _ = write_method_not_allowed(stream);
                 return false;
             }
-            if !check_auth(&head, state.auth.as_ref()) {
-                let _ = write_unauthorized(stream);
+            if !check_admin_auth(stream, &head, state) {
                 return false;
             }
-            let Some(mtd9_path) = state.hooks.ota_mtd9_path() else {
+            if state.hooks.ota_mtd9_path().is_none() {
                 let _ = write_json_error(
                     stream,
                     501,
@@ -737,7 +842,7 @@ fn dispatch_request<H: HttpHooks>(
                     "OTA staging disabled (--ota-mtd9-device not configured)",
                 );
                 return false;
-            };
+            }
             let Some(content_length) = head.content_length else {
                 let _ =
                     write_json_error(stream, 400, "Bad Request", "missing Content-Length header");
@@ -779,7 +884,7 @@ fn dispatch_request<H: HttpHooks>(
             let mut body_reader =
                 Cursor::new(&head.buffered_body[..prefix_len]).chain(stream.take(remaining));
 
-            match stage_ota_pak(mtd9_path, content_length, &mut body_reader) {
+            match state.hooks.stage_ota(content_length, &mut body_reader) {
                 Ok(outcome) => {
                     let body = format!(
                         "{{\"status\":\"staged\",\"crc32\":\"0x{:08x}\",\"bytes\":{},\"partitions\":{},\"next\":\"POST /api/v1/reboot\"}}",
@@ -804,8 +909,7 @@ fn dispatch_request<H: HttpHooks>(
                 let _ = write_method_not_allowed(stream);
                 return false;
             }
-            if !check_auth(&head, state.auth.as_ref()) {
-                let _ = write_unauthorized(stream);
+            if !check_admin_auth(stream, &head, state) {
                 return false;
             }
             let _ = write_response(
@@ -1045,6 +1149,7 @@ mod tests {
             "127.0.0.1:0".parse().unwrap(),
             metrics,
             auth,
+            false,
             hooks.clone(),
             shutdown,
         )
@@ -1164,5 +1269,192 @@ mod tests {
         assert_eq!(code, 400);
 
         srv.stop_and_join();
+    }
+
+    #[test]
+    fn read_http_head_preserves_body_crossing_max_header_bytes() {
+        // Construct a valid header ending just below MAX_HEADER_BYTES (8192)
+        // followed by a 400-byte body so the final 1024-byte read crosses 8192.
+        let body = vec![b'X'; 400];
+        let prefix = format!(
+            "POST /api/v1/ir HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\nX-Pad: ",
+            body.len()
+        );
+        // Header total length including `\r\n\r\n` = 8100 (<= 8192).
+        let pad_len = 8100 - prefix.len() - 4;
+        let mut raw = Vec::with_capacity(8100 + body.len());
+        raw.extend_from_slice(prefix.as_bytes());
+        raw.resize(raw.len() + pad_len, b'A');
+        raw.extend_from_slice(b"\r\n\r\n");
+        assert_eq!(raw.len(), 8100);
+        raw.extend_from_slice(&body);
+
+        let mut cursor = Cursor::new(raw);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let head = match read_http_head_with_deadline(&mut cursor, deadline, |_, _| {}) {
+            Ok(h) => h,
+            Err(_) => panic!("valid 8100-byte header must parse"),
+        };
+        assert_eq!(head.method, "POST");
+        assert_eq!(head.path, "/api/v1/ir");
+        assert_eq!(head.content_length, Some(400));
+
+        // Combine buffered body + any remaining unread bytes from the stream:
+        // zero body bytes may be lost!
+        let mut full_body = head.buffered_body;
+        cursor.read_to_end(&mut full_body).unwrap();
+        assert_eq!(full_body, body);
+
+        // A header whose `\r\n\r\n` ends at byte 8193 (> MAX_HEADER_BYTES) must still be rejected.
+        let mut oversize = Vec::new();
+        oversize.extend_from_slice(b"GET /healthz HTTP/1.1\r\nX-Pad: ");
+        oversize.resize(MAX_HEADER_BYTES - 3, b'B');
+        oversize.extend_from_slice(b"\r\n\r\n");
+        assert!(oversize.len() > MAX_HEADER_BYTES);
+        assert!(matches!(
+            read_http_head_with_deadline(&mut Cursor::new(oversize), deadline, |_, _| {}),
+            Err(ParseError::HeaderTooLarge)
+        ));
+    }
+
+    #[test]
+    fn read_http_head_enforces_total_header_deadline_against_slowloris() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let client = thread::spawn(move || {
+            let mut c = TcpStream::connect(addr).unwrap();
+            // Trickle 1 byte every 40 ms — would bypass a per-read timeout > 40 ms,
+            // but MUST fail promptly under a 120 ms total header deadline!
+            for &b in b"GET /healthz HTTP/1.1\r\nHost: localhost\r\n\r\n" {
+                if c.write_all(&[b]).is_err() {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(40));
+            }
+        });
+
+        let (mut srv_stream, _) = listener.accept().unwrap();
+        let t0 = Instant::now();
+        let deadline = t0 + Duration::from_millis(120);
+        let res = read_http_head_with_deadline(&mut srv_stream, deadline, |s, rem| {
+            let _ = s.set_read_timeout(Some(rem));
+        });
+        let elapsed = t0.elapsed();
+        drop(srv_stream);
+        let _ = client.join();
+
+        assert!(matches!(res, Err(ParseError::Closed)));
+        assert!(
+            elapsed < Duration::from_millis(500),
+            "slowloris header read should abort near 120 ms deadline, took {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn unauthenticated_admin_endpoints_fail_closed_unless_explicitly_allowed() {
+        let metrics = Arc::new(DaemonMetrics::new(
+            "nvt_sen_imx415".to_owned(),
+            IrModeArg::Auto,
+            100,
+        ));
+        let hooks = Arc::new(FakeHooks {
+            jpeg: Mutex::new(Ok(vec![0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x02, 0xFF, 0xD9])),
+            last_quality: Mutex::new(None),
+            ir: Mutex::new(IrStatusView {
+                mode: IrModeArg::Auto,
+                is_night: false,
+                led_percent: 100,
+                pwm_duty_ns: 0,
+            }),
+        });
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let srv = HttpServerHandle::start(
+            "127.0.0.1:0".parse().unwrap(),
+            Arc::clone(&metrics),
+            None,
+            false,
+            Arc::clone(&hooks),
+            Arc::clone(&shutdown),
+        )
+        .unwrap();
+        let addr = srv.local_addr();
+
+        // Read-only endpoints remain accessible when auth is unset.
+        for path in [
+            "/healthz",
+            "/metrics",
+            "/snapshot.jpg",
+            "/api/v1/motion",
+            "/api/v1/ir",
+        ] {
+            let (code, _, _) = http_raw(
+                addr,
+                &format!("GET {path} HTTP/1.1\r\nHost: localhost\r\n\r\n"),
+            );
+            assert_eq!(
+                code, 200,
+                "read-only GET {path} should succeed without auth"
+            );
+        }
+
+        // All 5 admin/mutating endpoints MUST fail closed with 403 Forbidden.
+        let admin_reqs = [
+            "GET /api/v1/diag HTTP/1.1\r\nHost: localhost\r\n\r\n",
+            "POST /api/v1/smoke HTTP/1.1\r\nHost: localhost\r\n\r\n",
+            "POST /api/v1/ota/pak HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2048\r\n\r\n",
+            "POST /api/v1/reboot HTTP/1.1\r\nHost: localhost\r\n\r\n",
+            "POST /api/v1/ir HTTP/1.1\r\nHost: localhost\r\nContent-Length: 16\r\n\r\n{\"mode\":\"night\"}",
+        ];
+        for req in admin_reqs {
+            let (code, _, body) = http_raw(addr, req);
+            assert_eq!(code, 403, "expected 403 for {req}");
+            let body_str = String::from_utf8(body).unwrap();
+            assert!(
+                body_str.contains("--allow-unauthenticated-admin"),
+                "expected clear hint in 403 body: {body_str}"
+            );
+        }
+
+        srv.stop_and_join();
+
+        // With `allow_unauthenticated_admin = true`, admin endpoints are allowed.
+        let srv_allow = HttpServerHandle::start(
+            "127.0.0.1:0".parse().unwrap(),
+            metrics,
+            None,
+            true,
+            hooks,
+            Arc::new(AtomicBool::new(false)),
+        )
+        .unwrap();
+        let addr_allow = srv_allow.local_addr();
+        let (code, _, _) = http_raw(
+            addr_allow,
+            "GET /api/v1/diag HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        );
+        assert_eq!(code, 200);
+        let (code, _, _) = http_raw(
+            addr_allow,
+            "POST /api/v1/reboot HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        );
+        assert_eq!(code, 200);
+        srv_allow.stop_and_join();
+    }
+
+    #[test]
+    fn work_queue_close_aborts_queued_connections_instead_of_draining() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let _client = TcpStream::connect(addr).unwrap();
+        let (server_stream, _) = listener.accept().unwrap();
+
+        let q = WorkQueue::new();
+        q.try_push(server_stream).unwrap();
+        q.close();
+        assert!(
+            q.pop().is_none(),
+            "closed WorkQueue must abort queued connections instead of serving them"
+        );
     }
 }

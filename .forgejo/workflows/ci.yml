@@ -160,52 +160,20 @@ jobs:
           PY
 
       - name: Build and verify mtd5-only v1 .pak firmware image
-        env:
-          CAM_AUTH_USER: ${{ secrets.CAM_AUTH_USER }}
-          CAM_AUTH_PASS: ${{ secrets.CAM_AUTH_PASS }}
         run: |
           set -euo pipefail
-          set +x
           export PATH="$CARGO_HOME/bin:$PATH"
           cargo build --locked --release --bin nvt-pak
           package_version="$(cargo metadata --locked --format-version 1 --no-deps \
             | jq -r '.packages[] | select(.name == "argus-rl") | .version')"
           rm -rf target/pak
-          auth_tmp=""
-          cleanup_auth() {
-            if [ -n "${auth_tmp:-}" ]; then
-              rm -f "$auth_tmp"
-            fi
-          }
-          trap cleanup_auth EXIT
-          pak_args=(
-            --bin-dir target/armv7-unknown-linux-gnueabihf/release
-            --nvt-pak target/release/nvt-pak
-            --version "v${package_version}"
+          # Public CI intentionally never bakes credentials into published .pak images;
+          # operators who want baked /mnt/app/auth.env pass --auth-env locally.
+          ./scripts/build-mtd5-pak.sh \
+            --bin-dir target/armv7-unknown-linux-gnueabihf/release \
+            --nvt-pak target/release/nvt-pak \
+            --version "v${package_version}" \
             --out-dir target/pak
-          )
-          if [ -n "${CAM_AUTH_PASS:-}" ]; then
-            umask 077
-            auth_tmp="$RUNNER_TEMP/baked-auth.env"
-            python3 - "$auth_tmp" <<'PY'
-          import os, sys
-          path = sys.argv[1]
-          user = os.environ.get("CAM_AUTH_USER") or "admin"
-          pw = os.environ["CAM_AUTH_PASS"]
-          def sq(val: str) -> str:
-              return "'" + val.replace("'", "'\\''") + "'"
-          fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-          with os.fdopen(fd, "w", encoding="utf-8") as f:
-              f.write(f"ARGUS_RL_USER={sq(user)}\n")
-              f.write(f"ARGUS_RL_PASS={sq(pw)}\n")
-          PY
-            pak_args+=(--auth-env "$auth_tmp")
-            echo "Baking /mnt/app/auth.env into mtd5 .pak (secret values redacted)"
-          else
-            echo "Building unauthenticated mtd5 .pak (CAM_AUTH_PASS unset)"
-          fi
-          ./scripts/build-mtd5-pak.sh "${pak_args[@]}"
-          cleanup_auth
 
       - name: Verify release tag provenance
         if: startsWith(github.ref, 'refs/tags/v')

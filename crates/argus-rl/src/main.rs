@@ -24,6 +24,7 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
+use nvt_board::{BoardPaths, IrCutController};
 use nvt_hdal::{LibHdalBackend, MockBackend};
 
 use crate::cli::{ParseOutcome, USAGE, parse_args};
@@ -48,6 +49,17 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
+
+    if !args.dry_run_mock {
+        // Under release `panic = "abort"`, Rust does not unwind `Drop` guards.
+        // Install a panic hook before hardware init so IR-cut H-bridge coils
+        // (`gpio34`/`gpio35`) are always de-energized to `(0, 0)` on any panic.
+        let prev_hook = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            let _ = IrCutController::deenergize_paths(&BoardPaths::default());
+            prev_hook(info);
+        }));
+    }
 
     if let Err(err) = signal::install_signal_handlers() {
         eprintln!("error: failed to install signal handlers: {err}");
@@ -90,6 +102,9 @@ fn log_listening(mode_label: &str, ep: BoundEndpoints) {
 }
 
 fn run_dry_run_mock(args: &cli::CliArgs, shutdown: Arc<AtomicBool>) -> Result<(), String> {
+    if args.ota_mtd9_device.is_some() {
+        return Err("--ota-mtd9-device cannot be combined with --dry-run-mock".to_owned());
+    }
     let mock_board = MockBoardDir::create("dry-run", "nvt_sen_imx415")?;
     let mock_backend = MockBackend::with_synthetic_dual_stream(25);
     let runtime = DaemonRuntime {
@@ -97,6 +112,9 @@ fn run_dry_run_mock(args: &cli::CliArgs, shutdown: Arc<AtomicBool>) -> Result<()
         diag_paths: mock_board.diag_paths().clone(),
         fast_ir_delays: true,
         mock_ircut_pulse: Duration::from_millis(1),
+        reboot_hook: Some(Arc::new(|| {
+            eprintln!("argus-rl: --dry-run-mock: skipping host libc::reboot");
+        })),
         ..DaemonRuntime::default()
     };
 

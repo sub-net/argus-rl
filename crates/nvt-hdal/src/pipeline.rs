@@ -1137,8 +1137,9 @@ impl<'a, B: HdalBackend> StartedVideoEnc<'a, B> {
         self.path.path_id
     }
 
+    #[cfg(test)]
     #[inline]
-    pub fn ring_buf(&self) -> &MmapRingBuf<B> {
+    pub(crate) fn ring_buf(&self) -> &MmapRingBuf<B> {
         &self.ring
     }
 

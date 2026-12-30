@@ -596,4 +596,133 @@ mod integration_tests {
         drop(rx);
         server.shutdown_and_join();
     }
+
+    #[test]
+    fn enforces_rtcp_channel_disjointness_play_uri_post_play_501_and_single_track_teardown() {
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let config = RtspConfig {
+            bind_addr: "127.0.0.1:0".to_owned(),
+            auth: None,
+            max_clients: 4,
+            client_queue_capacity: 16,
+            mtu: 1400,
+        };
+        let mut builder = RtspServer::builder(config);
+        let (video_track, audio_track) =
+            builder.add_track_with_audio("main", Codec::H265, None, AudioCodec::aac_lc_16k_mono());
+        let _sub_track = builder.add_track("sub", Codec::H264, None);
+        let server = builder
+            .bind(Arc::clone(&shutdown))
+            .unwrap()
+            .spawn()
+            .unwrap();
+        let addr = server.local_addr();
+
+        let (mut tx, mut rx) = connect_client(addr);
+
+        // SETUP video on channels 0-1
+        send_cmd(
+            &mut tx,
+            &format!(
+                "SETUP rtsp://{addr}/main/trackID=0 RTSP/1.0\r\nCSeq: 1\r\nTransport: RTP/AVP/TCP;unicast;interleaved=0-1\r\n\r\n"
+            ),
+        );
+        let (code, hdrs, _) = read_rtsp_response(&mut rx);
+        assert_eq!(code, 200);
+        let session = extract_session(&hdrs);
+
+        // M4: SETUP audio colliding with video's RTCP channel (1-2 overlaps 1!) -> 461
+        send_cmd(
+            &mut tx,
+            &format!(
+                "SETUP rtsp://{addr}/main/trackID=1 RTSP/1.0\r\nCSeq: 2\r\nSession: {session}\r\nTransport: RTP/AVP/TCP;unicast;interleaved=1-2\r\n\r\n"
+            ),
+        );
+        let (code, _, _) = read_rtsp_response(&mut rx);
+        assert_eq!(code, 461);
+
+        // M4: SETUP audio with identical RTP/RTCP channels (2-2) -> 461
+        send_cmd(
+            &mut tx,
+            &format!(
+                "SETUP rtsp://{addr}/main/trackID=1 RTSP/1.0\r\nCSeq: 3\r\nSession: {session}\r\nTransport: RTP/AVP/TCP;unicast;interleaved=2-2\r\n\r\n"
+            ),
+        );
+        let (code, _, _) = read_rtsp_response(&mut rx);
+        assert_eq!(code, 461);
+
+        // SETUP audio cleanly on disjoint channels 2-3 -> 200
+        send_cmd(
+            &mut tx,
+            &format!(
+                "SETUP rtsp://{addr}/main/trackID=1 RTSP/1.0\r\nCSeq: 4\r\nSession: {session}\r\nTransport: RTP/AVP/TCP;unicast;interleaved=2-3\r\n\r\n"
+            ),
+        );
+        let (code, _, _) = read_rtsp_response(&mut rx);
+        assert_eq!(code, 200);
+
+        // M5: PLAY targeting wrong stream URI (`/sub`) -> 404
+        send_cmd(
+            &mut tx,
+            &format!("PLAY rtsp://{addr}/sub RTSP/1.0\r\nCSeq: 5\r\nSession: {session}\r\n\r\n"),
+        );
+        let (code, _, _) = read_rtsp_response(&mut rx);
+        assert_eq!(code, 404);
+
+        // M5: PLAY with wrong Session ID -> 454
+        send_cmd(
+            &mut tx,
+            &format!("PLAY rtsp://{addr}/main RTSP/1.0\r\nCSeq: 6\r\nSession: DEADBEEF\r\n\r\n"),
+        );
+        let (code, _, _) = read_rtsp_response(&mut rx);
+        assert_eq!(code, 454);
+
+        // Valid PLAY on `/main` -> 200
+        send_cmd(
+            &mut tx,
+            &format!("PLAY rtsp://{addr}/main RTSP/1.0\r\nCSeq: 7\r\nSession: {session}\r\n\r\n"),
+        );
+        let (code, _, _) = read_rtsp_response(&mut rx);
+        assert_eq!(code, 200);
+
+        // M5: Post-PLAY unimplemented method (PAUSE) -> 501 Not Implemented (not 200!)
+        send_cmd(
+            &mut tx,
+            &format!("PAUSE rtsp://{addr}/main RTSP/1.0\r\nCSeq: 8\r\nSession: {session}\r\n\r\n"),
+        );
+        let (code, _, _) = read_rtsp_response(&mut rx);
+        assert_eq!(code, 501);
+
+        // M5: Single-track TEARDOWN on audio (`trackID=1`) -> 200 while video stays alive!
+        send_cmd(
+            &mut tx,
+            &format!(
+                "TEARDOWN rtsp://{addr}/main/trackID=1 RTSP/1.0\r\nCSeq: 9\r\nSession: {session}\r\n\r\n"
+            ),
+        );
+        let (code, _, _) = read_rtsp_response(&mut rx);
+        assert_eq!(code, 200);
+
+        // Push both audio and video; only video (channel 0, 4 NALs: VPS/SPS/PPS/IDR) should arrive.
+        audio_track.push_aac_frame(64_000, &[0xde, 0x04, 0x00, 0x20]);
+        video_track.push_annexb_bytes(40_000, &make_hevc_keyframe(120));
+        for _ in 0..4 {
+            let (ch, _pkt) = read_interleaved_rtp(&mut rx);
+            assert_eq!(ch, 0, "expected video packet after audio-only teardown");
+        }
+
+        // Final TEARDOWN on remaining video (`trackID=0`) -> 200 and closes session cleanly.
+        send_cmd(
+            &mut tx,
+            &format!(
+                "TEARDOWN rtsp://{addr}/main/trackID=0 RTSP/1.0\r\nCSeq: 10\r\nSession: {session}\r\n\r\n"
+            ),
+        );
+        let (code, _, _) = read_rtsp_response(&mut rx);
+        assert_eq!(code, 200);
+
+        drop(tx);
+        drop(rx);
+        server.shutdown_and_join();
+    }
 }

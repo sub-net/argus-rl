@@ -11,12 +11,18 @@
 //! - Day/night CDS state machine and transition sequencer (`DayNightController`)
 //! - ISP 3DNR hardware motion detection (`ISPT_ITEM_MD_STA`, `MotionDetector`)
 //! - Safe Linux `/dev/watchdog` RAII helper with magic-close (`Watchdog`)
+//! - Pan/Tilt PTZ drivers (`PanTiltDriver`: UART MCU, MS32006 I2C, mock)
+//! - Motorized optical zoom & autofocus drivers (`LensMotor`: `/dev/nvt_isp` `nvt_af`/`nvt_mtr_*`, mock)
+//! - Warm-white spotlight PWM controller (`SpotlightPwm`: sysfs `pwmchip0`, mock)
 
 pub mod adc;
+pub mod af;
 pub mod daynight;
 pub mod ircut;
 pub mod isp;
+pub mod light;
 pub mod md;
+pub mod ptz;
 pub mod pwm;
 pub mod sensor;
 pub mod watchdog;
@@ -28,6 +34,18 @@ use std::path::PathBuf;
 pub use adc::{
     AdcReader, NoAdc, SAR_ADC_BW2COLOR_THRESHOLD, SAR_ADC_CDS_CHANNEL, SAR_ADC_COLOR2BW_THRESHOLD,
     SAR_ADC_IIO_REL, SarAdc,
+};
+pub use af::{
+    AFT_ITEM_BACKLASH_COMP_GET, AFT_ITEM_BACKLASH_COMP_SET, AFT_ITEM_ENABLE_GET,
+    AFT_ITEM_ENABLE_SET, AFT_ITEM_EXEC_STATUS_GET, AFT_ITEM_RETRIGGER_SET,
+    AFT_ITEM_SEN_RESOLUTION_GET, AFT_ITEM_SEN_RESOLUTION_SET, AFT_ITEM_STEP_SIZE_GET,
+    AFT_ITEM_STEP_SIZE_SET, AfExecStatus, AftExecStatus, AftStepSize, ISPT_ITEM_MOTOR_FOCUS_GET,
+    ISPT_ITEM_MOTOR_FOCUS_SET, ISPT_ITEM_MOTOR_IRIS_GET, ISPT_ITEM_MOTOR_IRIS_SET,
+    ISPT_ITEM_MOTOR_MISC_GET, ISPT_ITEM_MOTOR_MISC_SET, ISPT_ITEM_MOTOR_ZOOM_GET,
+    ISPT_ITEM_MOTOR_ZOOM_SET, ISPT_ITEM_VA_DATA_GET, ISPT_MOTOR_CMD_SIZE, ISPT_MOTOR_MISC_CMD_SIZE,
+    ISPT_VA_DATA_SIZE, IsptMotorCmd, IsptMotorMiscCmd, IsptVaData, LensCapabilities, LensMotor,
+    LensRange, MOTOR_ERR_ASYNC_BUSY, MOTOR_IRCUT_MAX_PULSE_MS, MockLensMotor, MotorIoctl,
+    NvtIspMotor,
 };
 pub use daynight::{
     DEFAULT_DEBOUNCE_SAMPLES, DEFAULT_IR_SETTLE_POLLS, DEFAULT_LV_DAY_THRESHOLD,
@@ -49,11 +67,29 @@ pub use isp::{
     IspDevice, IspDtsiInfo, IspSensorDirection, IspU32Param, MockIspControl, MockIspOp,
     SUPPORT_SOFTWARE_CDS,
 };
+pub use light::{
+    DEFAULT_SPOTLIGHT_PWM_CHANNEL, DEFAULT_SPOTLIGHT_PWM_PERIOD_NS, MockSpotlight,
+    PwmPolarityPolicy, SECONDARY_SPOTLIGHT_PWM_CHANNEL, SPOTLIGHT_GPIO_SEQ_DELAY, SpotlightConfig,
+    SpotlightPwm, SpotlightStatus, SysfsSpotlightPwm,
+};
 pub use md::{
     DEFAULT_MD_BLOCK_THRESHOLD, DEFAULT_MD_COOLDOWN, DEFAULT_MD_MIN_ACTIVE_BLOCKS,
     ISPT_ITEM_MD_DATA, ISPT_ITEM_MD_STA, ISPT_MD_DATA_SIZE, ISPT_MD_STA_SIZE, IsptMdData,
     IsptMdSta, MD_GRID_BLOCKS, MD_GRID_COLS, MD_GRID_ROWS, MotionConfig, MotionDetector,
     MotionStatus,
+};
+pub use ptz::{
+    I2C_SLAVE_FORCE, I2C_SMBUS, I2C_SMBUS_I2C_BLOCK_DATA, I2C_TENBIT, I2cTransport, LinuxI2cDev,
+    MS32006_DEFAULT_PPS, MS32006_I2C_ADDR, MS32006_I2C_DEV, MS32006_MAX_STEPS_PER_CMD,
+    MS32006_REG_CH0_DIV_HI_MODE, MS32006_REG_CH0_DIV_LO, MS32006_REG_CH0_STATUS,
+    MS32006_REG_CH0_STEPS_HI_DIR_EN, MS32006_REG_CH0_STEPS_LO, MS32006_REG_CH1_DIV_HI_MODE,
+    MS32006_REG_CH1_DIV_LO, MS32006_REG_CH1_STATUS, MS32006_REG_CH1_STEPS_HI_DIR_EN,
+    MS32006_REG_CH1_STEPS_LO, MS32006_REG_CTRL, MS32006_REG_TRIGGER_IRCUT, MockPanTilt,
+    Ms32006Profile, Ms32006Ptz, PTZ_AXIS_BOTH, PTZ_AXIS_PAN, PTZ_AXIS_TILT, PanDir, PanTiltDriver,
+    PtzBusy, PtzCapabilities, PtzPosition, SerialPort, TiltDir, UART_PTZ_DEFAULT_SPEED,
+    UART_PTZ_END_BYTE, UART_PTZ_MAX_FRAME_LEN, UART_PTZ_START_BYTE, UartPtzInfo, UartPtzMcu,
+    UartPtzOpcode, decode_uart_frame, encode_uart_frame, init_ms32006_refclk, ms32006_parse_status,
+    ms32006_speed_divider, uart_checksum, uart_dir_code,
 };
 pub use pwm::{
     BOOT_PWM5_CHANNEL, BOOT_PWM5_DUTY_NS, BOOT_PWM5_PERIOD_NS, IR_LED_PWM_CHANNEL,

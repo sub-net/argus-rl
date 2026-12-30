@@ -560,7 +560,7 @@ impl IspDevice {
         self.ioctl_raw(ISPT_ITEM_SENSOR_DIRECTION_SET, (&raw mut dir).cast())
     }
 
-    fn ioctl_raw(&self, cmd: u32, arg: *mut libc::c_void) -> Result<()> {
+    pub(crate) fn ioctl_raw(&self, cmd: u32, arg: *mut libc::c_void) -> Result<()> {
         // SAFETY: `self.file` is a valid open fd to `/dev/nvt_isp`; `arg` points to a
         // valid, properly sized & aligned kernel ABI payload for the duration of the
         // synchronous ioctl call. Per `09-board-peripherals.md` §3.2, `nvt_isp.ko`

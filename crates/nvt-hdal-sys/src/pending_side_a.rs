@@ -2,8 +2,9 @@
 //!
 //! All Milestone 1 & Milestone 2 HDAL items (Q1–Q4) have been verified `[V]` in
 //! `abi-spec/{04,05,06,07,09,10,11}` and promoted into `crate::types` / `crate::loader`:
-//! - Flashed FDT 128 MiB media budget + DRAM mode (`out_func = 0`, `in_func = 0`, `RAW12_NRX`)
-//!   due to NA51089 2688 px max direct-stripe width (`06` §1, `09` §1/1.1/1.2)
+//! - Flashed FDT 128 MiB media budget + DRAM mode (`out_func = 0`, `in_func = 0`, uncompressed
+//!   `RAW12` `0x410c_0000` on default `SIE1`; `RAW12_NRX` requires `SIE2` remap) due to NA51089
+//!   2688 px max direct-stripe width (`06` §1, `09` §1/1.1/1.2)
 //! - `IPC_56064M8MP` MIPI-CSI pinmux (`serial_if_pinmux = 0xf01`, `cmd_if_pinmux = 0x01`,
 //!   `sensor_pinmux = 0x220`, `pin_map = [0, 1, 2, 3, -1, -1, -1, -1]`) (`06` §1, `09` §2)
 //! - `/usr/lib/libhdal.so` (no `DT_SONAME`) + cache coherency rules (`04` §4/6)

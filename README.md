@@ -10,7 +10,7 @@ Zero bloated dependencies: `rtsp-server` and `nvt-pak` use pure Rust `std`, and 
 > **Hardware Compatibility & Brick/Recovery Warning**
 >
 > - **Tested ONLY on Reolink RLC-820A board revision `IPC_56064M8MP` (Novatek NT98566 / NA51089).**
-> - **NO WARRANTY:** Provided under the MIT-NC License as-is. You flash your hardware at your own risk.
+> - **NO WARRANTY:** Provided under the MIT License as-is. You flash your hardware at your own risk.
 > - **Brick & UART recovery risk:** Flashing an incompatible board revision, an invalid `mtd5` UBI/SquashFS image, or losing PoE power while U-Boot writes `mtd5` can leave the camera unreachable over Ethernet. Recovery then requires opening the camera for UART (`/dev/ttyS0`, `115200 8N1`, `Ctrl+C` in U-Boot) and reflashing a valid stock image.
 > - **On-device prerequisites:** This project replaces only the `/mnt/app` (`mtd5`) application partition. You supply your own on-device rootfs (`mtd4`), kernel modules, ISP `.cfg` files, and `/usr/lib/libhdal.so` (loaded at runtime via `dlopen`).
 > - **Cleanroom provenance:** Written strictly from cleanroom hardware ABI specifications with zero vendor source or binaries redistributed.
@@ -151,4 +151,4 @@ Using `http://...:<port>/snapshot.jpg` pulls native hardware JPEG frames directl
 
 ## License
 
-MIT-NC — see [LICENSE](LICENSE).
+MIT — see [LICENSE](LICENSE).

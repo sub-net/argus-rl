@@ -12,8 +12,12 @@
 //! 5. ONLY after whole-`.pak` CRC32 succeeds: write the `"SPUB"` `upgrade_info_t`
 //!    descriptor block to `/dev/mtd9` PEB 0 (`0x0000_0000`) LAST.
 
-use std::fs::{File, OpenOptions};
-use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::fs::File;
+#[cfg(test)]
+use std::fs::OpenOptions;
+use std::io::{self, Read, Write};
+#[cfg(test)]
+use std::io::{Seek, SeekFrom};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::FileTypeExt;
 use std::path::{Path, PathBuf};
@@ -61,12 +65,37 @@ pub fn validate_ota_content_length(content_length: u64) -> Result<(), OtaError> 
     Ok(())
 }
 
-/// Stream, verify, and atomically stage a v1 `.pak` from `reader` into `mtd9_path`.
+/// Stream, verify, and atomically stage a v1 `.pak` from `reader` into a live Linux
+/// MTD character device (`mtd9_path`, e.g. `/dev/mtd9`).
 ///
-/// Automatically selects `MtdNandSink` when `mtd9_path` is a Linux character device
-/// (`/dev/mtd9`) or `FileTestSink` when it is a regular/nonexistent file (host tests).
-pub fn stage_ota_pak<R: Read>(
+/// Strictly requires `mtd9_path` to be a real Linux character device; regular or
+/// nonexistent paths are rejected without modifying the filesystem.
+pub fn stage_ota_pak<R: Read + ?Sized>(
     mtd9_path: &Path,
+    content_length: u64,
+    reader: &mut R,
+) -> Result<OtaOutcome, OtaError> {
+    let mut sink = open_live_mtd_sink(mtd9_path)?;
+    stage_ota_pak_with_sink(&mut *sink, mtd9_path, content_length, reader)
+}
+
+/// Test-only helper that stages a `.pak` into a regular file using `FileTestSink`.
+#[cfg(test)]
+pub fn stage_ota_pak_to_file_for_test<R: Read + ?Sized>(
+    file_path: &Path,
+    content_length: u64,
+    reader: &mut R,
+) -> Result<OtaOutcome, OtaError> {
+    let mut sink = FileTestSink {
+        path: file_path.to_path_buf(),
+        bad_peb0: false,
+    };
+    stage_ota_pak_with_sink(&mut sink, file_path, content_length, reader)
+}
+
+fn stage_ota_pak_with_sink<R: Read + ?Sized>(
+    sink: &mut dyn OtaSink,
+    target_label: &Path,
     content_length: u64,
     reader: &mut R,
 ) -> Result<OtaOutcome, OtaError> {
@@ -86,20 +115,26 @@ pub fn stage_ota_pak<R: Read>(
         ));
     }
 
-    let mut sink = open_sink(mtd9_path)?;
+    // Verify PEB 0 is readable and NOT bad before erasing mtd9 (also fails fast if
+    // the char device does not support MTD `MEMGETBADBLOCK`).
+    sink.ensure_peb0_good()
+        .map_err(|e| OtaError::Internal(format!("mtd9 PEB 0 check failed: {e}")))?;
 
     // 2. Erase mtd9 FIRST so PEB 0 is 0xFF (safe against power loss mid-upload).
     sink.erase_all()
-        .map_err(|e| OtaError::Internal(format!("erase {}: {e}", mtd9_path.display())))?;
+        .map_err(|e| OtaError::Internal(format!("erase {}: {e}", target_label.display())))?;
 
     // 3. Stream active partition payloads sequentially starting at mtd9 + 0x100000.
-    let result = stream_payloads_and_commit(&mut *sink, &layouts, verifier, reader);
+    //    Any chunk writer created inside `stream_payloads_and_commit` is dropped (and
+    //    reaped via `Drop`) strictly BEFORE this function returns an `Err` and runs
+    //    `sink.erase_all()`.
+    let result = stream_payloads_and_commit(sink, &layouts, verifier, reader);
     if let Err(err) = result {
         // CRITICAL SAFETY: re-erase mtd9 on ANY error so U-Boot will NOT touch flash on reboot.
         if let Err(erase_err) = sink.erase_all() {
             eprintln!(
                 "argus-rl: CRITICAL: failed to re-erase {} after OTA error: {erase_err}",
-                mtd9_path.display()
+                target_label.display()
             );
         }
         return Err(err);
@@ -107,7 +142,7 @@ pub fn stage_ota_pak<R: Read>(
     result
 }
 
-fn stream_payloads_and_commit<R: Read>(
+fn stream_payloads_and_commit<R: Read + ?Sized>(
     sink: &mut dyn OtaSink,
     layouts: &[ActiveSlotLayout],
     mut verifier: StreamingPakVerifier,
@@ -176,6 +211,10 @@ fn stream_payloads_and_commit<R: Read>(
         .map_err(|e| OtaError::BadRequest(format!("PAK CRC32/length verification failed: {e}")))?;
 
     // 5. Build exact U-Boot `"SPUB"` upgrade_info_t and write it to mtd9 PEB 0 LAST!
+    //    Re-verify PEB 0 is not bad right before committing `"SPUB"`.
+    sink.ensure_peb0_good()
+        .map_err(|e| OtaError::Internal(format!("mtd9 PEB 0 bad-block check failed: {e}")))?;
+
     let upgrade_info = verified
         .build_upgrade_info_with_starts(&actual_flash_starts)
         .map_err(|e| OtaError::Internal(format!("build upgrade_info_t: {e}")))?;
@@ -200,7 +239,7 @@ fn stream_payloads_and_commit<R: Read>(
     })
 }
 
-fn read_exact_or_bad_req<R: Read>(
+fn read_exact_or_bad_req<R: Read + ?Sized>(
     reader: &mut R,
     buf: &mut [u8],
     msg: &str,
@@ -225,24 +264,25 @@ trait OtaChunkWriter {
 
 trait OtaSink {
     fn erase_all(&mut self) -> io::Result<()>;
+    fn ensure_peb0_good(&self) -> io::Result<()>;
     fn next_good_peb(&self, rel_offset: u32) -> io::Result<u32>;
     fn plan_good_peb_end(&self, start_rel: u32, good_pebs_needed: u32) -> io::Result<u32>;
     fn begin_write_at(&mut self, rel_offset: u32) -> io::Result<Box<dyn OtaChunkWriter + '_>>;
 }
 
-fn open_sink(path: &Path) -> Result<Box<dyn OtaSink>, OtaError> {
-    let is_char_dev = std::fs::metadata(path)
-        .map(|m| m.file_type().is_char_device())
-        .unwrap_or(false);
-    if is_char_dev {
-        Ok(Box::new(MtdNandSink {
-            path: path.to_path_buf(),
-        }))
-    } else {
-        Ok(Box::new(FileTestSink {
-            path: path.to_path_buf(),
-        }))
+fn open_live_mtd_sink(path: &Path) -> Result<Box<dyn OtaSink>, OtaError> {
+    let meta = std::fs::metadata(path).map_err(|e| {
+        OtaError::Internal(format!("OTA target {} unavailable: {e}", path.display()))
+    })?;
+    if !meta.file_type().is_char_device() {
+        return Err(OtaError::Internal(format!(
+            "OTA target {} is not an MTD character device",
+            path.display()
+        )));
     }
+    Ok(Box::new(MtdNandSink {
+        path: path.to_path_buf(),
+    }))
 }
 
 // ---------------------------------------------------------------------------
@@ -258,15 +298,11 @@ impl MtdNandSink {
         let file = File::open(&self.path)?;
         let mut off: i64 = i64::from(rel_offset);
         // SAFETY: `MEMGETBADBLOCK` takes `*const i64` (`loff_t`) and returns 0 (good),
-        // > 0 (bad), or -1 on error.
+        // > 0 (bad), or -1 on error. Never swallow `ENOTTY`/`EOPNOTSUPP` on a live
+        // MTD char device — an unsupported ioctl means the target is not a NAND MTD.
         let rc = unsafe { libc::ioctl(file.as_raw_fd(), MEMGETBADBLOCK as _, &mut off) };
         if rc < 0 {
-            let err = io::Error::last_os_error();
-            // Graceful fallback if driver doesn't support MEMGETBADBLOCK.
-            if matches!(err.raw_os_error(), Some(libc::EOPNOTSUPP | libc::ENOTTY)) {
-                return Ok(false);
-            }
-            return Err(err);
+            return Err(io::Error::last_os_error());
         }
         Ok(rc > 0)
     }
@@ -275,6 +311,24 @@ impl MtdNandSink {
 struct NandwriteChunkWriter {
     child: std::process::Child,
     stdin: Option<std::process::ChildStdin>,
+    reaped: bool,
+}
+
+impl NandwriteChunkWriter {
+    fn terminate_and_reap(&mut self) {
+        self.stdin.take();
+        if !self.reaped {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+            self.reaped = true;
+        }
+    }
+}
+
+impl Drop for NandwriteChunkWriter {
+    fn drop(&mut self) {
+        self.terminate_and_reap();
+    }
 }
 
 impl OtaChunkWriter for NandwriteChunkWriter {
@@ -295,6 +349,7 @@ impl OtaChunkWriter for NandwriteChunkWriter {
             let _ = stderr.take(4096).read_to_end(&mut stderr_buf);
         }
         let status = self.child.wait()?;
+        self.reaped = true;
         if !status.success() {
             let stderr_msg = String::from_utf8_lossy(&stderr_buf);
             let detail = stderr_msg.trim();
@@ -309,9 +364,7 @@ impl OtaChunkWriter for NandwriteChunkWriter {
     }
 
     fn abort(mut self: Box<Self>) -> io::Result<()> {
-        self.stdin.take();
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        self.terminate_and_reap();
         Ok(())
     }
 }
@@ -330,6 +383,15 @@ impl OtaSink for MtdNandSink {
                 output.status,
                 stderr.trim()
             )));
+        }
+        Ok(())
+    }
+
+    fn ensure_peb0_good(&self) -> io::Result<()> {
+        if self.is_bad_block(0)? {
+            return Err(io::Error::other(
+                "mtd9 PEB 0 is marked bad; refusing to write SPUB header",
+            ));
         }
         Ok(())
     }
@@ -375,7 +437,11 @@ impl OtaSink for MtdNandSink {
             .stderr(Stdio::piped())
             .spawn()?;
         let stdin = child.stdin.take();
-        Ok(Box::new(NandwriteChunkWriter { child, stdin }))
+        Ok(Box::new(NandwriteChunkWriter {
+            child,
+            stdin,
+            reaped: false,
+        }))
     }
 }
 
@@ -388,17 +454,21 @@ fn resolve_busybox_tool(preferred: &'static str, fallback: &'static str) -> &'st
 }
 
 // ---------------------------------------------------------------------------
-// Regular-file test sink for host (`x86_64`) unit & HTTP E2E tests
+// Regular-file test sink for host (`x86_64`) unit & HTTP E2E tests (test-only!)
 // ---------------------------------------------------------------------------
 
+#[cfg(test)]
 struct FileTestSink {
     path: PathBuf,
+    bad_peb0: bool,
 }
 
+#[cfg(test)]
 struct FileChunkWriter {
     file: File,
 }
 
+#[cfg(test)]
 impl OtaChunkWriter for FileChunkWriter {
     fn write_chunk(&mut self, data: &[u8]) -> io::Result<()> {
         self.file.write_all(data)
@@ -414,6 +484,7 @@ impl OtaChunkWriter for FileChunkWriter {
     }
 }
 
+#[cfg(test)]
 impl OtaSink for FileTestSink {
     fn erase_all(&mut self) -> io::Result<()> {
         let file = OpenOptions::new()
@@ -422,6 +493,15 @@ impl OtaSink for FileTestSink {
             .truncate(true)
             .open(&self.path)?;
         file.sync_data()
+    }
+
+    fn ensure_peb0_good(&self) -> io::Result<()> {
+        if self.bad_peb0 {
+            return Err(io::Error::other(
+                "mtd9 PEB 0 is marked bad; refusing to write SPUB header",
+            ));
+        }
+        Ok(())
     }
 
     fn next_good_peb(&self, rel_offset: u32) -> io::Result<u32> {
@@ -459,6 +539,7 @@ impl OtaSink for FileTestSink {
 mod tests {
     use super::*;
     use std::io::Cursor;
+    use std::sync::{Arc, Mutex};
 
     use nvt_pak::{
         MTD9_PAYLOAD_FLASH_BASE, PakBuilder, PartitionSlot, UPGRADE_INFO_MAGIC, UpgradeInfo,
@@ -482,7 +563,8 @@ mod tests {
         let (pak, app_ubi) = make_valid_app_pak();
         let mut cursor = Cursor::new(&pak);
 
-        let outcome = stage_ota_pak(&sink_path, pak.len() as u64, &mut cursor).unwrap();
+        let outcome =
+            stage_ota_pak_to_file_for_test(&sink_path, pak.len() as u64, &mut cursor).unwrap();
         assert_eq!(outcome.bytes, pak.len() as u64);
         assert_eq!(outcome.partitions, 1);
 
@@ -514,7 +596,8 @@ mod tests {
         pak[PAK_HEADER_SIZE + 128] ^= 0x01;
         let mut cursor = Cursor::new(&pak);
 
-        let err = stage_ota_pak(&sink_path, pak.len() as u64, &mut cursor).unwrap_err();
+        let err =
+            stage_ota_pak_to_file_for_test(&sink_path, pak.len() as u64, &mut cursor).unwrap_err();
         assert!(matches!(err, OtaError::BadRequest(_)));
         // Sink MUST be erased to 0 bytes so no stale/partial data remains!
         assert_eq!(std::fs::metadata(&sink_path).unwrap().len(), 0);
@@ -531,7 +614,7 @@ mod tests {
         let truncated = &pak[..pak.len() - 1024];
         let mut cursor = Cursor::new(truncated);
 
-        let err = stage_ota_pak(&sink_path, full_len, &mut cursor).unwrap_err();
+        let err = stage_ota_pak_to_file_for_test(&sink_path, full_len, &mut cursor).unwrap_err();
         assert!(matches!(err, OtaError::BadRequest(_)));
         assert_eq!(std::fs::metadata(&sink_path).unwrap().len(), 0);
 
@@ -542,5 +625,171 @@ mod tests {
     fn rejects_oversize_content_length() {
         let err = validate_ota_content_length(u64::from(MTD9_PARTITION_SIZE) + 1).unwrap_err();
         assert!(matches!(err, OtaError::PayloadTooLarge(_)));
+    }
+
+    #[test]
+    fn live_stage_rejects_regular_file_and_non_mtd_char_device() {
+        let (pak, _) = make_valid_app_pak();
+
+        // Nonexistent path must NOT be created as a regular file.
+        let missing =
+            std::env::temp_dir().join(format!("argus-rl-ota-missing-{}.bin", std::process::id()));
+        let _ = std::fs::remove_file(&missing);
+        let mut cursor = Cursor::new(&pak);
+        let err = stage_ota_pak(&missing, pak.len() as u64, &mut cursor).unwrap_err();
+        assert!(matches!(err, OtaError::Internal(_)));
+        assert!(
+            !missing.exists(),
+            "live OTA must never create a regular file"
+        );
+
+        // Regular file must be rejected as non-character-device.
+        std::fs::write(&missing, b"existing").unwrap();
+        let mut cursor = Cursor::new(&pak);
+        let err = stage_ota_pak(&missing, pak.len() as u64, &mut cursor).unwrap_err();
+        assert!(matches!(err, OtaError::Internal(_)));
+        assert_eq!(std::fs::read(&missing).unwrap(), b"existing");
+        let _ = std::fs::remove_file(&missing);
+
+        // `/dev/null` is a char device, but `MEMGETBADBLOCK` returns ENOTTY and must
+        // NOT be silently swallowed.
+        let mut cursor = Cursor::new(&pak);
+        let err = stage_ota_pak(Path::new("/dev/null"), pak.len() as u64, &mut cursor).unwrap_err();
+        assert!(
+            matches!(err, OtaError::Internal(ref msg) if msg.contains("PEB 0")),
+            "expected PEB 0 MEMGETBADBLOCK failure on /dev/null, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn rejects_bad_peb0_before_committing_spub() {
+        let sink_path =
+            std::env::temp_dir().join(format!("argus-rl-ota-badpeb0-{}.bin", std::process::id()));
+        let _ = std::fs::remove_file(&sink_path);
+        let (pak, _) = make_valid_app_pak();
+        let mut cursor = Cursor::new(&pak);
+
+        let mut sink = FileTestSink {
+            path: sink_path.clone(),
+            bad_peb0: true,
+        };
+        let err = stage_ota_pak_with_sink(&mut sink, &sink_path, pak.len() as u64, &mut cursor)
+            .unwrap_err();
+        assert!(
+            matches!(err, OtaError::Internal(ref msg) if msg.contains("PEB 0")),
+            "got {err:?}"
+        );
+        // Never touched/created sink because PEB 0 failed pre-erase check.
+        assert!(!sink_path.exists());
+    }
+
+    #[test]
+    fn nandwrite_chunk_writer_drop_kills_and_reaps_child_without_finish_or_abort() {
+        let mut child = Command::new("/bin/sh")
+            .args(["-c", "sleep 30"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let pid = child.id() as libc::pid_t;
+        let stdin = child.stdin.take();
+
+        {
+            let _writer = NandwriteChunkWriter {
+                child,
+                stdin,
+                reaped: false,
+            };
+            // Drop without calling `finish()` or `abort()` (simulating early `?` error).
+        }
+
+        // Process MUST be killed AND reaped (not even a zombie -> ESRCH).
+        // SAFETY: `kill(pid, 0)` only checks process existence without sending a signal.
+        let rc = unsafe { libc::kill(pid, 0) };
+        let err = io::Error::last_os_error();
+        assert_eq!(rc, -1, "child pid {pid} still alive after Drop");
+        assert_eq!(
+            err.raw_os_error(),
+            Some(libc::ESRCH),
+            "expected ESRCH (reaped), got {err}"
+        );
+    }
+
+    #[test]
+    fn chunk_writer_drops_strictly_before_error_re_erase() {
+        struct RecordingWriter {
+            events: Arc<Mutex<Vec<&'static str>>>,
+            fail_on_write: bool,
+        }
+        impl Drop for RecordingWriter {
+            fn drop(&mut self) {
+                self.events.lock().unwrap().push("writer_drop");
+            }
+        }
+        impl OtaChunkWriter for RecordingWriter {
+            fn write_chunk(&mut self, _data: &[u8]) -> io::Result<()> {
+                if self.fail_on_write {
+                    Err(io::Error::other("simulated write failure"))
+                } else {
+                    Ok(())
+                }
+            }
+            fn finish(self: Box<Self>) -> io::Result<()> {
+                Ok(())
+            }
+            fn abort(self: Box<Self>) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        struct RecordingSink {
+            events: Arc<Mutex<Vec<&'static str>>>,
+        }
+        impl OtaSink for RecordingSink {
+            fn erase_all(&mut self) -> io::Result<()> {
+                self.events.lock().unwrap().push("erase_all");
+                Ok(())
+            }
+            fn ensure_peb0_good(&self) -> io::Result<()> {
+                Ok(())
+            }
+            fn next_good_peb(&self, rel_offset: u32) -> io::Result<u32> {
+                Ok(rel_offset)
+            }
+            fn plan_good_peb_end(&self, start_rel: u32, good_pebs: u32) -> io::Result<u32> {
+                Ok(start_rel + good_pebs * NAND_PEB_SIZE)
+            }
+            fn begin_write_at(
+                &mut self,
+                _rel_offset: u32,
+            ) -> io::Result<Box<dyn OtaChunkWriter + '_>> {
+                self.events.lock().unwrap().push("writer_start");
+                Ok(Box::new(RecordingWriter {
+                    events: Arc::clone(&self.events),
+                    fail_on_write: true,
+                }))
+            }
+        }
+
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let mut sink = RecordingSink {
+            events: Arc::clone(&events),
+        };
+        let (pak, _) = make_valid_app_pak();
+        let mut cursor = Cursor::new(&pak);
+
+        let err = stage_ota_pak_with_sink(
+            &mut sink,
+            Path::new("/dev/mtd9"),
+            pak.len() as u64,
+            &mut cursor,
+        )
+        .unwrap_err();
+        assert!(matches!(err, OtaError::Internal(_)));
+        assert_eq!(
+            *events.lock().unwrap(),
+            vec!["erase_all", "writer_start", "writer_drop", "erase_all"]
+        );
     }
 }

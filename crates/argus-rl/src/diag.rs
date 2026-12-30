@@ -210,13 +210,27 @@ fn append_log_tail(out: &mut String, path: &Path) {
     match read_tail(path, LOG_TAIL_MAX_BYTES) {
         Ok(bytes) => {
             let text = String::from_utf8_lossy(&bytes);
-            out.push_str(text.trim_end());
-            out.push('\n');
+            for line in text.trim_end().lines() {
+                if should_redact_log_line(line) {
+                    out.push_str("[REDACTED]\n");
+                } else {
+                    out.push_str(line);
+                    out.push('\n');
+                }
+            }
         }
         Err(e) => {
             let _ = writeln!(out, "(unavailable: {e})");
         }
     }
+}
+
+/// Returns `true` if a log line may contain credentials and must be redacted from `/api/v1/diag`.
+fn should_redact_log_line(line: &str) -> bool {
+    let lower = line.to_ascii_lowercase();
+    lower.contains("argus_rl_pass")
+        || lower.contains("cam_auth_pass")
+        || lower.contains("authorization:")
 }
 
 fn append_dmesg_tail(out: &mut String) {
@@ -291,7 +305,17 @@ mod tests {
         fs::write(root.join("proc/net/fib_trie"), "Main:\n  |-- 192.0.2.10\n").unwrap();
         fs::write(root.join("usr/imx415_day.cfg"), b"cfg").unwrap();
         fs::write(root.join("sd/argus-rl/boot.sh"), b"#!/bin/sh\n").unwrap();
-        fs::write(root.join("argus.log"), b"line1\nline2\n").unwrap();
+        fs::write(
+            root.join("argus.log"),
+            concat!(
+                "line1\n",
+                "ARGUS_RL_PASS=leaked-pass-1\n",
+                "cam_auth_pass=leaked-pass-2\n",
+                "Header Authorization: Basic YWRtaW46c2VjcmV0\n",
+                "line2\n",
+            ),
+        )
+        .unwrap();
 
         let secret_payload = b"ARGUS_RL_PASS='super-secret-must-not-leak'\n";
         let para_env = root.join("para/argus-rl.env");
@@ -315,7 +339,10 @@ mod tests {
         assert!(!report.contains("ARGUS_RL_PASS"));
         assert!(report.contains("imx415_day.cfg"));
         assert!(report.contains("boot.sh"));
-        assert!(report.contains("line2"));
+        assert!(report.contains("line1\n[REDACTED]\n[REDACTED]\n[REDACTED]\nline2\n"));
+        assert!(!report.contains("leaked-pass-1"));
+        assert!(!report.contains("leaked-pass-2"));
+        assert!(!report.contains("YWRtaW46c2VjcmV0"));
 
         fs::remove_file(&para_env).unwrap();
         let report_absent = collect_diagnostics(&paths);

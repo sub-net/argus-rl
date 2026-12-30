@@ -380,41 +380,51 @@ where
 
     /// Switch operating mode (`Auto` / `Day` / `Night`), immediately executing a
     /// hardware transition when forced to `Day` or `Night`.
+    ///
+    /// Commits `self.mode` only after the hardware transition succeeds. On partial
+    /// transition failure, clears `self.initialized` so a subsequent `set_mode`
+    /// (including restoring the previous mode) re-applies the full hardware sequence.
     pub fn set_mode(&mut self, mode: IrMode) -> Result<IrState> {
-        self.mode = mode;
-        self.reset_debounce();
         match mode {
             IrMode::Day => {
                 if !self.initialized || self.state != IrState::Day {
-                    self.apply_state(IrState::Day)?;
+                    if let Err(err) = self.apply_state(IrState::Day) {
+                        self.initialized = false;
+                        return Err(err);
+                    }
                     self.initialized = true;
                 }
             }
             IrMode::Night => {
                 if !self.initialized || self.state != IrState::Night {
-                    self.apply_state(IrState::Night)?;
+                    if let Err(err) = self.apply_state(IrState::Night) {
+                        self.initialized = false;
+                        return Err(err);
+                    }
                     self.initialized = true;
                 }
             }
             IrMode::Auto => {}
         }
+        self.mode = mode;
+        self.reset_debounce();
         Ok(self.state)
     }
 
     /// Update IR LED brightness percentage (`0..=100`).
     ///
     /// If currently in [`IrState::Night`], immediately applies the new duty cycle
-    /// to PWM1 (using `reload` when already enabled).
+    /// to PWM1 (using `reload` when already enabled) before committing `led_percent`.
     pub fn set_led_percent(&mut self, percent: u8) -> Result<()> {
         if percent > 100 {
             return Err(BoardError::InvalidArgument(format!(
                 "IR LED percent {percent} exceeds 100"
             )));
         }
-        self.config.led_percent = percent;
         if self.state == IrState::Night {
             self.ir_led.set_brightness_percent(percent)?;
         }
+        self.config.led_percent = percent;
         Ok(())
     }
 
@@ -993,5 +1003,71 @@ mod tests {
                 ]
             );
         });
+    }
+
+    #[test]
+    fn set_mode_keeps_previous_mode_on_partial_failure_and_allows_recovery() {
+        struct FailOnceIrCut {
+            log: EventLog,
+            fail_next: bool,
+        }
+
+        impl IrCutDriver for FailOnceIrCut {
+            fn set_state(&mut self, state: IrCutState) -> Result<()> {
+                if self.fail_next {
+                    self.fail_next = false;
+                    return Err(BoardError::InvalidArgument(
+                        "simulated ircut failure".to_owned(),
+                    ));
+                }
+                self.log.borrow_mut().push(format!("ircut:{state:?}"));
+                Ok(())
+            }
+
+            fn deenergize(&self) -> Result<()> {
+                Ok(())
+            }
+        }
+
+        let log: EventLog = Rc::new(RefCell::new(Vec::new()));
+        let isp = TraceIsp {
+            log: Rc::clone(&log),
+            lv_micro: AtomicU32::new(6_000_000),
+        };
+        let ircut = FailOnceIrCut {
+            log: Rc::clone(&log),
+            fail_next: false,
+        };
+        let ir_led = TraceIrLed {
+            log: Rc::clone(&log),
+            duty: 0,
+        };
+
+        let mut cfg = test_config();
+        cfg.initial_mode = IrMode::Day;
+        let mut ctrl = DayNightController::new(cfg, isp, ircut, ir_led, NoAdc).unwrap();
+        ctrl.apply_initial().unwrap();
+        assert_eq!(ctrl.mode(), IrMode::Day);
+        assert_eq!(ctrl.state(), IrState::Day);
+
+        // Inject failure during Day -> Night after ISP already switched to Night
+        ctrl.ircut.fail_next = true;
+        log.borrow_mut().clear();
+        assert!(ctrl.set_mode(IrMode::Night).is_err());
+
+        // Mode & state remain Day (not prematurely mutated to Night)
+        assert_eq!(ctrl.mode(), IrMode::Day);
+        assert_eq!(ctrl.state(), IrState::Day);
+
+        // Re-applying Day re-runs full Day transition because `initialized` was cleared
+        log.borrow_mut().clear();
+        ctrl.set_mode(IrMode::Day).unwrap();
+        assert_eq!(ctrl.mode(), IrMode::Day);
+        assert_eq!(ctrl.state(), IrState::Day);
+        assert!(
+            log.borrow()
+                .iter()
+                .any(|e| e == "isp:reload:isp520_imx415_day.cfg")
+        );
     }
 }

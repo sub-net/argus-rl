@@ -8,6 +8,11 @@
 //! - Timeout: `ioctl(fd, WDIOC_SETTIMEOUT, &mut secs)` / `WDIOC_GETTIMEOUT`
 //! - Magic close: `write(fd, b"V", 1)` before `close(fd)` cleanly disarms the hardware
 //!   watchdog (when `CONFIG_WATCHDOG_NOWAYOUT` is not set).
+//!
+//! **Release `panic = "abort"` caveat:** `Drop` does not run when a release binary
+//! aborts on panic (which is desirable for an unrecoverable crash so the hardware
+//! watchdog reboots the device). Always call [`Watchdog::disarm`] explicitly during
+//! orderly `SIGINT`/`SIGTERM` shutdown.
 
 use std::fs::{File, OpenOptions};
 use std::io::{self, Write};

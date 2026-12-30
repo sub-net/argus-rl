@@ -81,6 +81,17 @@ pub const DEFAULT_MOTION_POLL_INTERVAL: Duration = Duration::from_millis(250);
 /// Default 1 Hz hardware watchdog keepalive interval when `--watchdog` is enabled.
 pub const DEFAULT_WATCHDOG_PET_INTERVAL: Duration = Duration::from_secs(1);
 
+/// Default minimum elapsed timeout window (`10 s`, paired with `>= 20` consecutive
+/// timeouts) before a video stream is marked stalled / `/healthz` reports `"degraded"`.
+pub const DEFAULT_STREAM_STALL_DURATION: Duration = Duration::from_secs(10);
+
+/// Consecutive pull timeouts required (alongside `stream_stall_duration`) to flag an
+/// encoder stream stall.
+const STREAM_STALL_TIMEOUT_THRESHOLD: u32 = 20;
+
+/// Exact 16 kHz mono AAC-LC frame duration (1024 samples = `64_000 us` = exact 1024 RTP ticks).
+const AUDIO_FRAME_STEP_US: u64 = 64_000;
+
 /// Injectable reboot callback (live default runs `sync()` + `libc::reboot(RB_AUTOBOOT)`).
 pub type RebootHook = Arc<dyn Fn() + Send + Sync>;
 
@@ -105,9 +116,12 @@ pub struct DaemonRuntime {
     pub ir_poll_interval: Duration,
     pub motion_poll_interval: Duration,
     pub watchdog_pet_interval: Duration,
+    pub stream_stall_duration: Duration,
     pub fast_ir_delays: bool,
     pub mock_ircut_pulse: Duration,
     pub reboot_hook: Option<RebootHook>,
+    #[cfg(test)]
+    pub use_file_ota_test_sink: bool,
 }
 
 impl Default for DaemonRuntime {
@@ -120,24 +134,38 @@ impl Default for DaemonRuntime {
             ir_poll_interval: DEFAULT_IR_POLL_INTERVAL,
             motion_poll_interval: DEFAULT_MOTION_POLL_INTERVAL,
             watchdog_pet_interval: DEFAULT_WATCHDOG_PET_INTERVAL,
+            stream_stall_duration: DEFAULT_STREAM_STALL_DURATION,
             fast_ir_delays: false,
             mock_ircut_pulse: Duration::from_millis(1),
             reboot_hook: None,
+            #[cfg(test)]
+            use_file_ota_test_sink: false,
         }
     }
 }
 
 /// Execute `sync()` + `libc::reboot(RB_AUTOBOOT)` (or the test-injected `reboot_hook`).
-fn perform_reboot(runtime: &DaemonRuntime) {
+///
+/// Under `--dry-run-mock` without a custom `reboot_hook`, this ALWAYS acts as a safe
+/// no-op and never invokes `libc::reboot` on the host.
+fn perform_reboot(dry_run_mock: bool, runtime: &DaemonRuntime) {
     if let Some(ref hook) = runtime.reboot_hook {
         hook();
+        return;
+    }
+    if dry_run_mock {
+        eprintln!("argus-rl: --dry-run-mock: skipping host libc::reboot");
         return;
     }
     eprintln!("argus-rl: syncing filesystems and rebooting...");
     // SAFETY: POSIX `sync()` and Linux `reboot(RB_AUTOBOOT)` are standard syscalls.
     unsafe {
         libc::sync();
-        libc::reboot(libc::RB_AUTOBOOT);
+    }
+    let rc = unsafe { libc::reboot(libc::RB_AUTOBOOT) };
+    if rc != 0 {
+        let err = std::io::Error::last_os_error();
+        eprintln!("argus-rl: libc::reboot(RB_AUTOBOOT) failed (rc={rc}): {err}");
     }
 }
 
@@ -257,9 +285,9 @@ impl<I: IspControl + Send> IrBridge<I> {
         sync_ir_metrics(&self.metrics, st);
     }
 
-    fn wait_interval(&self, interval: Duration, shutdown: &AtomicBool) {
+    fn wait_interval(&self, interval: Duration, stop: &AtomicBool) {
         let guard = self.wake_lock.lock().unwrap_or_else(|e| e.into_inner());
-        if shutdown.load(Ordering::Relaxed) {
+        if stop.load(Ordering::Acquire) {
             return;
         }
         let _ = self.wake_cvar.wait_timeout(guard, interval);
@@ -279,6 +307,8 @@ struct DaemonHttpHooks<B: HdalBackend, I: IspControl + Send + 'static> {
     diag_paths: DiagPaths,
     smoke_candidates: Vec<PathBuf>,
     ota_mtd9_path: Option<PathBuf>,
+    #[cfg(test)]
+    use_file_ota_test_sink: bool,
     shutdown: Arc<AtomicBool>,
     reboot_requested: Arc<AtomicBool>,
 }
@@ -321,6 +351,24 @@ impl<B: HdalBackend, I: IspControl + Send + 'static> HttpHooks for DaemonHttpHoo
         self.ota_mtd9_path.as_deref()
     }
 
+    #[cfg(test)]
+    fn stage_ota(
+        &self,
+        content_length: u64,
+        reader: &mut dyn std::io::Read,
+    ) -> Result<crate::ota::OtaOutcome, crate::ota::OtaError> {
+        let Some(path) = self.ota_mtd9_path.as_deref() else {
+            return Err(crate::ota::OtaError::Internal(
+                "OTA staging disabled".to_owned(),
+            ));
+        };
+        if self.use_file_ota_test_sink {
+            crate::ota::stage_ota_pak_to_file_for_test(path, content_length, &mut *reader)
+        } else {
+            crate::ota::stage_ota_pak(path, content_length, &mut *reader)
+        }
+    }
+
     fn request_reboot(&self) {
         self.reboot_requested.store(true, Ordering::Release);
         self.shutdown.store(true, Ordering::SeqCst);
@@ -332,6 +380,8 @@ struct DegradedHttpHooks {
     diag_paths: DiagPaths,
     smoke_candidates: Vec<PathBuf>,
     ota_mtd9_path: Option<PathBuf>,
+    #[cfg(test)]
+    use_file_ota_test_sink: bool,
     shutdown: Arc<AtomicBool>,
     reboot_requested: Arc<AtomicBool>,
 }
@@ -367,6 +417,24 @@ impl HttpHooks for DegradedHttpHooks {
 
     fn ota_mtd9_path(&self) -> Option<&Path> {
         self.ota_mtd9_path.as_deref()
+    }
+
+    #[cfg(test)]
+    fn stage_ota(
+        &self,
+        content_length: u64,
+        reader: &mut dyn std::io::Read,
+    ) -> Result<crate::ota::OtaOutcome, crate::ota::OtaError> {
+        let Some(path) = self.ota_mtd9_path.as_deref() else {
+            return Err(crate::ota::OtaError::Internal(
+                "OTA staging disabled".to_owned(),
+            ));
+        };
+        if self.use_file_ota_test_sink {
+            crate::ota::stage_ota_pak_to_file_for_test(path, content_length, &mut *reader)
+        } else {
+            crate::ota::stage_ota_pak(path, content_length, &mut *reader)
+        }
     }
 
     fn request_reboot(&self) {
@@ -409,13 +477,21 @@ where
         diag_paths: runtime.diag_paths.clone(),
         smoke_candidates: runtime.smoke_candidates.clone(),
         ota_mtd9_path: args.ota_mtd9_device.clone(),
+        #[cfg(test)]
+        use_file_ota_test_sink: runtime.use_file_ota_test_sink,
         shutdown: Arc::clone(&shutdown),
         reboot_requested: Arc::clone(&reboot_requested),
     });
 
-    let http_handle =
-        HttpServerHandle::start(args.http_bind, metrics, auth, hooks, Arc::clone(&shutdown))
-            .map_err(|e| format!("HTTP bind {} in degraded mode: {e}", args.http_bind))?;
+    let http_handle = HttpServerHandle::start(
+        args.http_bind,
+        metrics,
+        auth,
+        args.allow_unauthenticated_admin,
+        hooks,
+        Arc::clone(&shutdown),
+    )
+    .map_err(|e| format!("HTTP bind {} in degraded mode: {e}", args.http_bind))?;
     let http_addr = http_handle.local_addr();
 
     on_ready(BoundEndpoints {
@@ -435,7 +511,7 @@ where
     http_handle.stop_and_join();
 
     if reboot_requested.load(Ordering::Acquire) {
-        perform_reboot(runtime);
+        perform_reboot(args.dry_run_mock, runtime);
     }
     Ok(())
 }
@@ -561,7 +637,7 @@ where
 
     // All HDAL, IR, and Watchdog RAII guards have been dropped cleanly by this point!
     if reboot_requested.load(Ordering::Acquire) {
-        perform_reboot(runtime);
+        perform_reboot(args.dry_run_mock, runtime);
         return res;
     }
 
@@ -1043,6 +1119,8 @@ where
         diag_paths: runtime.diag_paths.clone(),
         smoke_candidates: runtime.smoke_candidates.clone(),
         ota_mtd9_path: args.ota_mtd9_device.clone(),
+        #[cfg(test)]
+        use_file_ota_test_sink: runtime.use_file_ota_test_sink,
         shutdown: Arc::clone(&shutdown),
         reboot_requested,
     });
@@ -1050,6 +1128,7 @@ where
         args.http_bind,
         Arc::clone(&metrics),
         auth,
+        args.allow_unauthenticated_admin,
         http_hooks,
         Arc::clone(&shutdown),
     ) {
@@ -1082,11 +1161,21 @@ where
     let ir_poll_interval = runtime.ir_poll_interval;
     let motion_poll_interval = runtime.motion_poll_interval;
     let watchdog_pet_interval = runtime.watchdog_pet_interval;
+    let stream_stall_duration = runtime.stream_stall_duration;
     let tick_interval = motion_poll_interval
         .min(ir_poll_interval)
         .min(watchdog_pet_interval);
 
     let pipeline_epoch = Instant::now();
+    // Shared latch between `/main` video and `/main` audio: when `/main` video sees
+    // `raw_us == 0` (or non-increasing) and latches onto `pipeline_epoch`, `/main`
+    // audio immediately latches onto the SAME `pipeline_epoch` (with exact 64 ms
+    // sample-clock steps) instead of staying on an independent HDAL uptime epoch.
+    let main_wallclock_latch = Arc::new(AtomicBool::new(false));
+    // Separate stop flag for `t_board` so `/dev/watchdog` stays petted while HTTP,
+    // RTSP, and HDAL pull threads drain during shutdown, and is only stopped right
+    // before `wdt.disarm()` magic-close `'V'`.
+    let board_stop = AtomicBool::new(false);
 
     let (main_res, sub_res, audio_res) = std::thread::scope(|s| {
         let t_main = s.spawn(|| {
@@ -1096,7 +1185,9 @@ where
                 &main_track,
                 &metrics.main,
                 pipeline_epoch,
+                Some(Arc::clone(&main_wallclock_latch)),
                 timeout_ms,
+                stream_stall_duration,
                 &shutdown,
             );
             if res.is_err() {
@@ -1112,7 +1203,9 @@ where
                 &sub_track,
                 &metrics.sub,
                 pipeline_epoch,
+                None,
                 timeout_ms,
+                stream_stall_duration,
                 &shutdown,
             );
             if res.is_err() {
@@ -1128,6 +1221,7 @@ where
                     audio_track,
                     &metrics,
                     pipeline_epoch,
+                    Some(Arc::clone(&main_wallclock_latch)),
                     timeout_ms,
                     &shutdown,
                 );
@@ -1145,14 +1239,16 @@ where
             let mut last_motion_poll = Instant::now() - motion_poll_interval;
             let mut last_wdt_pet = Instant::now();
 
-            while !shutdown.load(Ordering::Relaxed) {
-                if last_motion_poll.elapsed() >= motion_poll_interval {
-                    ir_bridge.poll_motion_once(&mut motion);
-                    last_motion_poll = Instant::now();
-                }
-                if last_ir_poll.elapsed() >= ir_poll_interval {
-                    ir_bridge.poll_ir_once();
-                    last_ir_poll = Instant::now();
+            while !board_stop.load(Ordering::Acquire) {
+                if !shutdown.load(Ordering::Relaxed) {
+                    if last_motion_poll.elapsed() >= motion_poll_interval {
+                        ir_bridge.poll_motion_once(&mut motion);
+                        last_motion_poll = Instant::now();
+                    }
+                    if last_ir_poll.elapsed() >= ir_poll_interval {
+                        ir_bridge.poll_ir_once();
+                        last_ir_poll = Instant::now();
+                    }
                 }
                 if let Some(wdt) = watchdog.as_mut()
                     && last_wdt_pet.elapsed() >= watchdog_pet_interval
@@ -1162,7 +1258,7 @@ where
                     }
                     last_wdt_pet = Instant::now();
                 }
-                ir_bridge.wait_interval(tick_interval, &shutdown);
+                ir_bridge.wait_interval(tick_interval, &board_stop);
             }
         });
 
@@ -1175,12 +1271,11 @@ where
             std::thread::sleep(Duration::from_millis(25));
         }
 
-        // Wake board thread immediately and stop network servers before HDAL teardown.
-        ir_bridge.notify();
+        // Stop network servers and pull threads FIRST while `t_board` continues petting
+        // `/dev/watchdog` so slow teardown cannot trigger a spurious hardware reset.
         http_handle.stop_and_join();
         rtsp_handle.shutdown_and_join();
 
-        let _ = t_board.join();
         let r_main = t_main
             .join()
             .unwrap_or_else(|_| Err("main pull thread panicked".to_owned()));
@@ -1193,6 +1288,12 @@ where
                 .unwrap_or_else(|_| Err("audio pull thread panicked".to_owned())),
             None => Ok(()),
         };
+
+        // Now wake and join `t_board` immediately before `wdt.disarm()` (`'V'`).
+        board_stop.store(true, Ordering::SeqCst);
+        ir_bridge.notify();
+        let _ = t_board.join();
+
         (r_main, r_sub, r_audio)
     });
 
@@ -1224,25 +1325,46 @@ const MIN_MONOTONIC_STEP_US: u64 = 1_000;
 /// Passes valid, strictly increasing hardware timestamps (`raw_us > 0` and
 /// `raw_us > last_raw_us`) through verbatim. If the hardware encoder leaves
 /// `timestamp` stuck at `0` (observed on live Novatek HDAL video encoders) or
-/// ever stops advancing / jumps backwards, this permanently latches onto a
-/// monotonic wall-clock offset from the shared `pipeline_epoch` so video and
-/// audio streams stay aligned and never emit `0` or non-increasing DTS values.
+/// ever stops advancing / jumps backwards, this permanently latches onto fallback
+/// mode:
+/// - **Wall-clock mode (`new`):** monotonic offset from the shared `pipeline_epoch`
+///   clamped to `>= last_emitted_us + 1_000` (never `0`).
+/// - **Fixed sample-clock mode (`new_fixed_step`):** anchors the first fallback frame
+///   to `pipeline_epoch` (or `last_emitted_us + step_us` if switching mid-stream), then
+///   advances by exact `step_us` per frame (e.g. `64_000 us` = exact 1024 samples @
+///   16 kHz AAC) so MP4/HLS audio duration stays sample-accurate with zero drift.
 struct MonotonicTimestamp {
     epoch: Instant,
     last_raw_us: u64,
     last_emitted_us: u64,
     using_fallback: bool,
     fallback_offset_us: u64,
+    fixed_fallback_step_us: Option<u64>,
+    shared_latch: Option<Arc<AtomicBool>>,
 }
 
 impl MonotonicTimestamp {
-    fn new(epoch: Instant) -> Self {
+    fn new(epoch: Instant, shared_latch: Option<Arc<AtomicBool>>) -> Self {
         Self {
             epoch,
             last_raw_us: 0,
             last_emitted_us: 0,
             using_fallback: false,
             fallback_offset_us: 0,
+            fixed_fallback_step_us: None,
+            shared_latch,
+        }
+    }
+
+    fn new_fixed_step(epoch: Instant, step_us: u64, shared_latch: Option<Arc<AtomicBool>>) -> Self {
+        Self {
+            epoch,
+            last_raw_us: 0,
+            last_emitted_us: 0,
+            using_fallback: false,
+            fallback_offset_us: 0,
+            fixed_fallback_step_us: Some(step_us.max(MIN_MONOTONIC_STEP_US)),
+            shared_latch,
         }
     }
 
@@ -1254,10 +1376,34 @@ impl MonotonicTimestamp {
 
     #[inline]
     fn next_at(&mut self, raw_us: u64, elapsed_us: u64) -> u64 {
-        if !self.using_fallback && raw_us > 0 && raw_us > self.last_raw_us {
+        let peer_latched = self
+            .shared_latch
+            .as_ref()
+            .is_some_and(|flag| flag.load(Ordering::Acquire));
+
+        if !self.using_fallback && !peer_latched && raw_us > 0 && raw_us > self.last_raw_us {
             self.last_raw_us = raw_us;
             self.last_emitted_us = raw_us;
             return raw_us;
+        }
+
+        if let Some(ref flag) = self.shared_latch {
+            flag.store(true, Ordering::Release);
+        }
+
+        if let Some(step_us) = self.fixed_fallback_step_us {
+            let emitted = if !self.using_fallback {
+                self.using_fallback = true;
+                if self.last_emitted_us > 0 {
+                    self.last_emitted_us.saturating_add(step_us)
+                } else {
+                    elapsed_us.max(MIN_MONOTONIC_STEP_US)
+                }
+            } else {
+                self.last_emitted_us.saturating_add(step_us)
+            };
+            self.last_emitted_us = emitted;
+            return emitted;
         }
 
         if !self.using_fallback {
@@ -1285,21 +1431,75 @@ impl MonotonicTimestamp {
     }
 }
 
+/// Tracks consecutive video encoder pull timeouts to flag stalls in `/healthz`
+/// and auto-recover cleanly when frames resume.
+struct StreamStallTracker {
+    consecutive_timeouts: u32,
+    first_timeout_at: Option<Instant>,
+    min_timeouts: u32,
+    min_duration: Duration,
+    stalled: bool,
+}
+
+impl StreamStallTracker {
+    fn new(min_timeouts: u32, min_duration: Duration) -> Self {
+        Self {
+            consecutive_timeouts: 0,
+            first_timeout_at: None,
+            min_timeouts,
+            min_duration,
+            stalled: false,
+        }
+    }
+
+    /// Record a successfully pulled frame. Returns `true` if recovering from a stall.
+    #[inline]
+    fn on_frame(&mut self) -> bool {
+        self.consecutive_timeouts = 0;
+        self.first_timeout_at = None;
+        let was_stalled = self.stalled;
+        self.stalled = false;
+        was_stalled
+    }
+
+    /// Record a pull timeout at `now`. Returns `true` on the transition into stalled state.
+    #[inline]
+    fn on_timeout(&mut self, now: Instant) -> bool {
+        self.consecutive_timeouts = self.consecutive_timeouts.saturating_add(1);
+        let first = *self.first_timeout_at.get_or_insert(now);
+        if !self.stalled
+            && self.consecutive_timeouts >= self.min_timeouts
+            && now.saturating_duration_since(first) >= self.min_duration
+        {
+            self.stalled = true;
+            return true;
+        }
+        false
+    }
+}
+
 /// Dedicated video encoder pull loop: zero per-frame heap allocations on the hot path.
+#[allow(clippy::too_many_arguments)]
 fn pull_stream_loop<B: HdalBackend>(
     name: &'static str,
     enc: &StartedVideoEnc<'_, B>,
     track: &TrackHandle,
     counters: &StreamCounters,
     pipeline_epoch: Instant,
+    shared_latch: Option<Arc<AtomicBool>>,
     timeout_ms: i32,
+    stall_duration: Duration,
     shutdown: &AtomicBool,
 ) -> Result<(), String> {
-    let mut ts = MonotonicTimestamp::new(pipeline_epoch);
+    let mut ts = MonotonicTimestamp::new(pipeline_epoch, shared_latch);
+    let mut stall = StreamStallTracker::new(STREAM_STALL_TIMEOUT_THRESHOLD, stall_duration);
     while !shutdown.load(Ordering::Relaxed) {
         let t0 = Instant::now();
         match enc.pull_frame(timeout_ms) {
             Ok(guard) => {
+                if stall.on_frame() {
+                    eprintln!("argus-rl: [{name}] encoder stream recovered");
+                }
                 let pack_count = guard.pack_count().min(4);
                 let mut packs: [(&[u8], &[u8]); 4] = [(&[], &[]); 4];
                 let mut total_bytes = 0u64;
@@ -1328,6 +1528,13 @@ fn pull_stream_loop<B: HdalBackend>(
                     .map_err(|e| format!("[{name}] release_out_buf failed: {e}"))?;
             }
             Err(err) if err.is_timeout() => {
+                if stall.on_timeout(Instant::now()) {
+                    counters.set_stalled(true);
+                    eprintln!(
+                        "argus-rl: [{name}] encoder stall detected ({} consecutive timeouts)",
+                        stall.consecutive_timeouts
+                    );
+                }
                 if t0.elapsed() < Duration::from_millis(5) {
                     std::thread::sleep(Duration::from_millis(10));
                 }
@@ -1346,10 +1553,12 @@ fn pull_audio_loop<B: HdalBackend>(
     track: &AudioTrackHandle,
     metrics: &DaemonMetrics,
     pipeline_epoch: Instant,
+    shared_latch: Option<Arc<AtomicBool>>,
     timeout_ms: i32,
     shutdown: &AtomicBool,
 ) -> Result<(), String> {
-    let mut ts = MonotonicTimestamp::new(pipeline_epoch);
+    let mut ts =
+        MonotonicTimestamp::new_fixed_step(pipeline_epoch, AUDIO_FRAME_STEP_US, shared_latch);
     while !shutdown.load(Ordering::Relaxed) {
         let t0 = Instant::now();
         match aenc.pull_frame(timeout_ms) {
@@ -1817,6 +2026,7 @@ mod e2e_tests {
             watchdog: true,
             recovery_on_hdal_error: false,
             ota_mtd9_device: None,
+            allow_unauthenticated_admin: false,
             dry_run_mock: true,
         };
         let runtime = DaemonRuntime {
@@ -1829,7 +2039,7 @@ mod e2e_tests {
             watchdog_pet_interval: Duration::from_millis(20),
             fast_ir_delays: true,
             mock_ircut_pulse: Duration::from_millis(1),
-            reboot_hook: None,
+            ..DaemonRuntime::default()
         };
 
         let mock_run = mock.clone();
@@ -2180,6 +2390,7 @@ mod e2e_tests {
             watchdog: false,
             recovery_on_hdal_error: false,
             ota_mtd9_device: None,
+            allow_unauthenticated_admin: false,
             dry_run_mock: true,
         };
         let runtime = DaemonRuntime {
@@ -2192,7 +2403,7 @@ mod e2e_tests {
             watchdog_pet_interval: Duration::from_millis(50),
             fast_ir_delays: true,
             mock_ircut_pulse: Duration::from_millis(1),
-            reboot_hook: None,
+            ..DaemonRuntime::default()
         };
 
         let mock_run = mock.clone();
@@ -2284,7 +2495,8 @@ mod e2e_tests {
             watchdog: false,
             recovery_on_hdal_error: true,
             ota_mtd9_device: Some(ota_sink.clone()),
-            dry_run_mock: true,
+            allow_unauthenticated_admin: false,
+            dry_run_mock: false,
         };
         let runtime = DaemonRuntime {
             board_paths: board.board_paths().clone(),
@@ -2299,6 +2511,8 @@ mod e2e_tests {
             reboot_hook: Some(Arc::new(move || {
                 reboot_called_hook.store(true, Ordering::SeqCst);
             })),
+            use_file_ota_test_sink: true,
+            ..DaemonRuntime::default()
         };
 
         let shutdown_run = Arc::clone(&shutdown);
@@ -2495,6 +2709,7 @@ mod e2e_tests {
             watchdog: true,
             recovery_on_hdal_error: false,
             ota_mtd9_device: None,
+            allow_unauthenticated_admin: true,
             dry_run_mock: true,
         };
         let runtime = DaemonRuntime {
@@ -2517,6 +2732,7 @@ mod e2e_tests {
                 assert!(fs::read_to_string(&wdt_path).unwrap().ends_with('V'));
                 reboot_verified_hook.store(true, Ordering::SeqCst);
             })),
+            ..DaemonRuntime::default()
         };
 
         let daemon_thread = std::thread::spawn(move || {
@@ -2545,7 +2761,7 @@ mod e2e_tests {
     #[test]
     fn monotonic_timestamp_all_zero_raw_is_strictly_increasing_and_nonzero() {
         let epoch = Instant::now();
-        let mut ts = MonotonicTimestamp::new(epoch);
+        let mut ts = MonotonicTimestamp::new(epoch, None);
 
         // Even at elapsed == 0 and bursty sub-ms deltas, emitted timestamps are
         // never 0 and always strictly advance by at least MIN_MONOTONIC_STEP_US.
@@ -2561,7 +2777,7 @@ mod e2e_tests {
         assert!(t0 > 0 && t1 > t0 && t2 > t1 && t3 > t2);
 
         // Exercise the live `Instant::elapsed()` path as well.
-        let mut live = MonotonicTimestamp::new(Instant::now());
+        let mut live = MonotonicTimestamp::new(Instant::now(), None);
         let a = live.next(0);
         let b = live.next(0);
         let c = live.next(0);
@@ -2573,7 +2789,7 @@ mod e2e_tests {
     #[test]
     fn monotonic_timestamp_stuck_or_backwards_raw_latches_to_monotonic_fallback() {
         let epoch = Instant::now();
-        let mut ts = MonotonicTimestamp::new(epoch);
+        let mut ts = MonotonicTimestamp::new(epoch, None);
 
         // Valid strictly increasing hardware timestamps pass through verbatim.
         assert_eq!(ts.next_at(1_000_000, 10_000), 1_000_000);
@@ -2596,7 +2812,7 @@ mod e2e_tests {
     #[test]
     fn monotonic_timestamp_valid_increasing_raw_preserved_verbatim() {
         let epoch = Instant::now();
-        let mut ts = MonotonicTimestamp::new(epoch);
+        let mut ts = MonotonicTimestamp::new(epoch, None);
 
         for i in 1..=5u64 {
             let raw = i * 40_000;
@@ -2609,12 +2825,53 @@ mod e2e_tests {
     #[test]
     fn monotonic_timestamp_shared_epoch_aligns_video_and_audio_on_fallback() {
         let epoch = Instant::now();
-        let mut video = MonotonicTimestamp::new(epoch);
-        let mut audio = MonotonicTimestamp::new(epoch);
+        let latch = Arc::new(AtomicBool::new(false));
+        let mut video = MonotonicTimestamp::new(epoch, Some(Arc::clone(&latch)));
+        let mut audio = MonotonicTimestamp::new_fixed_step(
+            epoch,
+            AUDIO_FRAME_STEP_US,
+            Some(Arc::clone(&latch)),
+        );
 
+        // Video sees raw_us == 0 and trips the shared wall-clock latch.
         assert_eq!(video.next_at(0, 40_000), 40_000);
-        assert_eq!(audio.next_at(0, 64_000), 64_000);
+        assert!(latch.load(Ordering::Acquire));
+
+        // Even when audio receives a non-zero HDAL uptime timestamp (e.g. 99 s),
+        // the shared latch forces audio onto the SAME `pipeline_epoch`, advancing
+        // by exact sample-clock 64_000 us (= 1024 samples @ 16 kHz) regardless of jitter!
+        assert_eq!(audio.next_at(99_000_000, 64_000), 64_000);
         assert_eq!(video.next_at(0, 80_000), 80_000);
-        assert_eq!(audio.next_at(0, 128_000), 128_000);
+        assert_eq!(audio.next_at(99_064_000, 125_500), 128_000);
+        assert_eq!(audio.next_at(99_128_000, 199_900), 192_000);
+
+        // Mid-stream switch from valid raw_us advances by exact +64_000 us too.
+        let mut audio_mid = MonotonicTimestamp::new_fixed_step(epoch, AUDIO_FRAME_STEP_US, None);
+        assert_eq!(audio_mid.next_at(500_000, 10_000), 500_000);
+        assert_eq!(audio_mid.next_at(500_000, 75_000), 564_000);
+        assert_eq!(audio_mid.next_at(500_000, 130_000), 628_000);
+    }
+
+    #[test]
+    fn stream_stall_tracker_detects_stall_and_auto_recovers() {
+        let t0 = Instant::now();
+        let mut tracker = StreamStallTracker::new(20, Duration::from_secs(10));
+
+        // 19 timeouts over 10+ s is not enough.
+        for i in 0..19u64 {
+            assert!(!tracker.on_timeout(t0 + Duration::from_millis(i * 600)));
+        }
+        assert!(!tracker.stalled);
+
+        // 20th timeout past 10 s triggers stall transition once.
+        assert!(tracker.on_timeout(t0 + Duration::from_secs(11)));
+        assert!(tracker.stalled);
+        // Subsequent timeouts stay stalled without re-firing transition.
+        assert!(!tracker.on_timeout(t0 + Duration::from_secs(12)));
+
+        // Receiving a frame clears stall and reports recovery.
+        assert!(tracker.on_frame());
+        assert!(!tracker.stalled);
+        assert!(!tracker.on_frame());
     }
 }
