@@ -4,6 +4,9 @@ Cleanroom Rust IP camera daemon and Novatek HDAL/board crates targeting ARMv7 ha
 
 Zero bloated dependencies: `rtsp-server` and `nvt-pak` use pure Rust `std`, and all hardware/daemon crates depend only on `libc` and workspace crates.
 
+- **Canonical repository:** <https://git.exil.es/Sub-Net-Public/argus-rl>
+- **GitHub mirror:** <https://github.com/sub-net/argus-rl> · **All Sub-Net OSS:** <https://github.com/sub-net>
+
 > **Hardware Compatibility & Brick/Recovery Warning**
 >
 > - **Tested ONLY on Reolink RLC-820A board revision `IPC_56064M8MP` (Novatek NT98566 / NA51089).**
