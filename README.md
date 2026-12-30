@@ -75,7 +75,7 @@ chmod 600 /tmp/auth.env
 ./scripts/build-mtd5-pak.sh \
   --bin-dir target/armv7-unknown-linux-gnueabihf/release \
   --nvt-pak target/release/nvt-pak \
-  --version v0.4.0 \
+  --version v0.4.1 \
   --auth-env /tmp/auth.env \
   --out-dir target/pak
 

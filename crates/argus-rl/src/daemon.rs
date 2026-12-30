@@ -1086,6 +1086,8 @@ where
         .min(ir_poll_interval)
         .min(watchdog_pet_interval);
 
+    let pipeline_epoch = Instant::now();
+
     let (main_res, sub_res, audio_res) = std::thread::scope(|s| {
         let t_main = s.spawn(|| {
             let res = pull_stream_loop(
@@ -1093,6 +1095,7 @@ where
                 &run_enc_main,
                 &main_track,
                 &metrics.main,
+                pipeline_epoch,
                 timeout_ms,
                 &shutdown,
             );
@@ -1108,6 +1111,7 @@ where
                 &run_enc_sub,
                 &sub_track,
                 &metrics.sub,
+                pipeline_epoch,
                 timeout_ms,
                 &shutdown,
             );
@@ -1119,7 +1123,14 @@ where
 
         let t_audio = match (run_aenc.as_ref(), main_audio_track.as_ref()) {
             (Some(aenc_ref), Some(audio_track)) => Some(s.spawn(|| {
-                let res = pull_audio_loop(aenc_ref, audio_track, &metrics, timeout_ms, &shutdown);
+                let res = pull_audio_loop(
+                    aenc_ref,
+                    audio_track,
+                    &metrics,
+                    pipeline_epoch,
+                    timeout_ms,
+                    &shutdown,
+                );
                 if res.is_err() {
                     shutdown.store(true, Ordering::SeqCst);
                 }
@@ -1202,15 +1213,89 @@ where
     Ok(())
 }
 
+/// Minimum timestamp step in microseconds (`1 ms`) when synthesizing fallback
+/// timestamps. At `90 kHz` video clock this advances by `>= 90` ticks and at
+/// `16 kHz` audio clock by `>= 16` ticks, guaranteeing strictly increasing RTP
+/// timestamps even for back-to-back burst frames.
+const MIN_MONOTONIC_STEP_US: u64 = 1_000;
+
+/// Per-stream monotonic microsecond timestamp sanitizer with zero heap allocation.
+///
+/// Passes valid, strictly increasing hardware timestamps (`raw_us > 0` and
+/// `raw_us > last_raw_us`) through verbatim. If the hardware encoder leaves
+/// `timestamp` stuck at `0` (observed on live Novatek HDAL video encoders) or
+/// ever stops advancing / jumps backwards, this permanently latches onto a
+/// monotonic wall-clock offset from the shared `pipeline_epoch` so video and
+/// audio streams stay aligned and never emit `0` or non-increasing DTS values.
+struct MonotonicTimestamp {
+    epoch: Instant,
+    last_raw_us: u64,
+    last_emitted_us: u64,
+    using_fallback: bool,
+    fallback_offset_us: u64,
+}
+
+impl MonotonicTimestamp {
+    fn new(epoch: Instant) -> Self {
+        Self {
+            epoch,
+            last_raw_us: 0,
+            last_emitted_us: 0,
+            using_fallback: false,
+            fallback_offset_us: 0,
+        }
+    }
+
+    #[inline]
+    fn next(&mut self, raw_us: u64) -> u64 {
+        let elapsed_us = self.epoch.elapsed().as_micros().min(u128::from(u64::MAX)) as u64;
+        self.next_at(raw_us, elapsed_us)
+    }
+
+    #[inline]
+    fn next_at(&mut self, raw_us: u64, elapsed_us: u64) -> u64 {
+        if !self.using_fallback && raw_us > 0 && raw_us > self.last_raw_us {
+            self.last_raw_us = raw_us;
+            self.last_emitted_us = raw_us;
+            return raw_us;
+        }
+
+        if !self.using_fallback {
+            self.using_fallback = true;
+            // If we already emitted valid hardware timestamps before switching
+            // to fallback, anchor the monotonic clock just above the last
+            // emitted value so timestamps never jump backwards and still pace
+            // at real wall-clock speed. If `raw_us` was 0 from frame 0, offset
+            // stays 0 so main, sub, and audio share the exact `pipeline_epoch`.
+            self.fallback_offset_us = if self.last_emitted_us > 0 {
+                self.last_emitted_us
+                    .saturating_add(MIN_MONOTONIC_STEP_US)
+                    .saturating_sub(elapsed_us)
+            } else {
+                0
+            };
+        }
+
+        let min_next = self.last_emitted_us.saturating_add(MIN_MONOTONIC_STEP_US);
+        let emitted = elapsed_us
+            .saturating_add(self.fallback_offset_us)
+            .max(min_next);
+        self.last_emitted_us = emitted;
+        emitted
+    }
+}
+
 /// Dedicated video encoder pull loop: zero per-frame heap allocations on the hot path.
 fn pull_stream_loop<B: HdalBackend>(
     name: &'static str,
     enc: &StartedVideoEnc<'_, B>,
     track: &TrackHandle,
     counters: &StreamCounters,
+    pipeline_epoch: Instant,
     timeout_ms: i32,
     shutdown: &AtomicBool,
 ) -> Result<(), String> {
+    let mut ts = MonotonicTimestamp::new(pipeline_epoch);
     while !shutdown.load(Ordering::Relaxed) {
         let t0 = Instant::now();
         match enc.pull_frame(timeout_ms) {
@@ -1234,7 +1319,8 @@ fn pull_stream_loop<B: HdalBackend>(
                     }
                 }
 
-                track.push_annexb_frame(guard.timestamp_us(), &packs[..pack_count]);
+                let timestamp_us = ts.next(guard.timestamp_us());
+                track.push_annexb_frame(timestamp_us, &packs[..pack_count]);
                 counters.record_frame(total_bytes, is_idr);
 
                 guard
@@ -1259,9 +1345,11 @@ fn pull_audio_loop<B: HdalBackend>(
     aenc: &StartedAudioEnc<'_, B>,
     track: &AudioTrackHandle,
     metrics: &DaemonMetrics,
+    pipeline_epoch: Instant,
     timeout_ms: i32,
     shutdown: &AtomicBool,
 ) -> Result<(), String> {
+    let mut ts = MonotonicTimestamp::new(pipeline_epoch);
     while !shutdown.load(Ordering::Relaxed) {
         let t0 = Instant::now();
         match aenc.pull_frame(timeout_ms) {
@@ -1271,7 +1359,8 @@ fn pull_audio_loop<B: HdalBackend>(
                     .map_err(|e| format!("[audio] pack read failed: {e}"))?;
                 let (first, second) = pack.as_slices();
                 let bytes = guard.size() as u64;
-                track.push_aac_slices(guard.timestamp_us(), first, second);
+                let timestamp_us = ts.next(guard.timestamp_us());
+                track.push_aac_slices(timestamp_us, first, second);
                 metrics.record_audio_frame(bytes);
 
                 guard
@@ -2451,5 +2540,81 @@ mod e2e_tests {
 
         daemon_thread.join().unwrap().unwrap();
         assert!(reboot_verified.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn monotonic_timestamp_all_zero_raw_is_strictly_increasing_and_nonzero() {
+        let epoch = Instant::now();
+        let mut ts = MonotonicTimestamp::new(epoch);
+
+        // Even at elapsed == 0 and bursty sub-ms deltas, emitted timestamps are
+        // never 0 and always strictly advance by at least MIN_MONOTONIC_STEP_US.
+        let t0 = ts.next_at(0, 0);
+        let t1 = ts.next_at(0, 200);
+        let t2 = ts.next_at(0, 40_000);
+        let t3 = ts.next_at(0, 80_000);
+
+        assert_eq!(t0, MIN_MONOTONIC_STEP_US);
+        assert_eq!(t1, 2 * MIN_MONOTONIC_STEP_US);
+        assert_eq!(t2, 40_000);
+        assert_eq!(t3, 80_000);
+        assert!(t0 > 0 && t1 > t0 && t2 > t1 && t3 > t2);
+
+        // Exercise the live `Instant::elapsed()` path as well.
+        let mut live = MonotonicTimestamp::new(Instant::now());
+        let a = live.next(0);
+        let b = live.next(0);
+        let c = live.next(0);
+        assert!(a >= MIN_MONOTONIC_STEP_US);
+        assert!(b >= a + MIN_MONOTONIC_STEP_US);
+        assert!(c >= b + MIN_MONOTONIC_STEP_US);
+    }
+
+    #[test]
+    fn monotonic_timestamp_stuck_or_backwards_raw_latches_to_monotonic_fallback() {
+        let epoch = Instant::now();
+        let mut ts = MonotonicTimestamp::new(epoch);
+
+        // Valid strictly increasing hardware timestamps pass through verbatim.
+        assert_eq!(ts.next_at(1_000_000, 10_000), 1_000_000);
+        assert_eq!(ts.next_at(1_040_000, 50_000), 1_040_000);
+
+        // Stuck raw timestamp (equal to previous) switches permanently to
+        // wall-clock fallback without jumping backwards.
+        let t_stuck = ts.next_at(1_040_000, 90_000);
+        assert_eq!(t_stuck, 1_041_000);
+
+        // Subsequent frames keep advancing at real wall-clock pace (+40 ms)
+        // even if raw_us jumps backwards or later resumes a different sequence.
+        let t_back = ts.next_at(500_000, 130_000);
+        assert_eq!(t_back, 1_081_000);
+        let t_resumed = ts.next_at(9_999_999, 170_000);
+        assert_eq!(t_resumed, 1_121_000);
+        assert!(t_stuck > 1_040_000 && t_back > t_stuck && t_resumed > t_back);
+    }
+
+    #[test]
+    fn monotonic_timestamp_valid_increasing_raw_preserved_verbatim() {
+        let epoch = Instant::now();
+        let mut ts = MonotonicTimestamp::new(epoch);
+
+        for i in 1..=5u64 {
+            let raw = i * 40_000;
+            // Even when wall-clock elapsed differs from raw_us, valid strictly
+            // increasing hardware timestamps are preserved verbatim.
+            assert_eq!(ts.next_at(raw, i * 1_000), raw);
+        }
+    }
+
+    #[test]
+    fn monotonic_timestamp_shared_epoch_aligns_video_and_audio_on_fallback() {
+        let epoch = Instant::now();
+        let mut video = MonotonicTimestamp::new(epoch);
+        let mut audio = MonotonicTimestamp::new(epoch);
+
+        assert_eq!(video.next_at(0, 40_000), 40_000);
+        assert_eq!(audio.next_at(0, 64_000), 64_000);
+        assert_eq!(video.next_at(0, 80_000), 80_000);
+        assert_eq!(audio.next_at(0, 128_000), 128_000);
     }
 }
