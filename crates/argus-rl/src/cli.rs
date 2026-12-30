@@ -1,0 +1,422 @@
+//! Zero-dependency CLI and environment configuration parser for `argus-rl`.
+
+use std::ffi::OsString;
+use std::net::SocketAddr;
+use std::path::PathBuf;
+
+/// Default RTSP listen address (IPv6 dual-stack with automatic IPv4 fallback).
+pub const DEFAULT_RTSP_BIND: &str = "[::]:554";
+
+/// Default HTTP listen address (IPv6 dual-stack with automatic IPv4 fallback).
+pub const DEFAULT_HTTP_BIND: &str = "[::]:8080";
+
+/// Default Basic auth username (auth is only enabled when a password is supplied).
+pub const DEFAULT_AUTH_USER: &str = "admin";
+
+/// Environment variable providing the optional Basic auth username (default `admin`).
+pub const ENV_AUTH_USER: &str = "ARGUS_RL_USER";
+
+/// Environment variable providing the optional Basic auth password.
+pub const ENV_AUTH_PASS: &str = "ARGUS_RL_PASS";
+
+/// Default directory containing Novatek ISP `.cfg` profiles.
+pub const DEFAULT_ISP_CFG_DIR: &str = "/usr";
+
+/// Default IR LED brightness percentage (0..=100).
+pub const DEFAULT_IR_LED_PERCENT: u8 = 100;
+
+/// Default HDAL encoder pull timeout in milliseconds (finite so shutdown wakes promptly).
+pub const DEFAULT_PULL_TIMEOUT_MS: i32 = 250;
+
+/// Desired day/night IR operating mode from CLI or HTTP API.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IrModeArg {
+    Auto,
+    Day,
+    Night,
+}
+
+impl IrModeArg {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Day => "day",
+            Self::Night => "night",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        if s.eq_ignore_ascii_case("auto") {
+            Some(Self::Auto)
+        } else if s.eq_ignore_ascii_case("day") {
+            Some(Self::Day)
+        } else if s.eq_ignore_ascii_case("night") {
+            Some(Self::Night)
+        } else {
+            None
+        }
+    }
+}
+
+/// Parsed runtime options for `argus-rl`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CliArgs {
+    /// RTSP TCP bind address (default `[::]:554`, falls back to `0.0.0.0:554`).
+    pub rtsp_bind: SocketAddr,
+    /// HTTP/1.1 bind address (default `[::]:8080`, falls back to `0.0.0.0:8080`).
+    pub http_bind: SocketAddr,
+    /// Basic auth username (default `admin`).
+    pub auth_user: String,
+    /// Optional Basic auth password (`--auth-pass` or `ARGUS_RL_PASS`). Disabled when `None`.
+    pub auth_pass: Option<String>,
+    /// Optional override path for `libhdal.so`.
+    pub hdal_lib: Option<PathBuf>,
+    /// Directory containing ISP `.cfg` profiles (default `/usr`).
+    pub isp_cfg_dir: PathBuf,
+    /// Initial IR day/night mode (default `auto`).
+    pub ir_mode: IrModeArg,
+    /// Initial IR illuminator LED brightness percent `0..=100` (default `100`).
+    pub ir_led_percent: u8,
+    /// Disable 16 kHz mono AAC audio capture/streaming on `/main` (default: enabled).
+    pub no_audio: bool,
+    /// Enable `/dev/watchdog` petting and magic-close `'V'` on graceful shutdown (default: off).
+    pub watchdog: bool,
+    /// Stay alive in HTTP degraded recovery mode if HDAL/sensor/board init fails at startup.
+    pub recovery_on_hdal_error: bool,
+    /// Target MTD device (or host test file) for streaming `POST /api/v1/ota/pak` staging.
+    pub ota_mtd9_device: Option<PathBuf>,
+    /// Run full daemon with `nvt-hdal`'s `MockBackend` and a temporary board sysfs directory.
+    pub dry_run_mock: bool,
+}
+
+impl Default for CliArgs {
+    fn default() -> Self {
+        Self {
+            rtsp_bind: DEFAULT_RTSP_BIND
+                .parse()
+                .expect("DEFAULT_RTSP_BIND is a valid SocketAddr"),
+            http_bind: DEFAULT_HTTP_BIND
+                .parse()
+                .expect("DEFAULT_HTTP_BIND is a valid SocketAddr"),
+            auth_user: DEFAULT_AUTH_USER.to_owned(),
+            auth_pass: None,
+            hdal_lib: None,
+            isp_cfg_dir: PathBuf::from(DEFAULT_ISP_CFG_DIR),
+            ir_mode: IrModeArg::Auto,
+            ir_led_percent: DEFAULT_IR_LED_PERCENT,
+            no_audio: false,
+            watchdog: false,
+            recovery_on_hdal_error: false,
+            ota_mtd9_device: None,
+            dry_run_mock: false,
+        }
+    }
+}
+
+/// Outcome of CLI argument parsing.
+#[derive(Debug, PartialEq, Eq)]
+pub enum ParseOutcome {
+    Run(CliArgs),
+    Help,
+    Version,
+}
+
+/// Usage help text.
+pub const USAGE: &str = "\
+Usage: argus-rl [OPTIONS]
+
+Lightweight Novatek HDAL camera daemon (RTSP H.265/H.264 + HTTP snapshot/metrics/IR).
+
+Options:
+  --rtsp-bind <ADDR>       RTSP bind address (default: [::]:554, IPv4 fallback)
+  --http-bind <ADDR>       HTTP bind address (default: [::]:8080, IPv4 fallback)
+  --auth-user <USER>       Basic auth username (or env ARGUS_RL_USER; default: admin)
+  --auth-pass <PASS>       Basic auth password (or env ARGUS_RL_PASS; disabled if unset)
+  --hdal-lib <PATH>        Override libhdal.so path
+  --isp-cfg-dir <DIR>      Directory containing ISP .cfg files (default: /usr)
+  --ir-mode <MODE>         IR mode: auto|day|night (default: auto)
+  --ir-led-percent <0..100> IR LED brightness percent (default: 100)
+  --no-audio               Disable 16 kHz mono AAC audio track on /main
+  --watchdog               Enable /dev/watchdog petting (magic-close on clean shutdown)
+  --recovery-on-hdal-error Keep HTTP running in degraded recovery mode if HDAL init fails
+  --ota-mtd9-device <PATH> Enable POST /api/v1/ota/pak staging to MTD device (e.g. /dev/mtd9)
+  --dry-run-mock           Run full daemon with MockBackend + temporary board sysfs
+  -h, --help               Print this help message
+  -V, --version            Print version information";
+
+/// Parse CLI arguments from an iterator (excluding `argv[0]`), reading `ARGUS_RL_USER` and `ARGUS_RL_PASS` from env.
+pub fn parse_args<I, T>(iter: I) -> Result<ParseOutcome, String>
+where
+    I: IntoIterator<Item = T>,
+    T: Into<OsString>,
+{
+    let env_user = std::env::var(ENV_AUTH_USER).ok();
+    let env_pass = std::env::var(ENV_AUTH_PASS).ok();
+    parse_args_with_env(iter, env_user, env_pass)
+}
+
+/// Parse CLI arguments with explicit optional `ARGUS_RL_USER` and `ARGUS_RL_PASS` values (test-friendly).
+pub fn parse_args_with_env<I, T>(
+    iter: I,
+    env_user: Option<String>,
+    env_pass: Option<String>,
+) -> Result<ParseOutcome, String>
+where
+    I: IntoIterator<Item = T>,
+    T: Into<OsString>,
+{
+    let mut args = CliArgs::default();
+    if let Some(u) = env_user
+        && !u.is_empty()
+    {
+        if u.contains(':') {
+            return Err("ARGUS_RL_USER must not contain ':'".to_owned());
+        }
+        args.auth_user = u;
+    }
+    if let Some(p) = env_pass
+        && !p.is_empty()
+    {
+        args.auth_pass = Some(p);
+    }
+
+    let mut it = iter.into_iter().map(Into::into);
+    while let Some(raw) = it.next() {
+        let s = raw
+            .to_str()
+            .ok_or_else(|| format!("non-UTF-8 argument: {raw:?}"))?;
+
+        if s == "-h" || s == "--help" {
+            return Ok(ParseOutcome::Help);
+        }
+        if s == "-V" || s == "--version" {
+            return Ok(ParseOutcome::Version);
+        }
+        if s == "--no-audio" {
+            args.no_audio = true;
+            continue;
+        }
+        if s == "--watchdog" {
+            args.watchdog = true;
+            continue;
+        }
+        if s == "--recovery-on-hdal-error" {
+            args.recovery_on_hdal_error = true;
+            continue;
+        }
+        if s == "--dry-run-mock" {
+            args.dry_run_mock = true;
+            continue;
+        }
+
+        if let Some((flag, val)) = split_eq_arg(s) {
+            apply_value_flag(&mut args, flag, OsString::from(val))?;
+            continue;
+        }
+
+        match s {
+            "--rtsp-bind" | "--http-bind" | "--auth-user" | "--auth-pass" | "--hdal-lib"
+            | "--isp-cfg-dir" | "--ir-mode" | "--ir-led-percent" | "--ota-mtd9-device" => {
+                let val = it.next().ok_or_else(|| format!("missing value for {s}"))?;
+                apply_value_flag(&mut args, s, val)?;
+            }
+            other => {
+                return Err(format!("unknown argument: {other}"));
+            }
+        }
+    }
+
+    Ok(ParseOutcome::Run(args))
+}
+
+fn split_eq_arg(arg: &str) -> Option<(&str, &str)> {
+    let (flag, val) = arg.split_once('=')?;
+    match flag {
+        "--rtsp-bind" | "--http-bind" | "--auth-user" | "--auth-pass" | "--hdal-lib"
+        | "--isp-cfg-dir" | "--ir-mode" | "--ir-led-percent" | "--ota-mtd9-device" => {
+            Some((flag, val))
+        }
+        _ => None,
+    }
+}
+
+fn apply_value_flag(args: &mut CliArgs, flag: &str, val: OsString) -> Result<(), String> {
+    match flag {
+        "--rtsp-bind" => {
+            let s = val
+                .to_str()
+                .ok_or_else(|| "--rtsp-bind value must be UTF-8".to_owned())?;
+            args.rtsp_bind = s
+                .parse()
+                .map_err(|_| format!("invalid --rtsp-bind address: {s:?}"))?;
+        }
+        "--http-bind" => {
+            let s = val
+                .to_str()
+                .ok_or_else(|| "--http-bind value must be UTF-8".to_owned())?;
+            args.http_bind = s
+                .parse()
+                .map_err(|_| format!("invalid --http-bind address: {s:?}"))?;
+        }
+        "--auth-user" => {
+            let s = val
+                .to_str()
+                .ok_or_else(|| "--auth-user value must be UTF-8".to_owned())?;
+            if s.is_empty() || s.contains(':') {
+                return Err("--auth-user must be non-empty and must not contain ':'".to_owned());
+            }
+            args.auth_user = s.to_owned();
+        }
+        "--auth-pass" => {
+            let s = val
+                .to_str()
+                .ok_or_else(|| "--auth-pass value must be UTF-8".to_owned())?;
+            if s.is_empty() {
+                return Err("--auth-pass must not be empty".to_owned());
+            }
+            args.auth_pass = Some(s.to_owned());
+        }
+        "--hdal-lib" => {
+            if val.is_empty() {
+                return Err("--hdal-lib must not be empty".to_owned());
+            }
+            args.hdal_lib = Some(PathBuf::from(val));
+        }
+        "--isp-cfg-dir" => {
+            if val.is_empty() {
+                return Err("--isp-cfg-dir must not be empty".to_owned());
+            }
+            args.isp_cfg_dir = PathBuf::from(val);
+        }
+        "--ir-mode" => {
+            let s = val
+                .to_str()
+                .ok_or_else(|| "--ir-mode value must be UTF-8".to_owned())?;
+            args.ir_mode = IrModeArg::parse(s)
+                .ok_or_else(|| format!("invalid --ir-mode {s:?} (expected auto|day|night)"))?;
+        }
+        "--ir-led-percent" => {
+            let s = val
+                .to_str()
+                .ok_or_else(|| "--ir-led-percent value must be UTF-8".to_owned())?;
+            let pct: u8 = s
+                .parse()
+                .map_err(|_| format!("invalid --ir-led-percent: {s:?}"))?;
+            if pct > 100 {
+                return Err("--ir-led-percent must be in 0..=100".to_owned());
+            }
+            args.ir_led_percent = pct;
+        }
+        "--ota-mtd9-device" => {
+            if val.is_empty() {
+                return Err("--ota-mtd9-device must not be empty".to_owned());
+            }
+            args.ota_mtd9_device = Some(PathBuf::from(val));
+        }
+        _ => return Err(format!("unknown argument: {flag}")),
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn defaults_and_env_password() {
+        let out = parse_args_with_env(Vec::<&str>::new(), None, None).unwrap();
+        assert_eq!(out, ParseOutcome::Run(CliArgs::default()));
+
+        let out_env = parse_args_with_env(
+            Vec::<&str>::new(),
+            Some("camuser".to_owned()),
+            Some("s3cr3t".to_owned()),
+        )
+        .unwrap();
+        match out_env {
+            ParseOutcome::Run(a) => {
+                assert_eq!(a.auth_user, "camuser");
+                assert_eq!(a.auth_pass.as_deref(), Some("s3cr3t"));
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+
+        // Empty env vars keep default user and auth disabled.
+        let out_empty =
+            parse_args_with_env(Vec::<&str>::new(), Some(String::new()), Some(String::new()))
+                .unwrap();
+        assert_eq!(out_empty, ParseOutcome::Run(CliArgs::default()));
+    }
+
+    #[test]
+    fn parses_all_flags_and_cli_overrides_env() {
+        let out = parse_args_with_env(
+            [
+                "--rtsp-bind",
+                "127.0.0.1:8554",
+                "--http-bind=127.0.0.1:18080",
+                "--auth-user",
+                "argus",
+                "--auth-pass=cli-pass",
+                "--hdal-lib",
+                "/usr/lib/libhdal.so",
+                "--isp-cfg-dir=/mnt/isp",
+                "--ir-mode=night",
+                "--ir-led-percent",
+                "75",
+                "--no-audio",
+                "--watchdog",
+                "--recovery-on-hdal-error",
+                "--ota-mtd9-device=/dev/mtd9",
+                "--dry-run-mock",
+            ],
+            Some("env-user".to_owned()),
+            Some("env-pass".to_owned()),
+        )
+        .unwrap();
+
+        assert_eq!(
+            out,
+            ParseOutcome::Run(CliArgs {
+                rtsp_bind: "127.0.0.1:8554".parse().unwrap(),
+                http_bind: "127.0.0.1:18080".parse().unwrap(),
+                auth_user: "argus".to_owned(),
+                auth_pass: Some("cli-pass".to_owned()),
+                hdal_lib: Some(PathBuf::from("/usr/lib/libhdal.so")),
+                isp_cfg_dir: PathBuf::from("/mnt/isp"),
+                ir_mode: IrModeArg::Night,
+                ir_led_percent: 75,
+                no_audio: true,
+                watchdog: true,
+                recovery_on_hdal_error: true,
+                ota_mtd9_device: Some(PathBuf::from("/dev/mtd9")),
+                dry_run_mock: true,
+            })
+        );
+    }
+
+    #[test]
+    fn rejects_invalid_values() {
+        assert!(parse_args_with_env(["--rtsp-bind", "not-an-addr"], None, None).is_err());
+        assert!(parse_args_with_env(["--http-bind", "999.0.0.1:80"], None, None).is_err());
+        assert!(parse_args_with_env(["--auth-user", "bad:user"], None, None).is_err());
+        assert!(parse_args_with_env(Vec::<&str>::new(), Some("bad:env".to_owned()), None).is_err());
+        assert!(parse_args_with_env(["--auth-pass", ""], None, None).is_err());
+        assert!(parse_args_with_env(["--ir-mode", "twilight"], None, None).is_err());
+        assert!(parse_args_with_env(["--ir-led-percent", "101"], None, None).is_err());
+        assert!(parse_args_with_env(["--ir-led-percent", "-1"], None, None).is_err());
+        assert!(parse_args_with_env(["--unknown"], None, None).is_err());
+    }
+
+    #[test]
+    fn parses_help_and_version() {
+        assert_eq!(
+            parse_args_with_env(["--help"], None, None).unwrap(),
+            ParseOutcome::Help
+        );
+        assert_eq!(
+            parse_args_with_env(["-V"], None, None).unwrap(),
+            ParseOutcome::Version
+        );
+    }
+}

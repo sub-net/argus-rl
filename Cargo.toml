@@ -1,0 +1,29 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/nvt-hdal-sys",
+    "crates/nvt-hdal",
+    "crates/nvt-board",
+    "crates/nvt-pak",
+    "crates/rtsp-server",
+    "crates/hdal-smoke",
+    "crates/argus-rl",
+]
+
+[workspace.package]
+version = "0.3.5"
+edition = "2024"
+authors = ["Sub-Net e.U. <office@sub-net.at>"]
+license = "MIT"
+publish = false
+repository = "https://git.exil.es/Sub-Net-Public/argus-rl"
+
+[workspace.dependencies]
+libc = "0.2"
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

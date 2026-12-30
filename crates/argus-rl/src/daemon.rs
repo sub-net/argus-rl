@@ -1,0 +1,2455 @@
+//! Core `argus-rl` dual-stream camera daemon orchestration (Milestone 3 + Recovery/OTA).
+//!
+//! Generic over `nvt_hdal::HdalBackend` and `nvt_board::IspControl` so the exact same
+//! startup, RTSP video+audio fanout, HTTP server, day/night CDS + 3DNR motion + optional
+//! watchdog loop, degraded recovery mode, streaming OTA, clean reboot, and reverse-order
+//! RAII teardown run on both live Novatek hardware and host `--dry-run-mock` / E2E tests.
+
+use std::fs;
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
+
+use nvt_board::{
+    BoardPaths, DEFAULT_ISP_DTB_PATH, DayNightConfig, DayNightController, DayNightStatus,
+    IR_LED_PWM_CHANNEL, IrCutController, IrLedPwm, IrMode, IrState, IspControl,
+    LiveDayNightController, MockIspControl, MotionDetector, SAR_ADC_IIO_REL, SarAdc, Watchdog,
+    detect_sensor,
+};
+use nvt_hdal::sys::{
+    H264_NALU_IDR, H265_NALU_IDR_N_LP, H265_NALU_IDR_W_RADL, HD_AUDIOCAP_0_CTRL,
+    HD_AUDIOCAP_0_IN_0, HD_AUDIOCAP_0_OUT_0, HD_AUDIOENC_0_IN_0, HD_AUDIOENC_0_OUT_0,
+    HD_CODEC_TYPE_H264, HD_CODEC_TYPE_H265, HD_COMMON_MEM_DDR_ID_0, HD_FRAME_TYPE_IDR,
+    HD_H264E_CABAC_CODING, HD_H264E_LEVEL_3_1, HD_H264E_MAIN_PROFILE, HD_H265E_CABAC_CODING,
+    HD_H265E_LEVEL_5_0, HD_H265E_MAIN_PROFILE, HD_RC_MODE_CBR, HD_VIDEO_PXLFMT_RAW12,
+    HD_VIDEO_PXLFMT_YUV420, HD_VIDEOCAP_0_CTRL, HD_VIDEOCAP_0_IN_0, HD_VIDEOCAP_0_OUT_0,
+    HD_VIDEOCAP_CTRL_FUNC_AE, HD_VIDEOCAP_CTRL_FUNC_AWB, HD_VIDEOCAP_SEN_MODE_AUTO,
+    HD_VIDEOENC_0_IN_0, HD_VIDEOENC_0_IN_1, HD_VIDEOENC_0_OUT_0, HD_VIDEOENC_0_OUT_1,
+    HD_VIDEOPROC_0_CTRL, HD_VIDEOPROC_0_IN_0, HD_VIDEOPROC_0_OUT_0, HD_VIDEOPROC_0_OUT_4,
+    HD_VIDEOPROC_CTRL_FUNC_3DNR, HD_VIDEOPROC_PIPE_RAWALL, HdDim, HdH26xEncRcCbr, HdVideocapCtrl,
+    HdVideocapDrvConfig, HdVideocapFuncConfig, HdVideocapIn, HdVideocapOut, HdVideoencIn,
+    HdVideoencOutH26x, HdVideoencPathConfig, HdVideoprocCtrl, HdVideoprocDevConfig,
+    HdVideoprocFuncConfigCtrl, HdVideoprocOut, hd_video_frc_ratio,
+};
+use nvt_hdal::{
+    AudioCap, AudioEnc, AudioPreset, DEFAULT_SNAPSHOT_QUALITY, HdalBackend, HdalContext, MemPools,
+    SnapshotConfig, StartedAudioEnc, StartedVideoEnc, VideoCap, VideoEnc, VideoEncControl,
+    VideoProc, dual_stream_pools_for_sensor,
+};
+use rtsp_server::{
+    AudioCodec, AudioTrackHandle, BasicAuth, Codec, DEFAULT_CLIENT_QUEUE_CAPACITY,
+    DEFAULT_MAX_CLIENTS, DEFAULT_MTU, RtspConfig, RtspMetrics, RtspServer, TrackHandle,
+};
+
+use crate::cli::{CliArgs, DEFAULT_PULL_TIMEOUT_MS, IrModeArg};
+use crate::diag::{DiagPaths, collect_diagnostics};
+use crate::http::{HttpHooks, HttpServerHandle, IrStatusView};
+use crate::ir_json::IrUpdate;
+use crate::metrics::{DaemonMetrics, StreamCounters};
+use crate::smoke::{default_smoke_candidates, run_smoke_binary};
+
+/// Main stream geometry & codec parameters (4K H.265 @ 25 fps -> RTSP `/main`).
+pub const MAIN_WIDTH: u32 = 3840;
+pub const MAIN_HEIGHT: u32 = 2160;
+pub const MAIN_FPS: u32 = 25;
+pub const MAIN_GOP: u32 = 50;
+pub const MAIN_MAX_BITRATE_BPS: u32 = 6_000_000;
+pub const MAIN_TARGET_BITRATE_BPS: u32 = 4_000_000;
+
+/// Sub stream geometry & codec parameters (640x360 H.264 @ 7 fps -> RTSP `/sub`).
+pub const SUB_WIDTH: u32 = 640;
+pub const SUB_HEIGHT: u32 = 360;
+pub const SUB_FPS: u32 = 7;
+pub const SUB_GOP: u32 = 14;
+pub const SUB_MAX_BITRATE_BPS: u32 = 512_000;
+pub const SUB_TARGET_BITRATE_BPS: u32 = 384_000;
+
+/// Encoder bitstream ring-buffer duration in milliseconds.
+pub const ENC_BUF_MS: u32 = 3000;
+
+/// Default JPEG quality for `/snapshot.jpg` (`TRIG_SNAPSHOT`).
+pub const SNAPSHOT_JPEG_QUALITY: u32 = DEFAULT_SNAPSHOT_QUALITY;
+
+/// Default 1 Hz day/night CDS polling interval.
+pub const DEFAULT_IR_POLL_INTERVAL: Duration = Duration::from_secs(1);
+
+/// Default 4 Hz ISP 3DNR hardware motion polling interval.
+pub const DEFAULT_MOTION_POLL_INTERVAL: Duration = Duration::from_millis(250);
+
+/// Default 1 Hz hardware watchdog keepalive interval when `--watchdog` is enabled.
+pub const DEFAULT_WATCHDOG_PET_INTERVAL: Duration = Duration::from_secs(1);
+
+/// Injectable reboot callback (live default runs `sync()` + `libc::reboot(RB_AUTOBOOT)`).
+pub type RebootHook = Arc<dyn Fn() + Send + Sync>;
+
+/// Bound socket endpoints reported once RTSP (if live) and HTTP listeners are active.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BoundEndpoints {
+    /// Active RTSP listen address (`None` in degraded recovery mode).
+    pub rtsp_addr: Option<SocketAddr>,
+    /// Active HTTP/1.1 listen address.
+    pub http_addr: SocketAddr,
+    /// `true` when running in degraded recovery mode without HDAL.
+    pub degraded: bool,
+}
+
+/// Runtime tuning knobs for `run_daemon` (injectable in tests for fast polls/delays).
+#[derive(Clone)]
+pub struct DaemonRuntime {
+    pub board_paths: BoardPaths,
+    pub diag_paths: DiagPaths,
+    pub smoke_candidates: Vec<PathBuf>,
+    pub pull_timeout_ms: i32,
+    pub ir_poll_interval: Duration,
+    pub motion_poll_interval: Duration,
+    pub watchdog_pet_interval: Duration,
+    pub fast_ir_delays: bool,
+    pub mock_ircut_pulse: Duration,
+    pub reboot_hook: Option<RebootHook>,
+}
+
+impl Default for DaemonRuntime {
+    fn default() -> Self {
+        Self {
+            board_paths: BoardPaths::default(),
+            diag_paths: DiagPaths::default(),
+            smoke_candidates: default_smoke_candidates(),
+            pull_timeout_ms: DEFAULT_PULL_TIMEOUT_MS,
+            ir_poll_interval: DEFAULT_IR_POLL_INTERVAL,
+            motion_poll_interval: DEFAULT_MOTION_POLL_INTERVAL,
+            watchdog_pet_interval: DEFAULT_WATCHDOG_PET_INTERVAL,
+            fast_ir_delays: false,
+            mock_ircut_pulse: Duration::from_millis(1),
+            reboot_hook: None,
+        }
+    }
+}
+
+/// Execute `sync()` + `libc::reboot(RB_AUTOBOOT)` (or the test-injected `reboot_hook`).
+fn perform_reboot(runtime: &DaemonRuntime) {
+    if let Some(ref hook) = runtime.reboot_hook {
+        hook();
+        return;
+    }
+    eprintln!("argus-rl: syncing filesystems and rebooting...");
+    // SAFETY: POSIX `sync()` and Linux `reboot(RB_AUTOBOOT)` are standard syscalls.
+    unsafe {
+        libc::sync();
+        libc::reboot(libc::RB_AUTOBOOT);
+    }
+}
+
+/// Convert CLI/HTTP `IrModeArg` to `nvt_board::IrMode`.
+pub fn to_board_ir_mode(mode: IrModeArg) -> IrMode {
+    match mode {
+        IrModeArg::Auto => IrMode::Auto,
+        IrModeArg::Day => IrMode::Day,
+        IrModeArg::Night => IrMode::Night,
+    }
+}
+
+/// Convert `nvt_board::IrMode` back to CLI/HTTP `IrModeArg`.
+pub fn from_board_ir_mode(mode: IrMode) -> IrModeArg {
+    match mode {
+        IrMode::Auto => IrModeArg::Auto,
+        IrMode::Day => IrModeArg::Day,
+        IrMode::Night => IrModeArg::Night,
+    }
+}
+
+fn status_to_view(st: DayNightStatus) -> IrStatusView {
+    IrStatusView {
+        mode: from_board_ir_mode(st.mode),
+        is_night: st.state == IrState::Night,
+        led_percent: st.led_percent,
+        pwm_duty_ns: st.led_duty_ns,
+    }
+}
+
+fn sync_ir_metrics(metrics: &DaemonMetrics, st: DayNightStatus) {
+    metrics.set_ir_snapshot(
+        from_board_ir_mode(st.mode),
+        st.state == IrState::Night,
+        st.led_percent,
+        st.led_duty_ns,
+    );
+}
+
+/// Shared mutex + wakeup condvar wrapping `DayNightController` across HTTP and board background threads.
+struct IrBridge<I: IspControl + Send> {
+    ctrl: Mutex<DayNightController<I, IrCutController, IrLedPwm, Option<SarAdc>>>,
+    wake_lock: Mutex<()>,
+    wake_cvar: Condvar,
+    metrics: Arc<DaemonMetrics>,
+}
+
+impl<I: IspControl + Send> IrBridge<I> {
+    fn new(
+        ctrl: DayNightController<I, IrCutController, IrLedPwm, Option<SarAdc>>,
+        metrics: Arc<DaemonMetrics>,
+    ) -> Self {
+        let initial = ctrl.status();
+        sync_ir_metrics(&metrics, initial);
+        Self {
+            ctrl: Mutex::new(ctrl),
+            wake_lock: Mutex::new(()),
+            wake_cvar: Condvar::new(),
+            metrics,
+        }
+    }
+
+    fn status(&self) -> IrStatusView {
+        let guard = self.ctrl.lock().unwrap_or_else(|e| e.into_inner());
+        let st = guard.status();
+        sync_ir_metrics(&self.metrics, st);
+        status_to_view(st)
+    }
+
+    fn apply_update(&self, update: IrUpdate) -> Result<IrStatusView, String> {
+        let mut guard = self.ctrl.lock().unwrap_or_else(|e| e.into_inner());
+        // Apply LED brightness before switching to Night so PWM starts directly at requested level.
+        if let Some(pct) = update.led_percent {
+            guard.set_led_percent(pct).map_err(|e| e.to_string())?;
+        }
+        if let Some(mode) = update.mode {
+            guard
+                .set_mode(to_board_ir_mode(mode))
+                .map_err(|e| e.to_string())?;
+        }
+        let st = guard.status();
+        sync_ir_metrics(&self.metrics, st);
+        self.notify();
+        Ok(status_to_view(st))
+    }
+
+    fn poll_ir_once(&self) {
+        let mut guard = self.ctrl.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.mode() == IrMode::Auto {
+            if let Err(err) = guard.poll() {
+                eprintln!("argus-rl: day/night poll warning: {err}");
+            }
+            let st = guard.status();
+            sync_ir_metrics(&self.metrics, st);
+        }
+    }
+
+    fn poll_motion_once(&self, motion: &mut MotionDetector) {
+        let guard = self.ctrl.lock().unwrap_or_else(|e| e.into_inner());
+        match motion.poll(guard.isp()) {
+            Ok(st) => {
+                self.metrics
+                    .update_motion(st.active, st.score, st.active_blocks, st.total_blocks);
+            }
+            Err(err) => {
+                eprintln!("argus-rl: motion poll warning: {err}");
+            }
+        }
+    }
+
+    fn shutdown(&self) {
+        let mut guard = self.ctrl.lock().unwrap_or_else(|e| e.into_inner());
+        if let Err(err) = guard.shutdown() {
+            eprintln!("argus-rl: day/night shutdown warning: {err}");
+        }
+        let st = guard.status();
+        sync_ir_metrics(&self.metrics, st);
+    }
+
+    fn wait_interval(&self, interval: Duration, shutdown: &AtomicBool) {
+        let guard = self.wake_lock.lock().unwrap_or_else(|e| e.into_inner());
+        if shutdown.load(Ordering::Relaxed) {
+            return;
+        }
+        let _ = self.wake_cvar.wait_timeout(guard, interval);
+    }
+
+    fn notify(&self) {
+        let _g = self.wake_lock.lock().unwrap_or_else(|e| e.into_inner());
+        self.wake_cvar.notify_all();
+    }
+}
+
+struct DaemonHttpHooks<B: HdalBackend, I: IspControl + Send + 'static> {
+    snapshot_ctrl: VideoEncControl<B>,
+    snapshot_cfg: SnapshotConfig,
+    rtsp_metrics: Arc<RtspMetrics>,
+    ir: Arc<IrBridge<I>>,
+    diag_paths: DiagPaths,
+    smoke_candidates: Vec<PathBuf>,
+    ota_mtd9_path: Option<PathBuf>,
+    shutdown: Arc<AtomicBool>,
+    reboot_requested: Arc<AtomicBool>,
+}
+
+impl<B: HdalBackend, I: IspControl + Send + 'static> HttpHooks for DaemonHttpHooks<B, I> {
+    fn capture_snapshot(&self, quality: u32) -> Result<Vec<u8>, String> {
+        let cfg = self
+            .snapshot_cfg
+            .with_quality(quality)
+            .map_err(|e| e.to_string())?;
+        self.snapshot_ctrl
+            .capture_snapshot(cfg)
+            .map_err(|e| e.to_string())
+    }
+
+    fn rtsp_stats(&self) -> (u64, u64) {
+        (
+            self.rtsp_metrics.active_clients() as u64,
+            self.rtsp_metrics.dropped_frames(),
+        )
+    }
+
+    fn get_ir(&self) -> Result<IrStatusView, String> {
+        Ok(self.ir.status())
+    }
+
+    fn set_ir(&self, update: IrUpdate) -> Result<IrStatusView, String> {
+        self.ir.apply_update(update)
+    }
+
+    fn collect_diag(&self) -> String {
+        collect_diagnostics(&self.diag_paths)
+    }
+
+    fn run_smoke(&self) -> Result<String, String> {
+        run_smoke_binary(&self.smoke_candidates)
+    }
+
+    fn ota_mtd9_path(&self) -> Option<&Path> {
+        self.ota_mtd9_path.as_deref()
+    }
+
+    fn request_reboot(&self) {
+        self.reboot_requested.store(true, Ordering::Release);
+        self.shutdown.store(true, Ordering::SeqCst);
+        self.ir.notify();
+    }
+}
+
+struct DegradedHttpHooks {
+    diag_paths: DiagPaths,
+    smoke_candidates: Vec<PathBuf>,
+    ota_mtd9_path: Option<PathBuf>,
+    shutdown: Arc<AtomicBool>,
+    reboot_requested: Arc<AtomicBool>,
+}
+
+impl HttpHooks for DegradedHttpHooks {
+    fn is_degraded(&self) -> bool {
+        true
+    }
+
+    fn capture_snapshot(&self, _quality: u32) -> Result<Vec<u8>, String> {
+        Err("HDAL unavailable in degraded recovery mode".to_owned())
+    }
+
+    fn rtsp_stats(&self) -> (u64, u64) {
+        (0, 0)
+    }
+
+    fn get_ir(&self) -> Result<IrStatusView, String> {
+        Err("IR controller unavailable in degraded recovery mode".to_owned())
+    }
+
+    fn set_ir(&self, _update: IrUpdate) -> Result<IrStatusView, String> {
+        Err("IR controller unavailable in degraded recovery mode".to_owned())
+    }
+
+    fn collect_diag(&self) -> String {
+        collect_diagnostics(&self.diag_paths)
+    }
+
+    fn run_smoke(&self) -> Result<String, String> {
+        run_smoke_binary(&self.smoke_candidates)
+    }
+
+    fn ota_mtd9_path(&self) -> Option<&Path> {
+        self.ota_mtd9_path.as_deref()
+    }
+
+    fn request_reboot(&self) {
+        self.reboot_requested.store(true, Ordering::Release);
+        self.shutdown.store(true, Ordering::SeqCst);
+    }
+}
+
+/// Run HTTP-only degraded recovery mode so the camera stays reachable for `/healthz`,
+/// `/api/v1/diag`, `/api/v1/smoke`, `/api/v1/ota/pak`, and `/api/v1/reboot` even if
+/// HDAL or sensor initialization failed at startup.
+pub fn run_degraded_recovery<R>(
+    hdal_error: String,
+    args: &CliArgs,
+    runtime: &DaemonRuntime,
+    shutdown: Arc<AtomicBool>,
+    external_stop: Option<fn() -> bool>,
+    on_ready: R,
+) -> Result<(), String>
+where
+    R: FnOnce(BoundEndpoints),
+{
+    eprintln!("argus-rl: entering degraded recovery mode (HDAL init error: {hdal_error})");
+    let sensor_name = detect_sensor(&runtime.board_paths)
+        .map(|s| s.driver_name)
+        .unwrap_or_else(|_| "unknown".to_owned());
+    let metrics = Arc::new(DaemonMetrics::new_degraded(
+        sensor_name,
+        hdal_error,
+        args.ir_mode,
+        args.ir_led_percent,
+    ));
+    let auth = args
+        .auth_pass
+        .as_deref()
+        .map(|pass| BasicAuth::new(&args.auth_user, pass));
+    let reboot_requested = Arc::new(AtomicBool::new(false));
+
+    let hooks = Arc::new(DegradedHttpHooks {
+        diag_paths: runtime.diag_paths.clone(),
+        smoke_candidates: runtime.smoke_candidates.clone(),
+        ota_mtd9_path: args.ota_mtd9_device.clone(),
+        shutdown: Arc::clone(&shutdown),
+        reboot_requested: Arc::clone(&reboot_requested),
+    });
+
+    let http_handle =
+        HttpServerHandle::start(args.http_bind, metrics, auth, hooks, Arc::clone(&shutdown))
+            .map_err(|e| format!("HTTP bind {} in degraded mode: {e}", args.http_bind))?;
+    let http_addr = http_handle.local_addr();
+
+    on_ready(BoundEndpoints {
+        rtsp_addr: None,
+        http_addr,
+        degraded: true,
+    });
+
+    while !shutdown.load(Ordering::Relaxed) {
+        if external_stop.is_some_and(|f| f()) {
+            shutdown.store(true, Ordering::SeqCst);
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+
+    http_handle.stop_and_join();
+
+    if reboot_requested.load(Ordering::Acquire) {
+        perform_reboot(runtime);
+    }
+    Ok(())
+}
+
+/// Run the live hardware daemon (`LibHdalBackend` + `LiveDayNightController`), falling
+/// back to degraded HTTP recovery mode if `--recovery-on-hdal-error` is enabled and init fails.
+pub fn run_live_daemon<B, R>(
+    backend: Arc<B>,
+    args: &CliArgs,
+    runtime: &DaemonRuntime,
+    shutdown: Arc<AtomicBool>,
+    external_stop: Option<fn() -> bool>,
+    on_ready: R,
+) -> Result<(), String>
+where
+    B: HdalBackend + 'static,
+    R: FnOnce(BoundEndpoints),
+{
+    run_daemon_with_recovery(
+        backend,
+        args,
+        runtime,
+        shutdown,
+        external_stop,
+        on_ready,
+        |paths, cfg| LiveDayNightController::open(paths, cfg).map_err(|e| e.to_string()),
+    )
+}
+
+/// Run the daemon with mock ISP + tempdir board sysfs (`--dry-run-mock` & E2E tests).
+pub fn run_mock_isp_daemon<B, R>(
+    backend: Arc<B>,
+    args: &CliArgs,
+    runtime: &DaemonRuntime,
+    shutdown: Arc<AtomicBool>,
+    external_stop: Option<fn() -> bool>,
+    on_ready: R,
+) -> Result<(), String>
+where
+    B: HdalBackend + 'static,
+    R: FnOnce(BoundEndpoints),
+{
+    run_mock_isp_daemon_with_isp(
+        backend,
+        Arc::new(MockIspControl::default()),
+        args,
+        runtime,
+        shutdown,
+        external_stop,
+        on_ready,
+    )
+}
+
+/// Run the mock-ISP daemon with an externally retained `Arc<MockIspControl>` so tests can
+/// inject synthetic ISP 3DNR motion grids dynamically at runtime.
+pub fn run_mock_isp_daemon_with_isp<B, R>(
+    backend: Arc<B>,
+    mock_isp: Arc<MockIspControl>,
+    args: &CliArgs,
+    runtime: &DaemonRuntime,
+    shutdown: Arc<AtomicBool>,
+    external_stop: Option<fn() -> bool>,
+    on_ready: R,
+) -> Result<(), String>
+where
+    B: HdalBackend + 'static,
+    R: FnOnce(BoundEndpoints),
+{
+    let pulse = runtime.mock_ircut_pulse;
+    run_daemon_with_recovery(
+        backend,
+        args,
+        runtime,
+        shutdown,
+        external_stop,
+        on_ready,
+        move |paths, cfg| {
+            let ircut =
+                IrCutController::init_with_pulse(paths, pulse).map_err(|e| e.to_string())?;
+            let ir_led = IrLedPwm::init(paths).map_err(|e| e.to_string())?;
+            let adc = SarAdc::try_init(paths);
+            let mut ctrl = DayNightController::new(cfg, mock_isp, ircut, ir_led, adc)
+                .map_err(|e| e.to_string())?;
+            ctrl.apply_initial().map_err(|e| e.to_string())?;
+            Ok(ctrl)
+        },
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_daemon_with_recovery<B, I, F, R>(
+    backend: Arc<B>,
+    args: &CliArgs,
+    runtime: &DaemonRuntime,
+    shutdown: Arc<AtomicBool>,
+    external_stop: Option<fn() -> bool>,
+    on_ready: R,
+    open_ir: F,
+) -> Result<(), String>
+where
+    B: HdalBackend + 'static,
+    I: IspControl + Send + 'static,
+    F: FnOnce(
+        &BoardPaths,
+        DayNightConfig,
+    )
+        -> Result<DayNightController<I, IrCutController, IrLedPwm, Option<SarAdc>>, String>,
+    R: FnOnce(BoundEndpoints),
+{
+    let mut ready_cb = Some(on_ready);
+    let reboot_requested = Arc::new(AtomicBool::new(false));
+
+    let res = run_daemon_inner(
+        backend,
+        args,
+        runtime,
+        Arc::clone(&shutdown),
+        Arc::clone(&reboot_requested),
+        external_stop,
+        &mut ready_cb,
+        open_ir,
+    );
+
+    // All HDAL, IR, and Watchdog RAII guards have been dropped cleanly by this point!
+    if reboot_requested.load(Ordering::Acquire) {
+        perform_reboot(runtime);
+        return res;
+    }
+
+    match res {
+        Ok(()) => Ok(()),
+        Err(err) if args.recovery_on_hdal_error && ready_cb.is_some() => {
+            // Startup failed before listeners came up -> stay alive in degraded HTTP recovery mode!
+            let cb = ready_cb.take().expect("checked is_some");
+            run_degraded_recovery(err, args, runtime, shutdown, external_stop, cb)
+        }
+        Err(err) => Err(err),
+    }
+}
+
+/// Full Milestone 3 camera daemon lifecycle with strict RAII teardown order.
+#[allow(clippy::too_many_arguments)]
+fn run_daemon_inner<B, I, F, R>(
+    backend: Arc<B>,
+    args: &CliArgs,
+    runtime: &DaemonRuntime,
+    shutdown: Arc<AtomicBool>,
+    reboot_requested: Arc<AtomicBool>,
+    external_stop: Option<fn() -> bool>,
+    on_ready: &mut Option<R>,
+    open_ir: F,
+) -> Result<(), String>
+where
+    B: HdalBackend + 'static,
+    I: IspControl + Send + 'static,
+    F: FnOnce(
+        &BoardPaths,
+        DayNightConfig,
+    )
+        -> Result<DayNightController<I, IrCutController, IrLedPwm, Option<SarAdc>>, String>,
+    R: FnOnce(BoundEndpoints),
+{
+    let sensor = detect_sensor(&runtime.board_paths).map_err(|e| format!("detect_sensor: {e}"))?;
+    let metrics = Arc::new(DaemonMetrics::new(
+        sensor.driver_name.clone(),
+        args.ir_mode,
+        args.ir_led_percent,
+    ));
+
+    // Optional `/dev/watchdog` — strictly opt-in via `--watchdog` so manual RAM testing
+    // never arms a hardware watchdog unintentionally. `Drop` writes magic-close `'V'`.
+    let mut watchdog = if args.watchdog {
+        let mut wdt =
+            Watchdog::open(&runtime.board_paths).map_err(|e| format!("open watchdog: {e}"))?;
+        wdt.keepalive()
+            .map_err(|e| format!("initial watchdog keepalive: {e}"))?;
+        Some(wdt)
+    } else {
+        None
+    };
+
+    // -----------------------------------------------------------------------
+    // 1. Common init & DRAM-mode dual-stream + snapshot (0x64) + audio memory pools
+    // -----------------------------------------------------------------------
+    // Declared in strict bring-up order so Rust drops in exact reverse order:
+    // stop -> munmap -> unbind -> close -> uninit -> mem_uninit -> common_uninit.
+    let ctx = HdalContext::init(backend).map_err(|e| e.to_string())?;
+    let snap_cfg = SnapshotConfig::for_dimensions(MAIN_WIDTH, MAIN_HEIGHT, SNAPSHOT_JPEG_QUALITY);
+    let pool_cfg = dual_stream_pools_for_sensor(&sensor.driver_name, Some(snap_cfg.buf_size))
+        .map_err(|e| e.to_string())?;
+    let _mem = MemPools::init(&ctx, &pool_cfg).map_err(|e| e.to_string())?;
+
+    // -----------------------------------------------------------------------
+    // 2. Module init (video + optional audio)
+    // -----------------------------------------------------------------------
+    let cap = VideoCap::init(&ctx).map_err(|e| e.to_string())?;
+    let proc = VideoProc::init(&ctx).map_err(|e| e.to_string())?;
+    let enc = VideoEnc::init(&ctx).map_err(|e| e.to_string())?;
+
+    let audio_enabled = !args.no_audio;
+    let acap = if audio_enabled {
+        Some(AudioCap::init(&ctx).map_err(|e| e.to_string())?)
+    } else {
+        None
+    };
+    let aenc = if audio_enabled {
+        Some(AudioEnc::init(&ctx).map_err(|e| e.to_string())?)
+    } else {
+        None
+    };
+
+    // -----------------------------------------------------------------------
+    // 3. Configure videocap CTRL (verified IPC_56064M8MP pinmux) + DayNightController
+    // -----------------------------------------------------------------------
+    let cap_ctrl = cap
+        .open_ctrl(HD_VIDEOCAP_0_CTRL)
+        .map_err(|e| e.to_string())?;
+    let drv_cfg = HdVideocapDrvConfig::mipi_csi_default(&sensor.driver_name)
+        .map_err(|e| format!("invalid sensor driver name: {e}"))?;
+    cap_ctrl
+        .set_drv_config(&drv_cfg)
+        .map_err(|e| e.to_string())?;
+    cap_ctrl
+        .set_ctrl(&HdVideocapCtrl {
+            func: HD_VIDEOCAP_CTRL_FUNC_AE | HD_VIDEOCAP_CTRL_FUNC_AWB,
+        })
+        .map_err(|e| e.to_string())?;
+
+    let mut ir_cfg =
+        DayNightConfig::for_sensor(&sensor, &args.isp_cfg_dir, Path::new(DEFAULT_ISP_DTB_PATH));
+    ir_cfg.initial_mode = to_board_ir_mode(args.ir_mode);
+    ir_cfg.led_percent = args.ir_led_percent;
+    if runtime.fast_ir_delays {
+        ir_cfg = ir_cfg.with_fast_delays();
+    }
+    let ir_ctrl = open_ir(&runtime.board_paths, ir_cfg)?;
+    let ir_bridge = Arc::new(IrBridge::new(ir_ctrl, Arc::clone(&metrics)));
+
+    // -----------------------------------------------------------------------
+    // 4. Configure videocap path in verified DRAM mode (uncompressed RAW12):
+    //    NA51089 SIE1 rejects RAW12_NRX compression (`HD_RESULT=-35`).
+    //    IN = RAW12 (`0x410c_0000`), OUT = RAW12 (`0x410c_0000`, dim = 0x0 inherits 3840x2160),
+    //    out_func = 0 (DRAM; NEVER DIRECT at 4K).
+    // -----------------------------------------------------------------------
+    let cap_path = cap
+        .open_path(HD_VIDEOCAP_0_IN_0, HD_VIDEOCAP_0_OUT_0)
+        .map_err(|e| e.to_string())?;
+    cap_path
+        .set_in(&HdVideocapIn {
+            sen_mode: HD_VIDEOCAP_SEN_MODE_AUTO,
+            frc: hd_video_frc_ratio(MAIN_FPS, 1),
+            dim: HdDim {
+                w: MAIN_WIDTH,
+                h: MAIN_HEIGHT,
+            },
+            pxlfmt: HD_VIDEO_PXLFMT_RAW12,
+            out_frame_num: 1,
+        })
+        .map_err(|e| e.to_string())?;
+    cap_path
+        .set_out(&HdVideocapOut {
+            dim: HdDim { w: 0, h: 0 }, // inherits input 3840x2160 (`06` §1 `[V]`)
+            pxlfmt: HD_VIDEO_PXLFMT_RAW12,
+            dir: 0,
+            frc: 0,
+            depth: 0,
+        })
+        .map_err(|e| e.to_string())?;
+    cap_path
+        .set_func_config(&HdVideocapFuncConfig {
+            ddr_id: HD_COMMON_MEM_DDR_ID_0,
+            out_func: 0, // DRAM mode (verified IPC_56064M8MP)
+        })
+        .map_err(|e| e.to_string())?;
+
+    // -----------------------------------------------------------------------
+    // 5. Configure videoproc in DRAM mode (in_func = 0, RAW12 -> 4K YUV420 + 640x360 YUV420)
+    // -----------------------------------------------------------------------
+    let proc_ctrl = proc
+        .open_ctrl(HD_VIDEOPROC_0_CTRL)
+        .map_err(|e| e.to_string())?;
+    let mut proc_dev_cfg = HdVideoprocDevConfig::zeroed();
+    proc_dev_cfg.pipe = HD_VIDEOPROC_PIPE_RAWALL;
+    proc_dev_cfg.isp_id = 0;
+    proc_dev_cfg.ctrl_max_func = HD_VIDEOPROC_CTRL_FUNC_3DNR;
+    proc_dev_cfg.ctrl_max_ref_path_3dnr = HD_VIDEOPROC_0_OUT_4;
+    proc_dev_cfg.in_max_dim = HdDim {
+        w: MAIN_WIDTH,
+        h: MAIN_HEIGHT,
+    };
+    proc_dev_cfg.in_max_pxlfmt = HD_VIDEO_PXLFMT_RAW12;
+    proc_ctrl
+        .set_dev_config(&proc_dev_cfg)
+        .map_err(|e| e.to_string())?;
+    proc_ctrl
+        .set_ctrl(&HdVideoprocCtrl {
+            func: HD_VIDEOPROC_CTRL_FUNC_3DNR,
+            ref_path_3dnr: HD_VIDEOPROC_0_OUT_4,
+        })
+        .map_err(|e| e.to_string())?;
+    proc_ctrl
+        .set_func_config(&HdVideoprocFuncConfigCtrl {
+            ddr_id: HD_COMMON_MEM_DDR_ID_0,
+            in_func: 0, // DRAM mode matching videocap
+        })
+        .map_err(|e| e.to_string())?;
+
+    let proc_main = proc
+        .open_path(HD_VIDEOPROC_0_IN_0, HD_VIDEOPROC_0_OUT_4)
+        .map_err(|e| e.to_string())?;
+    proc_main
+        .set_out(&HdVideoprocOut {
+            func: 0,
+            dim: HdDim {
+                w: MAIN_WIDTH,
+                h: MAIN_HEIGHT,
+            },
+            pxlfmt: HD_VIDEO_PXLFMT_YUV420,
+            dir: 0,
+            frc: 0,
+            depth: 0,
+            bg: HdDim::default(),
+            rect: Default::default(),
+        })
+        .map_err(|e| e.to_string())?;
+
+    let proc_sub = proc
+        .open_path(HD_VIDEOPROC_0_IN_0, HD_VIDEOPROC_0_OUT_0)
+        .map_err(|e| e.to_string())?;
+    proc_sub
+        .set_out(&HdVideoprocOut {
+            func: 0,
+            dim: HdDim {
+                w: SUB_WIDTH,
+                h: SUB_HEIGHT,
+            },
+            pxlfmt: HD_VIDEO_PXLFMT_YUV420,
+            dir: 0,
+            frc: hd_video_frc_ratio(SUB_FPS, MAIN_FPS),
+            depth: 0,
+            bg: HdDim::default(),
+            rect: Default::default(),
+        })
+        .map_err(|e| e.to_string())?;
+
+    // -----------------------------------------------------------------------
+    // 6. Configure videoenc:
+    //    - main: 3840x2160@25fps H.265 with `source_output = 1` (for TRIG_SNAPSHOT)
+    //    - sub:  640x360@7fps H.264
+    // -----------------------------------------------------------------------
+    let enc_main = enc
+        .open_path(HD_VIDEOENC_0_IN_0, HD_VIDEOENC_0_OUT_0)
+        .map_err(|e| e.to_string())?;
+    let mut main_path_cfg = HdVideoencPathConfig::zeroed();
+    main_path_cfg.codec_type = HD_CODEC_TYPE_H265;
+    main_path_cfg.max_dim = HdDim {
+        w: MAIN_WIDTH,
+        h: MAIN_HEIGHT,
+    };
+    main_path_cfg.max_bitrate = MAIN_MAX_BITRATE_BPS;
+    main_path_cfg.enc_buf_ms = ENC_BUF_MS;
+    main_path_cfg.source_output = 1; // Required by libhdal.so for TRIG_SNAPSHOT
+    main_path_cfg.isp_id = 0;
+    enc_main
+        .set_path_config(&main_path_cfg)
+        .map_err(|e| e.to_string())?;
+    enc_main
+        .set_in(&HdVideoencIn {
+            dim: HdDim {
+                w: MAIN_WIDTH,
+                h: MAIN_HEIGHT,
+            },
+            pxl_fmt: HD_VIDEO_PXLFMT_YUV420,
+            dir: 0,
+            frc: hd_video_frc_ratio(1, 1),
+        })
+        .map_err(|e| e.to_string())?;
+    enc_main
+        .set_out_h26x(&HdVideoencOutH26x {
+            codec_type: HD_CODEC_TYPE_H265,
+            gop_num: MAIN_GOP,
+            source_output: 1, // Required by libhdal.so for TRIG_SNAPSHOT
+            profile: HD_H265E_MAIN_PROFILE,
+            level_idc: HD_H265E_LEVEL_5_0,
+            entropy_mode: HD_H265E_CABAC_CODING,
+            ..Default::default()
+        })
+        .map_err(|e| e.to_string())?;
+    enc_main
+        .set_rate_control_cbr(&HdH26xEncRcCbr {
+            rc_mode: HD_RC_MODE_CBR,
+            bitrate: MAIN_TARGET_BITRATE_BPS,
+            frame_rate_base: MAIN_FPS,
+            frame_rate_incr: 1,
+            init_i_qp: 26,
+            max_i_qp: 45,
+            min_i_qp: 15,
+            init_p_qp: 28,
+            max_p_qp: 45,
+            min_p_qp: 15,
+            ..Default::default()
+        })
+        .map_err(|e| e.to_string())?;
+
+    let enc_sub = enc
+        .open_path(HD_VIDEOENC_0_IN_1, HD_VIDEOENC_0_OUT_1)
+        .map_err(|e| e.to_string())?;
+    let mut sub_path_cfg = HdVideoencPathConfig::zeroed();
+    sub_path_cfg.codec_type = HD_CODEC_TYPE_H264;
+    sub_path_cfg.max_dim = HdDim {
+        w: SUB_WIDTH,
+        h: SUB_HEIGHT,
+    };
+    sub_path_cfg.max_bitrate = SUB_MAX_BITRATE_BPS;
+    sub_path_cfg.enc_buf_ms = ENC_BUF_MS;
+    sub_path_cfg.isp_id = 0;
+    enc_sub
+        .set_path_config(&sub_path_cfg)
+        .map_err(|e| e.to_string())?;
+    enc_sub
+        .set_in(&HdVideoencIn {
+            dim: HdDim {
+                w: SUB_WIDTH,
+                h: SUB_HEIGHT,
+            },
+            pxl_fmt: HD_VIDEO_PXLFMT_YUV420,
+            dir: 0,
+            frc: hd_video_frc_ratio(1, 1),
+        })
+        .map_err(|e| e.to_string())?;
+    enc_sub
+        .set_out_h26x(&HdVideoencOutH26x {
+            codec_type: HD_CODEC_TYPE_H264,
+            gop_num: SUB_GOP,
+            profile: HD_H264E_MAIN_PROFILE,
+            level_idc: HD_H264E_LEVEL_3_1,
+            entropy_mode: HD_H264E_CABAC_CODING,
+            ..Default::default()
+        })
+        .map_err(|e| e.to_string())?;
+    enc_sub
+        .set_rate_control_cbr(&HdH26xEncRcCbr {
+            rc_mode: HD_RC_MODE_CBR,
+            bitrate: SUB_TARGET_BITRATE_BPS,
+            frame_rate_base: SUB_FPS,
+            frame_rate_incr: 1,
+            init_i_qp: 26,
+            max_i_qp: 45,
+            min_i_qp: 15,
+            init_p_qp: 28,
+            max_p_qp: 45,
+            min_p_qp: 15,
+            ..Default::default()
+        })
+        .map_err(|e| e.to_string())?;
+
+    // -----------------------------------------------------------------------
+    // 6b. Configure optional 16 kHz mono AAC-LC audio pipeline (`audiocap` -> `audioenc`)
+    //     Declared as separate locals in strict bring-up order -> exact reverse Drop.
+    // -----------------------------------------------------------------------
+    let audio_preset = AudioPreset::default_aac_16k_mono(false);
+    let acap_ctrl = if let Some(ref cap_mod) = acap {
+        let ctrl = cap_mod
+            .open_ctrl(HD_AUDIOCAP_0_CTRL)
+            .map_err(|e| e.to_string())?;
+        ctrl.set_dev_config(&audio_preset.cap_dev_cfg)
+            .map_err(|e| e.to_string())?;
+        ctrl.set_drv_config(&audio_preset.cap_drv_cfg)
+            .map_err(|e| e.to_string())?;
+        Some(ctrl)
+    } else {
+        None
+    };
+    let acap_path = if let Some(ref cap_mod) = acap {
+        let path = cap_mod
+            .open_path(HD_AUDIOCAP_0_IN_0, HD_AUDIOCAP_0_OUT_0)
+            .map_err(|e| e.to_string())?;
+        path.set_in(&audio_preset.cap_in)
+            .map_err(|e| e.to_string())?;
+        path.set_out_anr(&audio_preset.cap_anr)
+            .map_err(|e| e.to_string())?;
+        Some(path)
+    } else {
+        None
+    };
+    let aenc_path = if let Some(ref enc_mod) = aenc {
+        let path = enc_mod
+            .open_path(HD_AUDIOENC_0_IN_0, HD_AUDIOENC_0_OUT_0)
+            .map_err(|e| e.to_string())?;
+        path.set_path_config(&audio_preset.enc_path_cfg)
+            .map_err(|e| e.to_string())?;
+        path.set_in(&audio_preset.enc_in)
+            .map_err(|e| e.to_string())?;
+        path.set_out(&audio_preset.enc_out)
+            .map_err(|e| e.to_string())?;
+        Some(path)
+    } else {
+        None
+    };
+    if let Some(ref ctrl) = acap_ctrl {
+        ctrl.set_volume(&audio_preset.cap_volume)
+            .map_err(|e| e.to_string())?;
+    }
+
+    // -----------------------------------------------------------------------
+    // 7. Bind graph & start paths + mmap encoder ring buffers
+    // -----------------------------------------------------------------------
+    let _bind_cap = cap
+        .bind(HD_VIDEOCAP_0_OUT_0, HD_VIDEOPROC_0_IN_0)
+        .map_err(|e| e.to_string())?;
+    let _bind_main = proc
+        .bind(HD_VIDEOPROC_0_OUT_4, HD_VIDEOENC_0_IN_0)
+        .map_err(|e| e.to_string())?;
+    let _bind_sub = proc
+        .bind(HD_VIDEOPROC_0_OUT_0, HD_VIDEOENC_0_IN_1)
+        .map_err(|e| e.to_string())?;
+    let _bind_audio = if let Some(ref cap_mod) = acap {
+        Some(
+            cap_mod
+                .bind(HD_AUDIOCAP_0_OUT_0, HD_AUDIOENC_0_IN_0)
+                .map_err(|e| e.to_string())?,
+        )
+    } else {
+        None
+    };
+
+    let _run_cap = cap_path.start().map_err(|e| e.to_string())?;
+    let _run_proc_main = proc_main.start().map_err(|e| e.to_string())?;
+    let _run_proc_sub = proc_sub.start().map_err(|e| e.to_string())?;
+    let run_enc_main = enc_main.start_and_mmap().map_err(|e| e.to_string())?;
+    let run_enc_sub = enc_sub.start_and_mmap().map_err(|e| e.to_string())?;
+    let _run_acap = if let Some(ref path) = acap_path {
+        Some(path.start().map_err(|e| e.to_string())?)
+    } else {
+        None
+    };
+    let run_aenc = if let Some(ref path) = aenc_path {
+        Some(path.start_and_mmap().map_err(|e| e.to_string())?)
+    } else {
+        None
+    };
+
+    let main_ctrl = run_enc_main.control_handle();
+    let sub_ctrl = run_enc_sub.control_handle();
+
+    // -----------------------------------------------------------------------
+    // 8. Start RTSP server (`/main` H.265 [+ AAC] + `/sub` H.264) & HTTP/1.1 server
+    // -----------------------------------------------------------------------
+    let auth = args
+        .auth_pass
+        .as_deref()
+        .map(|pass| BasicAuth::new(&args.auth_user, pass));
+
+    let rtsp_cfg = RtspConfig {
+        bind_addr: args.rtsp_bind.to_string(),
+        auth: auth.clone(),
+        max_clients: DEFAULT_MAX_CLIENTS,
+        client_queue_capacity: DEFAULT_CLIENT_QUEUE_CAPACITY,
+        mtu: DEFAULT_MTU,
+    };
+    let mut rtsp_builder = RtspServer::builder(rtsp_cfg);
+
+    let main_on_play_ctrl = main_ctrl.clone();
+    let main_on_play = Some(Arc::new(move || {
+        let _ = main_on_play_ctrl.request_iframe();
+    }) as rtsp_server::OnPlayCallback);
+
+    let (main_track, main_audio_track) = if audio_enabled {
+        let (v, a) = rtsp_builder.add_track_with_audio(
+            "/main",
+            Codec::H265,
+            main_on_play,
+            AudioCodec::aac_lc_16k_mono(),
+        );
+        (v, Some(a))
+    } else {
+        (
+            rtsp_builder.add_track("/main", Codec::H265, main_on_play),
+            None,
+        )
+    };
+
+    let sub_on_play_ctrl = sub_ctrl.clone();
+    let sub_track = rtsp_builder.add_track(
+        "/sub",
+        Codec::H264,
+        Some(Arc::new(move || {
+            let _ = sub_on_play_ctrl.request_iframe();
+        })),
+    );
+
+    let rtsp_handle = rtsp_builder
+        .bind(Arc::clone(&shutdown))
+        .map_err(|e| format!("RTSP bind {}: {e}", args.rtsp_bind))?
+        .spawn()
+        .map_err(|e| format!("RTSP spawn: {e}"))?;
+    let rtsp_addr = rtsp_handle.local_addr();
+    let rtsp_metrics = rtsp_handle.metrics();
+
+    let http_hooks = Arc::new(DaemonHttpHooks {
+        snapshot_ctrl: main_ctrl,
+        snapshot_cfg: snap_cfg,
+        rtsp_metrics,
+        ir: Arc::clone(&ir_bridge),
+        diag_paths: runtime.diag_paths.clone(),
+        smoke_candidates: runtime.smoke_candidates.clone(),
+        ota_mtd9_path: args.ota_mtd9_device.clone(),
+        shutdown: Arc::clone(&shutdown),
+        reboot_requested,
+    });
+    let http_handle = match HttpServerHandle::start(
+        args.http_bind,
+        Arc::clone(&metrics),
+        auth,
+        http_hooks,
+        Arc::clone(&shutdown),
+    ) {
+        Ok(handle) => handle,
+        Err(e) => {
+            shutdown.store(true, Ordering::SeqCst);
+            rtsp_handle.shutdown_and_join();
+            return Err(format!("HTTP bind {}: {e}", args.http_bind));
+        }
+    };
+    let http_addr = http_handle.local_addr();
+
+    if let Some(cb) = on_ready.take() {
+        cb(BoundEndpoints {
+            rtsp_addr: Some(rtsp_addr),
+            http_addr,
+            degraded: false,
+        });
+    }
+
+    // -----------------------------------------------------------------------
+    // 9. Run dedicated HDAL pull threads (main, sub, optional audio) + board background thread
+    //    (ISP 3DNR motion + 1 Hz day/night CDS + optional `/dev/watchdog` petting)
+    // -----------------------------------------------------------------------
+    let timeout_ms = if runtime.pull_timeout_ms > 0 {
+        runtime.pull_timeout_ms
+    } else {
+        DEFAULT_PULL_TIMEOUT_MS
+    };
+    let ir_poll_interval = runtime.ir_poll_interval;
+    let motion_poll_interval = runtime.motion_poll_interval;
+    let watchdog_pet_interval = runtime.watchdog_pet_interval;
+    let tick_interval = motion_poll_interval
+        .min(ir_poll_interval)
+        .min(watchdog_pet_interval);
+
+    let (main_res, sub_res, audio_res) = std::thread::scope(|s| {
+        let t_main = s.spawn(|| {
+            let res = pull_stream_loop(
+                "main",
+                &run_enc_main,
+                &main_track,
+                &metrics.main,
+                timeout_ms,
+                &shutdown,
+            );
+            if res.is_err() {
+                shutdown.store(true, Ordering::SeqCst);
+            }
+            res
+        });
+
+        let t_sub = s.spawn(|| {
+            let res = pull_stream_loop(
+                "sub",
+                &run_enc_sub,
+                &sub_track,
+                &metrics.sub,
+                timeout_ms,
+                &shutdown,
+            );
+            if res.is_err() {
+                shutdown.store(true, Ordering::SeqCst);
+            }
+            res
+        });
+
+        let t_audio = match (run_aenc.as_ref(), main_audio_track.as_ref()) {
+            (Some(aenc_ref), Some(audio_track)) => Some(s.spawn(|| {
+                let res = pull_audio_loop(aenc_ref, audio_track, &metrics, timeout_ms, &shutdown);
+                if res.is_err() {
+                    shutdown.store(true, Ordering::SeqCst);
+                }
+                res
+            })),
+            _ => None,
+        };
+
+        let t_board = s.spawn(|| {
+            let mut motion = MotionDetector::with_defaults();
+            let mut last_ir_poll = Instant::now();
+            let mut last_motion_poll = Instant::now() - motion_poll_interval;
+            let mut last_wdt_pet = Instant::now();
+
+            while !shutdown.load(Ordering::Relaxed) {
+                if last_motion_poll.elapsed() >= motion_poll_interval {
+                    ir_bridge.poll_motion_once(&mut motion);
+                    last_motion_poll = Instant::now();
+                }
+                if last_ir_poll.elapsed() >= ir_poll_interval {
+                    ir_bridge.poll_ir_once();
+                    last_ir_poll = Instant::now();
+                }
+                if let Some(wdt) = watchdog.as_mut()
+                    && last_wdt_pet.elapsed() >= watchdog_pet_interval
+                {
+                    if let Err(err) = wdt.keepalive() {
+                        eprintln!("argus-rl: watchdog keepalive warning: {err}");
+                    }
+                    last_wdt_pet = Instant::now();
+                }
+                ir_bridge.wait_interval(tick_interval, &shutdown);
+            }
+        });
+
+        // Wait until shutdown is triggered (by signal handler, reboot endpoint, test, or error).
+        while !shutdown.load(Ordering::Relaxed) {
+            if external_stop.is_some_and(|f| f()) {
+                shutdown.store(true, Ordering::SeqCst);
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+
+        // Wake board thread immediately and stop network servers before HDAL teardown.
+        ir_bridge.notify();
+        http_handle.stop_and_join();
+        rtsp_handle.shutdown_and_join();
+
+        let _ = t_board.join();
+        let r_main = t_main
+            .join()
+            .unwrap_or_else(|_| Err("main pull thread panicked".to_owned()));
+        let r_sub = t_sub
+            .join()
+            .unwrap_or_else(|_| Err("sub pull thread panicked".to_owned()));
+        let r_audio = match t_audio {
+            Some(h) => h
+                .join()
+                .unwrap_or_else(|_| Err("audio pull thread panicked".to_owned())),
+            None => Ok(()),
+        };
+        (r_main, r_sub, r_audio)
+    });
+
+    // -----------------------------------------------------------------------
+    // 10. Guaranteed watchdog magic-close `'V'` + IR safety shutdown (LED off + IR-cut (0, 0)),
+    //     followed by exact reverse-order RAII HDAL teardown on return.
+    // -----------------------------------------------------------------------
+    if let Some(mut wdt) = watchdog
+        && let Err(err) = wdt.disarm()
+    {
+        eprintln!("argus-rl: watchdog disarm warning: {err}");
+    }
+    ir_bridge.shutdown();
+
+    main_res?;
+    sub_res?;
+    audio_res?;
+    Ok(())
+}
+
+/// Dedicated video encoder pull loop: zero per-frame heap allocations on the hot path.
+fn pull_stream_loop<B: HdalBackend>(
+    name: &'static str,
+    enc: &StartedVideoEnc<'_, B>,
+    track: &TrackHandle,
+    counters: &StreamCounters,
+    timeout_ms: i32,
+    shutdown: &AtomicBool,
+) -> Result<(), String> {
+    while !shutdown.load(Ordering::Relaxed) {
+        let t0 = Instant::now();
+        match enc.pull_frame(timeout_ms) {
+            Ok(guard) => {
+                let pack_count = guard.pack_count().min(4);
+                let mut packs: [(&[u8], &[u8]); 4] = [(&[], &[]); 4];
+                let mut total_bytes = 0u64;
+                let mut is_idr = guard.raw().frame_type == HD_FRAME_TYPE_IDR;
+
+                for (i, slot) in packs.iter_mut().enumerate().take(pack_count) {
+                    let pack = guard
+                        .pack_data(i)
+                        .map_err(|e| format!("[{name}] pack {i} read failed: {e}"))?;
+                    total_bytes += pack.len() as u64;
+                    *slot = pack.as_slices();
+                    if !is_idr && let Some(pt) = guard.pack_type(i) {
+                        is_idr = matches!(
+                            pt,
+                            H265_NALU_IDR_W_RADL | H265_NALU_IDR_N_LP | H264_NALU_IDR
+                        );
+                    }
+                }
+
+                track.push_annexb_frame(guard.timestamp_us(), &packs[..pack_count]);
+                counters.record_frame(total_bytes, is_idr);
+
+                guard
+                    .release()
+                    .map_err(|e| format!("[{name}] release_out_buf failed: {e}"))?;
+            }
+            Err(err) if err.is_timeout() => {
+                if t0.elapsed() < Duration::from_millis(5) {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            }
+            Err(err) => {
+                return Err(format!("[{name}] pull_frame failed: {err}"));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Dedicated 16 kHz mono AAC audio pull loop: zero per-frame heap allocations on the hot path.
+fn pull_audio_loop<B: HdalBackend>(
+    aenc: &StartedAudioEnc<'_, B>,
+    track: &AudioTrackHandle,
+    metrics: &DaemonMetrics,
+    timeout_ms: i32,
+    shutdown: &AtomicBool,
+) -> Result<(), String> {
+    while !shutdown.load(Ordering::Relaxed) {
+        let t0 = Instant::now();
+        match aenc.pull_frame(timeout_ms) {
+            Ok(guard) => {
+                let pack = guard
+                    .data()
+                    .map_err(|e| format!("[audio] pack read failed: {e}"))?;
+                let (first, second) = pack.as_slices();
+                let bytes = guard.size() as u64;
+                track.push_aac_slices(guard.timestamp_us(), first, second);
+                metrics.record_audio_frame(bytes);
+
+                guard
+                    .release()
+                    .map_err(|e| format!("[audio] release_out_buf failed: {e}"))?;
+            }
+            Err(err) if err.is_timeout() => {
+                if t0.elapsed() < Duration::from_millis(5) {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            }
+            Err(err) => {
+                return Err(format!("[audio] pull_frame failed: {err}"));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Temporary sysfs/procfs/watchdog tree for `--dry-run-mock` and host E2E tests (removed on `Drop`).
+pub struct MockBoardDir {
+    root: PathBuf,
+    paths: BoardPaths,
+    diag_paths: DiagPaths,
+}
+
+static MOCK_DIR_SEQ: AtomicU64 = AtomicU64::new(0);
+
+impl MockBoardDir {
+    /// Populate synthetic `/proc/sen_det/sen_name`, GPIO34/35, PWM1, SAR-ADC, and watchdog files.
+    pub fn create(tag: &str, sensor_name: &str) -> Result<Self, String> {
+        let seq = MOCK_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
+        let root =
+            std::env::temp_dir().join(format!("argus-rl-{tag}-{}-{seq}", std::process::id()));
+        let proc_root = root.join("proc");
+        let sys_root = root.join("sys");
+
+        let sen_dir = proc_root.join("sen_det");
+        fs::create_dir_all(&sen_dir).map_err(|e| format!("create {}: {e}", sen_dir.display()))?;
+        fs::write(sen_dir.join("sen_name"), format!("{sensor_name}\n"))
+            .map_err(|e| format!("write sen_name: {e}"))?;
+
+        let dt_dir = proc_root.join("device-tree/hdal-memory/media");
+        fs::create_dir_all(&dt_dir).map_err(|e| format!("create {}: {e}", dt_dir.display()))?;
+        fs::write(
+            dt_dir.join("reg"),
+            [0x04, 0x00, 0x00, 0x00, 0x08, 0x00, 0x00, 0x00],
+        )
+        .map_err(|e| format!("write media/reg: {e}"))?;
+
+        for pin in [34u32, 35u32] {
+            let dir = sys_root.join(format!("class/gpio/gpio{pin}"));
+            fs::create_dir_all(&dir).map_err(|e| format!("create {}: {e}", dir.display()))?;
+            fs::write(dir.join("direction"), "in").map_err(|e| format!("write direction: {e}"))?;
+            fs::write(dir.join("value"), "0").map_err(|e| format!("write value: {e}"))?;
+        }
+
+        let pwm_dir = sys_root.join(format!("class/pwm/pwmchip0/pwm{IR_LED_PWM_CHANNEL}"));
+        fs::create_dir_all(&pwm_dir).map_err(|e| format!("create {}: {e}", pwm_dir.display()))?;
+        for attr in ["period", "duty_cycle", "enable", "reload"] {
+            fs::write(pwm_dir.join(attr), "0").map_err(|e| format!("write pwm {attr}: {e}"))?;
+        }
+
+        let iio_dir = sys_root.join(SAR_ADC_IIO_REL);
+        fs::create_dir_all(&iio_dir).map_err(|e| format!("create {}: {e}", iio_dir.display()))?;
+        fs::write(iio_dir.join("enable"), "0").map_err(|e| format!("write iio enable: {e}"))?;
+        fs::write(iio_dir.join("in_voltage0_raw"), "900")
+            .map_err(|e| format!("write iio raw: {e}"))?;
+
+        let watchdog_dev = root.join("watchdog");
+        fs::write(&watchdog_dev, "").map_err(|e| format!("create watchdog mock: {e}"))?;
+
+        let log_file = root.join("argus-rl.log");
+        fs::write(&log_file, "argus-rl mock boot log\n")
+            .map_err(|e| format!("create log mock: {e}"))?;
+
+        let sd_mount = root.join("sd");
+        fs::create_dir_all(sd_mount.join("argus-rl"))
+            .map_err(|e| format!("create sd mock: {e}"))?;
+
+        let diag_paths = DiagPaths {
+            proc_root: proc_root.clone(),
+            sys_root: sys_root.clone(),
+            isp_cfg_dir: root.join("usr"),
+            sd_mount,
+            para_env: root.join("para/argus-rl.env"),
+            log_file,
+        };
+        let paths = BoardPaths::new(proc_root, sys_root, PathBuf::from("/dev/null"))
+            .with_watchdog_dev(watchdog_dev);
+        Ok(Self {
+            root,
+            paths,
+            diag_paths,
+        })
+    }
+
+    pub fn board_paths(&self) -> &BoardPaths {
+        &self.paths
+    }
+
+    pub fn diag_paths(&self) -> &DiagPaths {
+        &self.diag_paths
+    }
+
+    #[cfg(test)]
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    #[cfg(test)]
+    pub fn gpio_value(&self, pin: u32) -> String {
+        fs::read_to_string(
+            self.paths
+                .sys_root
+                .join(format!("class/gpio/gpio{pin}/value")),
+        )
+        .unwrap()
+    }
+
+    #[cfg(test)]
+    pub fn pwm_attr(&self, attr: &str) -> String {
+        fs::read_to_string(
+            self.paths
+                .sys_root
+                .join(format!("class/pwm/pwmchip0/pwm{IR_LED_PWM_CHANNEL}/{attr}")),
+        )
+        .unwrap()
+    }
+
+    #[cfg(test)]
+    pub fn set_adc_raw(&self, raw: u32) {
+        fs::write(
+            self.paths
+                .sys_root
+                .join(SAR_ADC_IIO_REL)
+                .join("in_voltage0_raw"),
+            raw.to_string(),
+        )
+        .unwrap();
+    }
+
+    #[cfg(test)]
+    pub fn watchdog_log(&self) -> String {
+        fs::read_to_string(&self.paths.watchdog_dev).unwrap()
+    }
+}
+
+impl Drop for MockBoardDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.root);
+    }
+}
+
+#[cfg(test)]
+mod e2e_tests {
+    use super::*;
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::TcpStream;
+    use std::os::unix::fs::PermissionsExt;
+    use std::sync::mpsc;
+
+    use nvt_board::MD_GRID_BLOCKS;
+    use nvt_hdal::sys::{HD_DAL_AUDIOENC_BASE, HD_DAL_VIDEOENC_BASE, hd_path_id};
+    use nvt_hdal::{MockBackend, MockOp};
+    use nvt_pak::{
+        MTD9_PARTITION_SIZE, MTD9_PAYLOAD_FLASH_BASE, MTD9_PAYLOAD_OFFSET, PAK_HEADER_SIZE,
+        PakBuilder, PartitionSlot, UpgradeInfo,
+    };
+
+    use crate::http::is_valid_jpeg;
+
+    fn http_req(addr: SocketAddr, req: &str) -> (u16, String, Vec<u8>) {
+        http_req_bytes(addr, req.as_bytes())
+    }
+
+    fn http_req_bytes(addr: SocketAddr, raw: &[u8]) -> (u16, String, Vec<u8>) {
+        let mut s = TcpStream::connect(addr).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        s.set_write_timeout(Some(Duration::from_secs(5))).unwrap();
+        s.write_all(raw).unwrap();
+        let mut resp = Vec::new();
+        s.read_to_end(&mut resp).unwrap();
+        let split = resp
+            .windows(4)
+            .position(|w| w == b"\r\n\r\n")
+            .expect("HTTP response boundary");
+        let head = String::from_utf8(resp[..split].to_vec()).unwrap();
+        let body = resp[split + 4..].to_vec();
+        let status: u16 = head
+            .lines()
+            .next()
+            .unwrap()
+            .split_whitespace()
+            .nth(1)
+            .unwrap()
+            .parse()
+            .unwrap();
+        (status, head, body)
+    }
+
+    fn read_rtsp_response(reader: &mut BufReader<TcpStream>) -> (u16, String, String) {
+        let mut status_line = String::new();
+        reader.read_line(&mut status_line).unwrap();
+        let code: u16 = status_line
+            .split_whitespace()
+            .nth(1)
+            .expect("RTSP status code")
+            .parse()
+            .unwrap();
+
+        let mut headers = String::new();
+        let mut content_len = 0usize;
+        let mut line = String::new();
+        loop {
+            line.clear();
+            reader.read_line(&mut line).unwrap();
+            if line.trim().is_empty() {
+                break;
+            }
+            if let Some((k, v)) = line.split_once(':')
+                && k.trim().eq_ignore_ascii_case("content-length")
+            {
+                content_len = v.trim().parse().unwrap();
+            }
+            headers.push_str(&line);
+        }
+
+        let mut body = vec![0u8; content_len];
+        if content_len > 0 {
+            reader.read_exact(&mut body).unwrap();
+        }
+        (code, headers, String::from_utf8(body).unwrap())
+    }
+
+    fn read_interleaved_rtp(reader: &mut BufReader<TcpStream>) -> (u8, Vec<u8>) {
+        let mut hdr = [0u8; 4];
+        reader.read_exact(&mut hdr).unwrap();
+        assert_eq!(hdr[0], b'$', "expected RFC 2326 interleaved '$' framing");
+        let ch = hdr[1];
+        let len = usize::from(u16::from_be_bytes([hdr[2], hdr[3]]));
+        let mut pkt = vec![0u8; len];
+        reader.read_exact(&mut pkt).unwrap();
+        (ch, pkt)
+    }
+
+    fn extract_session(headers: &str) -> String {
+        for line in headers.lines() {
+            if let Some((k, v)) = line.split_once(':')
+                && k.trim().eq_ignore_ascii_case("session")
+            {
+                return v.trim().split(';').next().unwrap().to_owned();
+            }
+        }
+        panic!("missing Session header in {headers:?}");
+    }
+
+    fn exercise_rtsp_video_only(
+        addr: SocketAddr,
+        track: &str,
+        expected_codec: &str,
+        auth_header: Option<&str>,
+    ) {
+        let stream = TcpStream::connect(addr).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        stream
+            .set_write_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let mut writer = stream.try_clone().unwrap();
+        let mut reader = BufReader::new(stream);
+
+        let auth_line = auth_header
+            .map(|h| format!("Authorization: {h}\r\n"))
+            .unwrap_or_default();
+
+        if auth_header.is_some() {
+            write!(
+                writer,
+                "DESCRIBE rtsp://127.0.0.1{track} RTSP/1.0\r\nCSeq: 1\r\nAccept: application/sdp\r\n\r\n"
+            )
+            .unwrap();
+            let (code, head, _) = read_rtsp_response(&mut reader);
+            assert_eq!(code, 401);
+            assert!(head.contains("WWW-Authenticate: Basic"));
+        }
+
+        write!(
+            writer,
+            "DESCRIBE rtsp://127.0.0.1{track} RTSP/1.0\r\nCSeq: 2\r\nAccept: application/sdp\r\n{auth_line}\r\n"
+        )
+        .unwrap();
+        let (code, _, sdp) = read_rtsp_response(&mut reader);
+        assert_eq!(code, 200, "DESCRIBE {track} failed");
+        assert!(
+            sdp.contains(expected_codec),
+            "SDP missing {expected_codec}: {sdp}"
+        );
+        assert!(
+            !sdp.contains("m=audio"),
+            "video-only track {track} must not advertise audio: {sdp}"
+        );
+
+        write!(
+            writer,
+            "SETUP rtsp://127.0.0.1{track}/trackID=0 RTSP/1.0\r\nCSeq: 3\r\nTransport: RTP/AVP/TCP;unicast;interleaved=0-1\r\n{auth_line}\r\n"
+        )
+        .unwrap();
+        let (code, hdrs, _) = read_rtsp_response(&mut reader);
+        assert_eq!(code, 200, "SETUP {track} failed");
+        let session = extract_session(&hdrs);
+
+        write!(
+            writer,
+            "PLAY rtsp://127.0.0.1{track} RTSP/1.0\r\nCSeq: 4\r\nSession: {session}\r\n{auth_line}\r\n"
+        )
+        .unwrap();
+        let (code, _, _) = read_rtsp_response(&mut reader);
+        assert_eq!(code, 200, "PLAY {track} failed");
+
+        let (ch, pkt) = read_interleaved_rtp(&mut reader);
+        assert_eq!(ch, 0);
+        assert!(pkt.len() >= 12);
+        assert_eq!(pkt[0] >> 6, 2);
+        assert_eq!(pkt[1] & 0x7f, 96);
+
+        write!(
+            writer,
+            "TEARDOWN rtsp://127.0.0.1{track} RTSP/1.0\r\nCSeq: 5\r\nSession: {session}\r\n{auth_line}\r\n"
+        )
+        .unwrap();
+    }
+
+    fn exercise_rtsp_main_with_audio(
+        addr: SocketAddr,
+        mock: &MockBackend,
+        audio_enc_id: u32,
+        auth_header: &str,
+    ) {
+        let stream = TcpStream::connect(addr).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        stream
+            .set_write_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let mut writer = stream.try_clone().unwrap();
+        let mut reader = BufReader::new(stream);
+
+        let auth_line = format!("Authorization: {auth_header}\r\n");
+
+        write!(
+            writer,
+            "DESCRIBE rtsp://127.0.0.1/main RTSP/1.0\r\nCSeq: 1\r\nAccept: application/sdp\r\n\r\n"
+        )
+        .unwrap();
+        let (code, head, _) = read_rtsp_response(&mut reader);
+        assert_eq!(code, 401);
+        assert!(head.contains("WWW-Authenticate: Basic"));
+
+        write!(
+            writer,
+            "DESCRIBE rtsp://127.0.0.1/main RTSP/1.0\r\nCSeq: 2\r\nAccept: application/sdp\r\n{auth_line}\r\n"
+        )
+        .unwrap();
+        let (code, _, sdp) = read_rtsp_response(&mut reader);
+        assert_eq!(code, 200);
+        assert!(sdp.contains("H265/90000"), "SDP missing H265: {sdp}");
+        assert!(
+            sdp.contains("mpeg4-generic/16000/1"),
+            "SDP missing AAC audio: {sdp}"
+        );
+        assert!(
+            sdp.contains("config=1408"),
+            "SDP missing config=1408: {sdp}"
+        );
+        assert!(sdp.contains("a=control:trackID=0"), "{sdp}");
+        assert!(sdp.contains("a=control:trackID=1"), "{sdp}");
+
+        write!(
+            writer,
+            "SETUP rtsp://127.0.0.1/main/trackID=0 RTSP/1.0\r\nCSeq: 3\r\nTransport: RTP/AVP/TCP;unicast;interleaved=0-1\r\n{auth_line}\r\n"
+        )
+        .unwrap();
+        let (code, hdrs, _) = read_rtsp_response(&mut reader);
+        assert_eq!(code, 200);
+        let session = extract_session(&hdrs);
+
+        write!(
+            writer,
+            "SETUP rtsp://127.0.0.1/main/trackID=1 RTSP/1.0\r\nCSeq: 4\r\nSession: {session}\r\nTransport: RTP/AVP/TCP;unicast;interleaved=2-3\r\n{auth_line}\r\n"
+        )
+        .unwrap();
+        let (code, _, _) = read_rtsp_response(&mut reader);
+        assert_eq!(code, 200);
+
+        write!(
+            writer,
+            "PLAY rtsp://127.0.0.1/main RTSP/1.0\r\nCSeq: 5\r\nSession: {session}\r\n{auth_line}\r\n"
+        )
+        .unwrap();
+        let (code, _, _) = read_rtsp_response(&mut reader);
+        assert_eq!(code, 200);
+
+        mock.enqueue_synthetic_aac_16k_mono(audio_enc_id, 4, false);
+
+        let mut got_video = false;
+        let mut got_audio = false;
+        for _ in 0..16 {
+            let (ch, pkt) = read_interleaved_rtp(&mut reader);
+            assert!(pkt.len() >= 12);
+            assert_eq!(pkt[0] >> 6, 2);
+            let pt = pkt[1] & 0x7f;
+            if ch == 0 && pt == 96 {
+                got_video = true;
+            } else if ch == 2 && pt == 97 {
+                assert!(pkt.len() > 16);
+                assert_eq!(&pkt[12..14], &[0x00, 0x10]);
+                got_audio = true;
+            }
+            if got_video && got_audio {
+                break;
+            }
+        }
+        assert!(got_video, "did not receive H.265 video RTP packet on $0");
+        assert!(got_audio, "did not receive RFC 3640 AAC RTP packet on $2");
+
+        write!(
+            writer,
+            "TEARDOWN rtsp://127.0.0.1/main RTSP/1.0\r\nCSeq: 6\r\nSession: {session}\r\n{auth_line}\r\n"
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn e2e_full_daemon_http_ir_motion_audio_rtsp_watchdog_and_shutdown() {
+        let board = MockBoardDir::create("e2e-full-m3", "nvt_sen_imx415").unwrap();
+        let mock = MockBackend::with_synthetic_dual_stream(8);
+        let mock_isp = Arc::new(MockIspControl::default());
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let (ready_tx, ready_rx) = mpsc::channel();
+
+        let args = CliArgs {
+            rtsp_bind: "127.0.0.1:0".parse().unwrap(),
+            http_bind: "127.0.0.1:0".parse().unwrap(),
+            auth_user: "admin".to_owned(),
+            auth_pass: Some("testpass".to_owned()),
+            hdal_lib: None,
+            isp_cfg_dir: PathBuf::from("/usr"),
+            ir_mode: IrModeArg::Auto,
+            ir_led_percent: 100,
+            no_audio: false,
+            watchdog: true,
+            recovery_on_hdal_error: false,
+            ota_mtd9_device: None,
+            dry_run_mock: true,
+        };
+        let runtime = DaemonRuntime {
+            board_paths: board.board_paths().clone(),
+            diag_paths: board.diag_paths().clone(),
+            smoke_candidates: Vec::new(),
+            pull_timeout_ms: 50,
+            ir_poll_interval: Duration::from_millis(20),
+            motion_poll_interval: Duration::from_millis(20),
+            watchdog_pet_interval: Duration::from_millis(20),
+            fast_ir_delays: true,
+            mock_ircut_pulse: Duration::from_millis(1),
+            reboot_hook: None,
+        };
+
+        let mock_run = mock.clone();
+        let isp_run = Arc::clone(&mock_isp);
+        let shutdown_run = Arc::clone(&shutdown);
+        let daemon_thread = std::thread::spawn(move || {
+            run_mock_isp_daemon_with_isp(
+                mock_run,
+                isp_run,
+                &args,
+                &runtime,
+                shutdown_run,
+                None,
+                move |ep| {
+                    let _ = ready_tx.send(ep);
+                },
+            )
+        });
+
+        let endpoints = ready_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("daemon bound endpoints");
+        assert!(!endpoints.degraded);
+        let rtsp_addr = endpoints.rtsp_addr.expect("RTSP bound");
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let mut health_body = String::new();
+        while Instant::now() < deadline {
+            let (code, _, body) = http_req(
+                endpoints.http_addr,
+                "GET /healthz HTTP/1.1\r\nHost: localhost\r\n\r\n",
+            );
+            assert_eq!(code, 200);
+            health_body = String::from_utf8(body).unwrap();
+            if health_body.contains("\"main_frames\":8") && health_body.contains("\"sub_frames\":8")
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(health_body.contains("\"status\":\"ok\""), "{health_body}");
+        assert!(
+            health_body.contains("\"sensor\":\"nvt_sen_imx415\""),
+            "{health_body}"
+        );
+        assert!(
+            health_body.contains("\"motion_active\":false"),
+            "{health_body}"
+        );
+
+        let auth_hdr = "Basic YWRtaW46dGVzdHBhc3M=";
+
+        // 1. Snapshot: 401 without auth, 200 valid JPEG (FFD8..FFD9) with auth.
+        let (code, _, _) = http_req(
+            endpoints.http_addr,
+            "GET /snapshot.jpg HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        );
+        assert_eq!(code, 401);
+
+        let (code, head, jpeg) = http_req(
+            endpoints.http_addr,
+            &format!(
+                "GET /snapshot.jpg?quality=95 HTTP/1.1\r\nHost: localhost\r\nAuthorization: {auth_hdr}\r\n\r\n"
+            ),
+        );
+        assert_eq!(code, 200);
+        assert!(head.contains("Content-Type: image/jpeg"));
+        assert!(is_valid_jpeg(&jpeg), "invalid JPEG returned");
+
+        // Out-of-range ?quality= returns 400 Bad Request.
+        let (code, _, _) = http_req(
+            endpoints.http_addr,
+            &format!(
+                "GET /snapshot.jpg?quality=0 HTTP/1.1\r\nHost: localhost\r\nAuthorization: {auth_hdr}\r\n\r\n"
+            ),
+        );
+        assert_eq!(code, 400);
+        let (code, _, _) = http_req(
+            endpoints.http_addr,
+            &format!(
+                "GET /snapshot.jpg?quality=101 HTTP/1.1\r\nHost: localhost\r\nAuthorization: {auth_hdr}\r\n\r\n"
+            ),
+        );
+        assert_eq!(code, 400);
+
+        // 2. /api/v1/motion: 401 without auth, idle initially, then active when ISP MD grid spikes.
+        let (code, _, _) = http_req(
+            endpoints.http_addr,
+            "GET /api/v1/motion HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        );
+        assert_eq!(code, 401);
+
+        let (code, _, mot_idle) = http_req(
+            endpoints.http_addr,
+            &format!(
+                "GET /api/v1/motion HTTP/1.1\r\nHost: localhost\r\nAuthorization: {auth_hdr}\r\n\r\n"
+            ),
+        );
+        assert_eq!(code, 200);
+        let mot_idle_str = String::from_utf8(mot_idle).unwrap();
+        assert!(mot_idle_str.contains("\"active\":false"), "{mot_idle_str}");
+        assert!(
+            mot_idle_str.contains("\"events_total\":0"),
+            "{mot_idle_str}"
+        );
+        assert!(
+            mot_idle_str.contains("\"last_event_uptime_s\":null"),
+            "{mot_idle_str}"
+        );
+
+        let mut grid = [0u32; MD_GRID_BLOCKS];
+        grid[10] = 65;
+        grid[11] = 80;
+        grid[18] = 55;
+        mock_isp.set_md_grid(true, grid);
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut mot_active_str = String::new();
+        while Instant::now() < deadline {
+            let (code, _, body) = http_req(
+                endpoints.http_addr,
+                &format!(
+                    "GET /api/v1/motion HTTP/1.1\r\nHost: localhost\r\nAuthorization: {auth_hdr}\r\n\r\n"
+                ),
+            );
+            assert_eq!(code, 200);
+            mot_active_str = String::from_utf8(body).unwrap();
+            if mot_active_str.contains("\"active\":true") {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        assert!(
+            mot_active_str.contains("\"active\":true"),
+            "expected active motion: {mot_active_str}"
+        );
+        assert!(
+            mot_active_str.contains("\"active_blocks\":3"),
+            "{mot_active_str}"
+        );
+        assert!(
+            mot_active_str.contains("\"total_blocks\":64"),
+            "{mot_active_str}"
+        );
+        assert!(
+            mot_active_str.contains("\"events_total\":1"),
+            "{mot_active_str}"
+        );
+        assert!(
+            !mot_active_str.contains("\"last_event_uptime_s\":null"),
+            "{mot_active_str}"
+        );
+
+        let (code, _, body) = http_req(
+            endpoints.http_addr,
+            "GET /healthz HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        );
+        assert_eq!(code, 200);
+        assert!(
+            String::from_utf8(body)
+                .unwrap()
+                .contains("\"motion_active\":true")
+        );
+
+        // 3. /api/v1/ir: auth 401, bad input 400, night -> auto -> night.
+        let (code, _, _) = http_req(
+            endpoints.http_addr,
+            "GET /api/v1/ir HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        );
+        assert_eq!(code, 401);
+
+        let bad_body = r#"{"mode":"invalid"}"#;
+        let (code, _, _) = http_req(
+            endpoints.http_addr,
+            &format!(
+                "POST /api/v1/ir HTTP/1.1\r\nHost: localhost\r\nAuthorization: {auth_hdr}\r\nContent-Length: {}\r\n\r\n{bad_body}",
+                bad_body.len()
+            ),
+        );
+        assert_eq!(code, 400);
+
+        let night_body = r#"{"mode":"night","led_percent":60}"#;
+        let (code, _, body) = http_req(
+            endpoints.http_addr,
+            &format!(
+                "POST /api/v1/ir HTTP/1.1\r\nHost: localhost\r\nAuthorization: {auth_hdr}\r\nContent-Length: {}\r\n\r\n{night_body}",
+                night_body.len()
+            ),
+        );
+        assert_eq!(code, 200);
+        let txt = String::from_utf8(body).unwrap();
+        assert!(txt.contains("\"mode\":\"night\"") && txt.contains("\"pwm_duty_ns\":6000"));
+        assert_eq!(board.pwm_attr("enable"), "1");
+        assert_eq!(board.pwm_attr("duty_cycle"), "6000");
+
+        let auto_body = r#"{"mode":"auto"}"#;
+        let (code, _, _) = http_req(
+            endpoints.http_addr,
+            &format!(
+                "POST /api/v1/ir HTTP/1.1\r\nHost: localhost\r\nAuthorization: {auth_hdr}\r\nContent-Length: {}\r\n\r\n{auto_body}",
+                auto_body.len()
+            ),
+        );
+        assert_eq!(code, 200);
+        board.set_adc_raw(900);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut ir_txt = String::new();
+        while Instant::now() < deadline {
+            let (code, _, body) = http_req(
+                endpoints.http_addr,
+                &format!(
+                    "GET /api/v1/ir HTTP/1.1\r\nHost: localhost\r\nAuthorization: {auth_hdr}\r\n\r\n"
+                ),
+            );
+            assert_eq!(code, 200);
+            ir_txt = String::from_utf8(body).unwrap();
+            if ir_txt.contains("\"state\":\"day\"") {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(ir_txt.contains("\"state\":\"day\""), "{ir_txt}");
+
+        let (code, _, _) = http_req(
+            endpoints.http_addr,
+            &format!(
+                "POST /api/v1/ir HTTP/1.1\r\nHost: localhost\r\nAuthorization: {auth_hdr}\r\nContent-Length: {}\r\n\r\n{night_body}",
+                night_body.len()
+            ),
+        );
+        assert_eq!(code, 200);
+
+        // 4. Dual-track RTSP `/main` (H.265 $0 + AAC $2) and video-only `/sub` (H.264 $0).
+        let audio_enc_id = hd_path_id(HD_DAL_AUDIOENC_BASE, 0, 0, 0);
+        exercise_rtsp_main_with_audio(rtsp_addr, &mock, audio_enc_id, auth_hdr);
+        exercise_rtsp_video_only(rtsp_addr, "/sub", "H264/90000", Some(auth_hdr));
+
+        // 5. Verify /metrics Prometheus exposition (video + audio + motion + IR + RSS).
+        let (code, head, prom_bytes) = http_req(
+            endpoints.http_addr,
+            "GET /metrics HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        );
+        assert_eq!(code, 200);
+        assert!(head.contains("text/plain; version=0.0.4"));
+        let prom = String::from_utf8(prom_bytes).unwrap();
+        assert!(prom.contains("argus_rl_frames_total{stream=\"main\"} "));
+        assert!(prom.contains("argus_rl_frames_total{stream=\"sub\"} "));
+        assert!(prom.contains("argus_rl_audio_frames_total "));
+        assert!(!prom.contains("argus_rl_audio_frames_total 0\n"));
+        assert!(prom.contains("argus_rl_audio_bytes_total "));
+        assert!(!prom.contains("argus_rl_audio_bytes_total 0\n"));
+        assert!(prom.contains("argus_rl_snapshots_total 1\n"));
+        assert!(prom.contains("argus_rl_ir_state 1\n"));
+        assert!(prom.contains("argus_rl_ir_pwm_duty 6000\n"));
+        assert!(prom.contains("argus_rl_motion_active 1\n"));
+        assert!(prom.contains("argus_rl_motion_score "));
+        assert!(prom.contains("argus_rl_motion_events_total 1\n"));
+        assert!(prom.contains("argus_rl_rss_bytes "));
+
+        // 6. Trigger graceful shutdown & verify hardware safety + exact reverse teardown!
+        shutdown.store(true, Ordering::SeqCst);
+        daemon_thread.join().unwrap().unwrap();
+
+        let wdt_log = board.watchdog_log();
+        assert!(
+            wdt_log.starts_with('1'),
+            "expected watchdog keepalive: {wdt_log:?}"
+        );
+        assert!(
+            wdt_log.ends_with('V'),
+            "expected watchdog magic-close 'V': {wdt_log:?}"
+        );
+
+        assert_eq!(board.pwm_attr("duty_cycle"), "0");
+        assert_eq!(board.pwm_attr("enable"), "0");
+        assert_eq!(board.gpio_value(34), "0");
+        assert_eq!(board.gpio_value(35), "0");
+
+        assert_eq!(mock.unreleased_blocks(), 0);
+        assert_eq!(mock.active_mmap_count(), 0);
+
+        let ops = mock.ops();
+        let main_id = hd_path_id(HD_DAL_VIDEOENC_BASE, 0, 0, 0);
+        let sub_id = hd_path_id(HD_DAL_VIDEOENC_BASE, 0, 1, 1);
+
+        assert!(ops.contains(&MockOp::VideoencRequestIframe(main_id)));
+        assert!(ops.contains(&MockOp::VideoencRequestIframe(sub_id)));
+        assert!(ops.iter().any(
+            |op| matches!(op, MockOp::VideoencTrigSnapshot(id, sz) if *id == main_id && *sz > 0)
+        ));
+
+        let pos = |target: MockOp| {
+            ops.iter()
+                .position(|op| *op == target)
+                .unwrap_or_else(|| panic!("missing {target:?}"))
+        };
+        let stop_aenc = pos(MockOp::AudioencStop(audio_enc_id));
+        let stop_sub = pos(MockOp::VideoencStop(sub_id));
+        let stop_main = pos(MockOp::VideoencStop(main_id));
+        let unbind_audio = pos(MockOp::AudiocapUnbind(HD_AUDIOCAP_0_OUT_0));
+        let unbind_sub = pos(MockOp::VideoprocUnbind(HD_VIDEOPROC_0_OUT_0));
+        let unbind_cap = pos(MockOp::VideocapUnbind(HD_VIDEOCAP_0_OUT_0));
+        let close_aenc = pos(MockOp::AudioencClose(audio_enc_id));
+        let close_main = pos(MockOp::VideoencClose(main_id));
+        let uninit_aenc = pos(MockOp::AudioencUninit);
+        let uninit_enc = pos(MockOp::VideoencUninit);
+        let uninit_mem = pos(MockOp::MemUninit);
+        let uninit_common = pos(MockOp::CommonUninit);
+
+        let last_munmap = ops
+            .iter()
+            .enumerate()
+            .filter_map(|(i, op)| matches!(op, MockOp::MemMunmap(_, _)).then_some(i))
+            .next_back()
+            .expect("munmap ops");
+
+        assert!(stop_aenc < last_munmap);
+        assert!(stop_sub < last_munmap);
+        assert!(stop_main < last_munmap);
+        assert!(last_munmap < unbind_audio);
+        assert!(unbind_audio < unbind_sub);
+        assert!(unbind_sub < unbind_cap);
+        assert!(unbind_cap < close_aenc);
+        assert!(close_aenc < close_main);
+        assert!(close_main < uninit_aenc);
+        assert!(uninit_aenc < uninit_enc);
+        assert!(uninit_enc < uninit_mem);
+        assert!(uninit_mem < uninit_common);
+    }
+
+    #[test]
+    fn e2e_daemon_without_auth_no_audio_and_no_watchdog() {
+        let board = MockBoardDir::create("e2e-noauth-m3", "nvt_sen_gc8613").unwrap();
+        let mock = MockBackend::with_synthetic_dual_stream(4);
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let (ready_tx, ready_rx) = mpsc::channel();
+
+        let args = CliArgs {
+            rtsp_bind: "127.0.0.1:0".parse().unwrap(),
+            http_bind: "127.0.0.1:0".parse().unwrap(),
+            auth_user: "admin".to_owned(),
+            auth_pass: None,
+            hdal_lib: None,
+            isp_cfg_dir: PathBuf::from("/usr"),
+            ir_mode: IrModeArg::Day,
+            ir_led_percent: 50,
+            no_audio: true,
+            watchdog: false,
+            recovery_on_hdal_error: false,
+            ota_mtd9_device: None,
+            dry_run_mock: true,
+        };
+        let runtime = DaemonRuntime {
+            board_paths: board.board_paths().clone(),
+            diag_paths: board.diag_paths().clone(),
+            smoke_candidates: Vec::new(),
+            pull_timeout_ms: 50,
+            ir_poll_interval: Duration::from_millis(50),
+            motion_poll_interval: Duration::from_millis(50),
+            watchdog_pet_interval: Duration::from_millis(50),
+            fast_ir_delays: true,
+            mock_ircut_pulse: Duration::from_millis(1),
+            reboot_hook: None,
+        };
+
+        let mock_run = mock.clone();
+        let shutdown_run = Arc::clone(&shutdown);
+        let daemon_thread = std::thread::spawn(move || {
+            run_mock_isp_daemon(mock_run, &args, &runtime, shutdown_run, None, move |ep| {
+                let _ = ready_tx.send(ep);
+            })
+        });
+
+        let endpoints = ready_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        let rtsp_addr = endpoints.rtsp_addr.expect("RTSP bound");
+
+        let (code, _, jpeg) = http_req(
+            endpoints.http_addr,
+            "GET /snapshot.jpg HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        );
+        assert_eq!(code, 200);
+        assert!(is_valid_jpeg(&jpeg));
+
+        let (code, _, ir_body) = http_req(
+            endpoints.http_addr,
+            "GET /api/v1/ir HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        );
+        assert_eq!(code, 200);
+        assert!(
+            String::from_utf8(ir_body)
+                .unwrap()
+                .contains("\"led_percent\":50")
+        );
+
+        let (code, _, mot_body) = http_req(
+            endpoints.http_addr,
+            "GET /api/v1/motion HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        );
+        assert_eq!(code, 200);
+        assert!(
+            String::from_utf8(mot_body)
+                .unwrap()
+                .contains("\"active\":false")
+        );
+
+        exercise_rtsp_video_only(rtsp_addr, "/main", "H265/90000", None);
+        exercise_rtsp_video_only(rtsp_addr, "/sub", "H264/90000", None);
+
+        shutdown.store(true, Ordering::SeqCst);
+        daemon_thread.join().unwrap().unwrap();
+
+        assert_eq!(board.watchdog_log(), "");
+        assert!(!mock.ops().contains(&MockOp::AudiocapInit));
+        assert!(!mock.ops().contains(&MockOp::AudioencInit));
+        assert_eq!(mock.unreleased_blocks(), 0);
+        assert_eq!(mock.active_mmap_count(), 0);
+        assert_eq!(board.pwm_attr("enable"), "0");
+        assert_eq!(board.gpio_value(34), "0");
+        assert_eq!(board.gpio_value(35), "0");
+    }
+
+    #[test]
+    fn e2e_degraded_recovery_diag_smoke_ota_and_reboot() {
+        let board = MockBoardDir::create("e2e-recovery", "nvt_sen_imx415").unwrap();
+        // Remove sen_name so startup fails in `detect_sensor` and enters degraded recovery mode!
+        fs::remove_file(board.board_paths().proc_root.join("sen_det/sen_name")).unwrap();
+
+        // Create a mock executable smoke script so `POST /api/v1/smoke` exercises real execution.
+        let fake_smoke = board.root().join("fake-smoke.sh");
+        fs::write(&fake_smoke, "#!/bin/sh\necho \"hdal-smoke: PASS ($*)\"\n").unwrap();
+        let mut perms = fs::metadata(&fake_smoke).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&fake_smoke, perms).unwrap();
+
+        let ota_sink = board.root().join("mtd9-mock.bin");
+        let mock = MockBackend::with_synthetic_dual_stream(2);
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let reboot_called = Arc::new(AtomicBool::new(false));
+        let reboot_called_hook = Arc::clone(&reboot_called);
+        let (ready_tx, ready_rx) = mpsc::channel();
+
+        let args = CliArgs {
+            rtsp_bind: "127.0.0.1:0".parse().unwrap(),
+            http_bind: "127.0.0.1:0".parse().unwrap(),
+            auth_user: "admin".to_owned(),
+            auth_pass: Some("testpass".to_owned()),
+            hdal_lib: None,
+            isp_cfg_dir: PathBuf::from("/usr"),
+            ir_mode: IrModeArg::Auto,
+            ir_led_percent: 100,
+            no_audio: false,
+            watchdog: false,
+            recovery_on_hdal_error: true,
+            ota_mtd9_device: Some(ota_sink.clone()),
+            dry_run_mock: true,
+        };
+        let runtime = DaemonRuntime {
+            board_paths: board.board_paths().clone(),
+            diag_paths: board.diag_paths().clone(),
+            smoke_candidates: vec![fake_smoke],
+            pull_timeout_ms: 50,
+            ir_poll_interval: Duration::from_millis(50),
+            motion_poll_interval: Duration::from_millis(50),
+            watchdog_pet_interval: Duration::from_millis(50),
+            fast_ir_delays: true,
+            mock_ircut_pulse: Duration::from_millis(1),
+            reboot_hook: Some(Arc::new(move || {
+                reboot_called_hook.store(true, Ordering::SeqCst);
+            })),
+        };
+
+        let shutdown_run = Arc::clone(&shutdown);
+        let daemon_thread = std::thread::spawn(move || {
+            run_mock_isp_daemon(mock, &args, &runtime, shutdown_run, None, move |ep| {
+                let _ = ready_tx.send(ep);
+            })
+        });
+
+        let endpoints = ready_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(endpoints.degraded);
+        assert!(endpoints.rtsp_addr.is_none());
+
+        let auth_hdr = "Basic YWRtaW46dGVzdHBhc3M=";
+
+        // 1. /healthz reports degraded + hdal_error
+        let (code, _, body) = http_req(
+            endpoints.http_addr,
+            "GET /healthz HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        );
+        assert_eq!(code, 200);
+        let health = String::from_utf8(body).unwrap();
+        assert!(health.contains("\"status\":\"degraded\""), "{health}");
+        assert!(
+            health.contains("\"hdal_error\":\"detect_sensor:"),
+            "{health}"
+        );
+
+        // 2. /api/v1/diag requires auth and returns diagnostics bundle
+        let (code, _, _) = http_req(
+            endpoints.http_addr,
+            "GET /api/v1/diag HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        );
+        assert_eq!(code, 401);
+
+        let (code, _, body) = http_req(
+            endpoints.http_addr,
+            &format!(
+                "GET /api/v1/diag HTTP/1.1\r\nHost: localhost\r\nAuthorization: {auth_hdr}\r\n\r\n"
+            ),
+        );
+        assert_eq!(code, 200);
+        let diag = String::from_utf8(body).unwrap();
+        assert!(diag.contains("argus-rl diagnostics"), "{diag}");
+        assert!(diag.contains("04 00 00 00 08 00 00 00"), "{diag}");
+        assert!(diag.contains("argus-rl mock boot log"), "{diag}");
+
+        // 3. /api/v1/smoke works in degraded mode
+        let (code, _, body) = http_req(
+            endpoints.http_addr,
+            &format!(
+                "POST /api/v1/smoke HTTP/1.1\r\nHost: localhost\r\nAuthorization: {auth_hdr}\r\n\r\n"
+            ),
+        );
+        assert_eq!(code, 200);
+        let smoke_out = String::from_utf8(body).unwrap();
+        assert!(smoke_out.contains("exit_code: 0"), "{smoke_out}");
+        assert!(
+            smoke_out.contains("hdal-smoke: PASS (--frames 50)"),
+            "{smoke_out}"
+        );
+
+        // 4. POST /api/v1/ota/pak: unauthorized -> 401, oversize -> 413, bad CRC -> 400 + erased, valid -> 200 + SPUB!
+        let mut app_ubi = vec![0x5Au8; 128 * 1024];
+        app_ubi[..4].copy_from_slice(b"UBI#");
+        let mut builder = PakBuilder::new();
+        builder
+            .set_partition(PartitionSlot::App, app_ubi.clone())
+            .unwrap();
+        let (valid_pak, _) = builder.build_vec().unwrap();
+
+        let (code, _, _) = http_req(
+            endpoints.http_addr,
+            &format!(
+                "POST /api/v1/ota/pak HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n",
+                valid_pak.len()
+            ),
+        );
+        assert_eq!(code, 401);
+
+        let oversize = u64::from(MTD9_PARTITION_SIZE) + 1;
+        let (code, _, _) = http_req(
+            endpoints.http_addr,
+            &format!(
+                "POST /api/v1/ota/pak HTTP/1.1\r\nHost: localhost\r\nAuthorization: {auth_hdr}\r\nContent-Length: {oversize}\r\n\r\n"
+            ),
+        );
+        assert_eq!(code, 413);
+
+        // Corrupted payload byte -> 400 AND sink file MUST be erased (0 bytes)
+        let mut corrupt_pak = valid_pak.clone();
+        corrupt_pak[PAK_HEADER_SIZE + 512] ^= 0xFF;
+        let mut raw_bad = format!(
+            "POST /api/v1/ota/pak HTTP/1.1\r\nHost: localhost\r\nAuthorization: {auth_hdr}\r\nContent-Length: {}\r\n\r\n",
+            corrupt_pak.len()
+        )
+        .into_bytes();
+        raw_bad.extend_from_slice(&corrupt_pak);
+        let (code, _, _) = http_req_bytes(endpoints.http_addr, &raw_bad);
+        assert_eq!(code, 400);
+        assert_eq!(fs::metadata(&ota_sink).unwrap().len(), 0);
+
+        // Valid app-only `.pak` with `Expect: 100-continue` (matching `curl --data-binary @file`):
+        // receives `HTTP/1.1 100 Continue` BEFORE body upload, then `200 OK` JSON + SPUB PEB 0!
+        {
+            let mut s = TcpStream::connect(endpoints.http_addr).unwrap();
+            s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            s.set_write_timeout(Some(Duration::from_secs(5))).unwrap();
+            let req_head = format!(
+                "POST /api/v1/ota/pak HTTP/1.1\r\nHost: localhost\r\nAuthorization: {auth_hdr}\r\nExpect: 100-continue\r\nContent-Length: {}\r\n\r\n",
+                valid_pak.len()
+            );
+            s.write_all(req_head.as_bytes()).unwrap();
+            s.flush().unwrap();
+
+            let mut cont_buf = [0u8; 25]; // "HTTP/1.1 100 Continue\r\n\r\n"
+            s.read_exact(&mut cont_buf).unwrap();
+            assert_eq!(&cont_buf, b"HTTP/1.1 100 Continue\r\n\r\n");
+
+            s.write_all(&valid_pak).unwrap();
+            s.flush().unwrap();
+
+            let mut resp = Vec::new();
+            s.read_to_end(&mut resp).unwrap();
+            let split = resp.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+            let head = String::from_utf8(resp[..split].to_vec()).unwrap();
+            let ota_json = String::from_utf8(resp[split + 4..].to_vec()).unwrap();
+            assert!(head.starts_with("HTTP/1.1 200 OK"), "{head}");
+            assert!(ota_json.contains("\"status\":\"staged\""), "{ota_json}");
+            assert!(
+                ota_json.contains("\"next\":\"POST /api/v1/reboot\""),
+                "{ota_json}"
+            );
+        }
+
+        let staged = fs::read(&ota_sink).unwrap();
+        let info = UpgradeInfo::from_bytes(&staged).unwrap();
+        assert_eq!(info.entries.len(), 1);
+        assert_eq!(info.entries[0].name, "app");
+        assert_eq!(info.entries[0].start, MTD9_PAYLOAD_FLASH_BASE);
+        let off = MTD9_PAYLOAD_OFFSET as usize;
+        assert_eq!(&staged[off..off + app_ubi.len()], app_ubi.as_slice());
+
+        // 5. POST /api/v1/reboot -> 200 OK {"status":"rebooting"} -> clean shutdown -> mock reboot hook fires!
+        let (code, _, _) = http_req(
+            endpoints.http_addr,
+            "POST /api/v1/reboot HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        );
+        assert_eq!(code, 401);
+
+        let (code, _, body) = http_req(
+            endpoints.http_addr,
+            &format!(
+                "POST /api/v1/reboot HTTP/1.1\r\nHost: localhost\r\nAuthorization: {auth_hdr}\r\n\r\n"
+            ),
+        );
+        assert_eq!(code, 200);
+        assert_eq!(
+            String::from_utf8(body).unwrap(),
+            "{\"status\":\"rebooting\"}"
+        );
+
+        daemon_thread.join().unwrap().unwrap();
+        assert!(reboot_called.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn e2e_live_reboot_tears_down_hdal_and_ir_before_calling_reboot_hook() {
+        let board = MockBoardDir::create("e2e-live-reboot", "nvt_sen_imx415").unwrap();
+        let mock = MockBackend::with_synthetic_dual_stream(4);
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let reboot_verified = Arc::new(AtomicBool::new(false));
+        let (ready_tx, ready_rx) = mpsc::channel();
+
+        let mock_check = mock.clone();
+        let pwm_path = board
+            .board_paths()
+            .sys_root
+            .join(format!("class/pwm/pwmchip0/pwm{IR_LED_PWM_CHANNEL}/enable"));
+        let gpio34_path = board.board_paths().sys_root.join("class/gpio/gpio34/value");
+        let wdt_path = board.board_paths().watchdog_dev.clone();
+        let reboot_verified_hook = Arc::clone(&reboot_verified);
+
+        let args = CliArgs {
+            rtsp_bind: "127.0.0.1:0".parse().unwrap(),
+            http_bind: "127.0.0.1:0".parse().unwrap(),
+            auth_user: "admin".to_owned(),
+            auth_pass: None,
+            hdal_lib: None,
+            isp_cfg_dir: PathBuf::from("/usr"),
+            ir_mode: IrModeArg::Night,
+            ir_led_percent: 80,
+            no_audio: false,
+            watchdog: true,
+            recovery_on_hdal_error: false,
+            ota_mtd9_device: None,
+            dry_run_mock: true,
+        };
+        let runtime = DaemonRuntime {
+            board_paths: board.board_paths().clone(),
+            diag_paths: board.diag_paths().clone(),
+            smoke_candidates: Vec::new(),
+            pull_timeout_ms: 50,
+            ir_poll_interval: Duration::from_millis(50),
+            motion_poll_interval: Duration::from_millis(50),
+            watchdog_pet_interval: Duration::from_millis(50),
+            fast_ir_delays: true,
+            mock_ircut_pulse: Duration::from_millis(1),
+            reboot_hook: Some(Arc::new(move || {
+                // Verify ALL hardware teardown has already completed BEFORE reboot fires!
+                assert_eq!(mock_check.unreleased_blocks(), 0);
+                assert_eq!(mock_check.active_mmap_count(), 0);
+                assert!(mock_check.ops().contains(&MockOp::CommonUninit));
+                assert_eq!(fs::read_to_string(&pwm_path).unwrap(), "0");
+                assert_eq!(fs::read_to_string(&gpio34_path).unwrap(), "0");
+                assert!(fs::read_to_string(&wdt_path).unwrap().ends_with('V'));
+                reboot_verified_hook.store(true, Ordering::SeqCst);
+            })),
+        };
+
+        let daemon_thread = std::thread::spawn(move || {
+            run_mock_isp_daemon(mock, &args, &runtime, shutdown, None, move |ep| {
+                let _ = ready_tx.send(ep);
+            })
+        });
+
+        let endpoints = ready_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(board.pwm_attr("enable"), "1");
+
+        let (code, _, body) = http_req(
+            endpoints.http_addr,
+            "POST /api/v1/reboot HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        );
+        assert_eq!(code, 200);
+        assert_eq!(
+            String::from_utf8(body).unwrap(),
+            "{\"status\":\"rebooting\"}"
+        );
+
+        daemon_thread.join().unwrap().unwrap();
+        assert!(reboot_verified.load(Ordering::SeqCst));
+    }
+}

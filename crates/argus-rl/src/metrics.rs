@@ -1,0 +1,473 @@
+//! Shared atomic counters, `/proc/self/statm` RSS reader, `/healthz` JSON,
+//! `/api/v1/motion` JSON, and Prometheus exposition (`text/plain; version=0.0.4`).
+
+use std::fmt::Write as _;
+use std::fs;
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
+use std::time::Instant;
+
+use crate::cli::IrModeArg;
+
+/// Sentinel value indicating no motion event has occurred yet.
+const NO_MOTION_EVENT_UPTIME: u64 = u64::MAX;
+
+/// Per-stream atomic telemetry updated directly on the HDAL pull hot path.
+#[derive(Debug, Default)]
+pub struct StreamCounters {
+    pub frames: AtomicU64,
+    pub bytes: AtomicU64,
+    pub idr: AtomicU64,
+}
+
+impl StreamCounters {
+    #[inline]
+    pub fn record_frame(&self, bytes: u64, is_idr: bool) {
+        self.frames.fetch_add(1, Ordering::Relaxed);
+        self.bytes.fetch_add(bytes, Ordering::Relaxed);
+        if is_idr {
+            self.idr.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+
+/// Shared daemon state read by HTTP `/healthz`, `/metrics`, `/api/v1/ir`, and `/api/v1/motion`.
+#[derive(Debug)]
+pub struct DaemonMetrics {
+    start_time: Instant,
+    sensor_name: String,
+    degraded_error: Option<String>,
+    pub main: StreamCounters,
+    pub sub: StreamCounters,
+    pub audio_frames: AtomicU64,
+    pub audio_bytes: AtomicU64,
+    pub snapshots_total: AtomicU64,
+    ir_mode: AtomicU8,
+    ir_state: AtomicU8,
+    ir_led_percent: AtomicU8,
+    ir_pwm_duty_ns: AtomicU32,
+    motion_active: AtomicBool,
+    motion_score: AtomicU32,
+    motion_active_blocks: AtomicU32,
+    motion_total_blocks: AtomicU32,
+    motion_events_total: AtomicU64,
+    motion_last_event_uptime_s: AtomicU64,
+}
+
+impl DaemonMetrics {
+    pub fn new(sensor_name: String, initial_mode: IrModeArg, initial_led_percent: u8) -> Self {
+        Self::with_status(sensor_name, None, initial_mode, initial_led_percent)
+    }
+
+    pub fn new_degraded(
+        sensor_name: String,
+        hdal_error: String,
+        initial_mode: IrModeArg,
+        initial_led_percent: u8,
+    ) -> Self {
+        Self::with_status(
+            sensor_name,
+            Some(hdal_error),
+            initial_mode,
+            initial_led_percent,
+        )
+    }
+
+    fn with_status(
+        sensor_name: String,
+        degraded_error: Option<String>,
+        initial_mode: IrModeArg,
+        initial_led_percent: u8,
+    ) -> Self {
+        Self {
+            start_time: Instant::now(),
+            sensor_name,
+            degraded_error,
+            main: StreamCounters::default(),
+            sub: StreamCounters::default(),
+            audio_frames: AtomicU64::new(0),
+            audio_bytes: AtomicU64::new(0),
+            snapshots_total: AtomicU64::new(0),
+            ir_mode: AtomicU8::new(encode_ir_mode(initial_mode)),
+            ir_state: AtomicU8::new(0),
+            ir_led_percent: AtomicU8::new(initial_led_percent.min(100)),
+            ir_pwm_duty_ns: AtomicU32::new(0),
+            motion_active: AtomicBool::new(false),
+            motion_score: AtomicU32::new(0),
+            motion_active_blocks: AtomicU32::new(0),
+            motion_total_blocks: AtomicU32::new(0),
+            motion_events_total: AtomicU64::new(0),
+            motion_last_event_uptime_s: AtomicU64::new(NO_MOTION_EVENT_UPTIME),
+        }
+    }
+
+    pub fn uptime_secs(&self) -> u64 {
+        self.start_time.elapsed().as_secs()
+    }
+
+    #[inline]
+    pub fn record_audio_frame(&self, bytes: u64) {
+        self.audio_frames.fetch_add(1, Ordering::Relaxed);
+        self.audio_bytes.fetch_add(bytes, Ordering::Relaxed);
+    }
+
+    pub fn set_ir_snapshot(&self, mode: IrModeArg, is_night: bool, led_percent: u8, duty_ns: u32) {
+        self.ir_mode.store(encode_ir_mode(mode), Ordering::Relaxed);
+        self.ir_state.store(u8::from(is_night), Ordering::Relaxed);
+        self.ir_led_percent
+            .store(led_percent.min(100), Ordering::Relaxed);
+        self.ir_pwm_duty_ns.store(duty_ns, Ordering::Relaxed);
+    }
+
+    pub fn ir_mode(&self) -> IrModeArg {
+        decode_ir_mode(self.ir_mode.load(Ordering::Relaxed))
+    }
+
+    pub fn is_night(&self) -> bool {
+        self.ir_state.load(Ordering::Relaxed) != 0
+    }
+
+    pub fn ir_state_str(&self) -> &'static str {
+        if self.is_night() { "night" } else { "day" }
+    }
+
+    pub fn ir_pwm_duty_ns(&self) -> u32 {
+        self.ir_pwm_duty_ns.load(Ordering::Relaxed)
+    }
+
+    /// Update hardware motion status and count rising-edge motion events.
+    pub fn update_motion(&self, active: bool, score: u32, active_blocks: u32, total_blocks: u32) {
+        let was_active = self.motion_active.swap(active, Ordering::Relaxed);
+        self.motion_score.store(score, Ordering::Relaxed);
+        self.motion_active_blocks
+            .store(active_blocks, Ordering::Relaxed);
+        self.motion_total_blocks
+            .store(total_blocks, Ordering::Relaxed);
+        if active && !was_active {
+            self.motion_events_total.fetch_add(1, Ordering::Relaxed);
+            self.motion_last_event_uptime_s
+                .store(self.uptime_secs(), Ordering::Relaxed);
+        }
+    }
+
+    pub fn motion_active(&self) -> bool {
+        self.motion_active.load(Ordering::Relaxed)
+    }
+
+    /// Render `GET /api/v1/motion` JSON body.
+    pub fn format_motion_json(&self) -> String {
+        let active = self.motion_active();
+        let score = self.motion_score.load(Ordering::Relaxed);
+        let active_blocks = self.motion_active_blocks.load(Ordering::Relaxed);
+        let total_blocks = self.motion_total_blocks.load(Ordering::Relaxed);
+        let events_total = self.motion_events_total.load(Ordering::Relaxed);
+        let last_event = self.motion_last_event_uptime_s.load(Ordering::Relaxed);
+
+        let mut out = String::with_capacity(160);
+        if last_event == NO_MOTION_EVENT_UPTIME {
+            let _ = write!(
+                out,
+                "{{\"active\":{active},\"score\":{score},\"active_blocks\":{active_blocks},\"total_blocks\":{total_blocks},\"events_total\":{events_total},\"last_event_uptime_s\":null}}"
+            );
+        } else {
+            let _ = write!(
+                out,
+                "{{\"active\":{active},\"score\":{score},\"active_blocks\":{active_blocks},\"total_blocks\":{total_blocks},\"events_total\":{events_total},\"last_event_uptime_s\":{last_event}}}"
+            );
+        }
+        out
+    }
+
+    /// Render `GET /healthz` JSON body.
+    pub fn format_healthz_json(&self, rtsp_clients: u64) -> String {
+        let mut out = String::with_capacity(320);
+        let sensor = escape_json_str(&self.sensor_name);
+        if let Some(ref err) = self.degraded_error {
+            let escaped_err = escape_json_str(err);
+            let _ = write!(
+                out,
+                "{{\"status\":\"degraded\",\"hdal_error\":\"{escaped_err}\",\"sensor\":\"{sensor}\",\"uptime_s\":{},\"main_frames\":{},\"sub_frames\":{},\"ir_mode\":\"{}\",\"ir_state\":\"{}\",\"motion_active\":{},\"rtsp_clients\":{}}}",
+                self.uptime_secs(),
+                self.main.frames.load(Ordering::Relaxed),
+                self.sub.frames.load(Ordering::Relaxed),
+                self.ir_mode().as_str(),
+                self.ir_state_str(),
+                self.motion_active(),
+                rtsp_clients,
+            );
+        } else {
+            let _ = write!(
+                out,
+                "{{\"status\":\"ok\",\"sensor\":\"{sensor}\",\"uptime_s\":{},\"main_frames\":{},\"sub_frames\":{},\"ir_mode\":\"{}\",\"ir_state\":\"{}\",\"motion_active\":{},\"rtsp_clients\":{}}}",
+                self.uptime_secs(),
+                self.main.frames.load(Ordering::Relaxed),
+                self.sub.frames.load(Ordering::Relaxed),
+                self.ir_mode().as_str(),
+                self.ir_state_str(),
+                self.motion_active(),
+                rtsp_clients,
+            );
+        }
+        out
+    }
+
+    /// Render `GET /metrics` Prometheus exposition (`text/plain; version=0.0.4`).
+    pub fn format_prometheus(&self, rtsp_clients: u64, rtsp_dropped_frames: u64) -> String {
+        let mut out = String::with_capacity(2048);
+
+        let main_frames = self.main.frames.load(Ordering::Relaxed);
+        let sub_frames = self.sub.frames.load(Ordering::Relaxed);
+        let main_bytes = self.main.bytes.load(Ordering::Relaxed);
+        let sub_bytes = self.sub.bytes.load(Ordering::Relaxed);
+        let main_idr = self.main.idr.load(Ordering::Relaxed);
+        let sub_idr = self.sub.idr.load(Ordering::Relaxed);
+        let audio_frames = self.audio_frames.load(Ordering::Relaxed);
+        let audio_bytes = self.audio_bytes.load(Ordering::Relaxed);
+        let snapshots = self.snapshots_total.load(Ordering::Relaxed);
+        let ir_state = u8::from(self.is_night());
+        let ir_pwm_duty = self.ir_pwm_duty_ns();
+        let motion_active = u8::from(self.motion_active());
+        let motion_score = self.motion_score.load(Ordering::Relaxed);
+        let motion_events = self.motion_events_total.load(Ordering::Relaxed);
+        let uptime_s = self.uptime_secs();
+        let rss_bytes = read_rss_bytes();
+
+        let _ = writeln!(
+            out,
+            "# HELP argus_rl_frames_total Total encoded video frames pulled from HDAL."
+        );
+        let _ = writeln!(out, "# TYPE argus_rl_frames_total counter");
+        let _ = writeln!(
+            out,
+            "argus_rl_frames_total{{stream=\"main\"}} {main_frames}"
+        );
+        let _ = writeln!(out, "argus_rl_frames_total{{stream=\"sub\"}} {sub_frames}");
+
+        let _ = writeln!(
+            out,
+            "# HELP argus_rl_bytes_total Total encoded video bytes pulled from HDAL."
+        );
+        let _ = writeln!(out, "# TYPE argus_rl_bytes_total counter");
+        let _ = writeln!(out, "argus_rl_bytes_total{{stream=\"main\"}} {main_bytes}");
+        let _ = writeln!(out, "argus_rl_bytes_total{{stream=\"sub\"}} {sub_bytes}");
+
+        let _ = writeln!(
+            out,
+            "# HELP argus_rl_idr_total Total IDR keyframes pulled from HDAL."
+        );
+        let _ = writeln!(out, "# TYPE argus_rl_idr_total counter");
+        let _ = writeln!(out, "argus_rl_idr_total{{stream=\"main\"}} {main_idr}");
+        let _ = writeln!(out, "argus_rl_idr_total{{stream=\"sub\"}} {sub_idr}");
+
+        let _ = writeln!(
+            out,
+            "# HELP argus_rl_audio_frames_total Total encoded audio frames pulled from HDAL."
+        );
+        let _ = writeln!(out, "# TYPE argus_rl_audio_frames_total counter");
+        let _ = writeln!(out, "argus_rl_audio_frames_total {audio_frames}");
+
+        let _ = writeln!(
+            out,
+            "# HELP argus_rl_audio_bytes_total Total encoded audio bytes pulled from HDAL."
+        );
+        let _ = writeln!(out, "# TYPE argus_rl_audio_bytes_total counter");
+        let _ = writeln!(out, "argus_rl_audio_bytes_total {audio_bytes}");
+
+        let _ = writeln!(
+            out,
+            "# HELP argus_rl_rtsp_clients Currently connected RTSP clients."
+        );
+        let _ = writeln!(out, "# TYPE argus_rl_rtsp_clients gauge");
+        let _ = writeln!(out, "argus_rl_rtsp_clients {rtsp_clients}");
+
+        let _ = writeln!(
+            out,
+            "# HELP argus_rl_rtsp_dropped_frames_total Total video frames dropped for slow RTSP clients."
+        );
+        let _ = writeln!(out, "# TYPE argus_rl_rtsp_dropped_frames_total counter");
+        let _ = writeln!(
+            out,
+            "argus_rl_rtsp_dropped_frames_total {rtsp_dropped_frames}"
+        );
+
+        let _ = writeln!(
+            out,
+            "# HELP argus_rl_snapshots_total Total JPEG snapshots served via HTTP."
+        );
+        let _ = writeln!(out, "# TYPE argus_rl_snapshots_total counter");
+        let _ = writeln!(out, "argus_rl_snapshots_total {snapshots}");
+
+        let _ = writeln!(
+            out,
+            "# HELP argus_rl_ir_state Current IR day/night state (0=day, 1=night)."
+        );
+        let _ = writeln!(out, "# TYPE argus_rl_ir_state gauge");
+        let _ = writeln!(out, "argus_rl_ir_state {ir_state}");
+
+        let _ = writeln!(
+            out,
+            "# HELP argus_rl_ir_pwm_duty Current IR illuminator LED PWM duty cycle in nanoseconds."
+        );
+        let _ = writeln!(out, "# TYPE argus_rl_ir_pwm_duty gauge");
+        let _ = writeln!(out, "argus_rl_ir_pwm_duty {ir_pwm_duty}");
+
+        let _ = writeln!(
+            out,
+            "# HELP argus_rl_motion_active Current ISP 3DNR hardware motion detection state (0=idle, 1=active)."
+        );
+        let _ = writeln!(out, "# TYPE argus_rl_motion_active gauge");
+        let _ = writeln!(out, "argus_rl_motion_active {motion_active}");
+
+        let _ = writeln!(
+            out,
+            "# HELP argus_rl_motion_score Current ISP 3DNR motion score."
+        );
+        let _ = writeln!(out, "# TYPE argus_rl_motion_score gauge");
+        let _ = writeln!(out, "argus_rl_motion_score {motion_score}");
+
+        let _ = writeln!(
+            out,
+            "# HELP argus_rl_motion_events_total Total hardware motion detection events (rising edges)."
+        );
+        let _ = writeln!(out, "# TYPE argus_rl_motion_events_total counter");
+        let _ = writeln!(out, "argus_rl_motion_events_total {motion_events}");
+
+        let _ = writeln!(
+            out,
+            "# HELP argus_rl_uptime_seconds Daemon uptime in seconds."
+        );
+        let _ = writeln!(out, "# TYPE argus_rl_uptime_seconds gauge");
+        let _ = writeln!(out, "argus_rl_uptime_seconds {uptime_s}");
+
+        let _ = writeln!(
+            out,
+            "# HELP argus_rl_rss_bytes Process resident set size in bytes from /proc/self/statm."
+        );
+        let _ = writeln!(out, "# TYPE argus_rl_rss_bytes gauge");
+        let _ = writeln!(out, "argus_rl_rss_bytes {rss_bytes}");
+
+        out
+    }
+}
+
+fn encode_ir_mode(mode: IrModeArg) -> u8 {
+    match mode {
+        IrModeArg::Auto => 0,
+        IrModeArg::Day => 1,
+        IrModeArg::Night => 2,
+    }
+}
+
+fn decode_ir_mode(raw: u8) -> IrModeArg {
+    match raw {
+        1 => IrModeArg::Day,
+        2 => IrModeArg::Night,
+        _ => IrModeArg::Auto,
+    }
+}
+
+pub(crate) fn escape_json_str(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {}
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// Read current process RSS in bytes from `/proc/self/statm`.
+pub fn read_rss_bytes() -> u64 {
+    let Ok(content) = fs::read_to_string("/proc/self/statm") else {
+        return 0;
+    };
+    // SAFETY: `sysconf(_SC_PAGESIZE)` is always safe to call.
+    let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+    if page_size <= 0 {
+        return 0;
+    }
+    parse_statm_rss_bytes(&content, page_size as u64).unwrap_or(0)
+}
+
+/// Parse the 2nd field (`resident` pages) of `/proc/self/statm` and multiply by `page_size`.
+pub fn parse_statm_rss_bytes(statm: &str, page_size: u64) -> Option<u64> {
+    let resident_pages: u64 = statm.split_whitespace().nth(1)?.parse().ok()?;
+    resident_pages.checked_mul(page_size)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_statm_rss_bytes() {
+        assert_eq!(
+            parse_statm_rss_bytes("1024 512 200 10 0 120 0\n", 4096),
+            Some(512 * 4096)
+        );
+        assert_eq!(parse_statm_rss_bytes("1024\n", 4096), None);
+        assert_eq!(parse_statm_rss_bytes("bad data", 4096), None);
+        assert!(read_rss_bytes() > 0);
+    }
+
+    #[test]
+    fn renders_healthz_motion_and_prometheus() {
+        let m = DaemonMetrics::new("nvt_sen_imx415".to_owned(), IrModeArg::Auto, 100);
+        m.main.record_frame(1200, true);
+        m.main.record_frame(800, false);
+        m.sub.record_frame(300, true);
+        m.record_audio_frame(64);
+        m.record_audio_frame(64);
+        m.snapshots_total.fetch_add(3, Ordering::Relaxed);
+        m.set_ir_snapshot(IrModeArg::Night, true, 75, 7500);
+
+        assert!(m.format_motion_json().contains(
+            "\"active\":false,\"score\":0,\"active_blocks\":0,\"total_blocks\":0,\"events_total\":0,\"last_event_uptime_s\":null"
+        ));
+
+        m.update_motion(true, 420, 12, 1024);
+        m.update_motion(true, 450, 15, 1024);
+        let mot = m.format_motion_json();
+        assert!(mot.contains("\"active\":true"));
+        assert!(mot.contains("\"score\":450"));
+        assert!(mot.contains("\"active_blocks\":15"));
+        assert!(mot.contains("\"total_blocks\":1024"));
+        assert!(mot.contains("\"events_total\":1"));
+        assert!(!mot.contains("\"last_event_uptime_s\":null"));
+
+        let health = m.format_healthz_json(2);
+        assert!(health.contains("\"status\":\"ok\""));
+        assert!(health.contains("\"sensor\":\"nvt_sen_imx415\""));
+        assert!(health.contains("\"main_frames\":2"));
+        assert!(health.contains("\"sub_frames\":1"));
+        assert!(health.contains("\"ir_mode\":\"night\""));
+        assert!(health.contains("\"ir_state\":\"night\""));
+        assert!(health.contains("\"motion_active\":true"));
+        assert!(health.contains("\"rtsp_clients\":2"));
+
+        let prom = m.format_prometheus(2, 5);
+        assert!(prom.contains("argus_rl_frames_total{stream=\"main\"} 2\n"));
+        assert!(prom.contains("argus_rl_frames_total{stream=\"sub\"} 1\n"));
+        assert!(prom.contains("argus_rl_bytes_total{stream=\"main\"} 2000\n"));
+        assert!(prom.contains("argus_rl_bytes_total{stream=\"sub\"} 300\n"));
+        assert!(prom.contains("argus_rl_idr_total{stream=\"main\"} 1\n"));
+        assert!(prom.contains("argus_rl_idr_total{stream=\"sub\"} 1\n"));
+        assert!(prom.contains("argus_rl_audio_frames_total 2\n"));
+        assert!(prom.contains("argus_rl_audio_bytes_total 128\n"));
+        assert!(prom.contains("argus_rl_rtsp_clients 2\n"));
+        assert!(prom.contains("argus_rl_rtsp_dropped_frames_total 5\n"));
+        assert!(prom.contains("argus_rl_snapshots_total 3\n"));
+        assert!(prom.contains("argus_rl_ir_state 1\n"));
+        assert!(prom.contains("argus_rl_ir_pwm_duty 7500\n"));
+        assert!(prom.contains("argus_rl_motion_active 1\n"));
+        assert!(prom.contains("argus_rl_motion_score 450\n"));
+        assert!(prom.contains("argus_rl_motion_events_total 1\n"));
+        assert!(prom.contains("argus_rl_uptime_seconds "));
+        assert!(prom.contains("argus_rl_rss_bytes "));
+    }
+}

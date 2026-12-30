@@ -1,0 +1,13 @@
+[package]
+name = "nvt-hdal"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+publish.workspace = true
+repository.workspace = true
+description = "Safe RAII Rust wrappers and backend abstraction over Novatek HDAL"
+
+[dependencies]
+libc.workspace = true
+nvt-hdal-sys = { path = "../nvt-hdal-sys" }

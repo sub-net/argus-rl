@@ -1,0 +1,6 @@
+/target
+**/*.rs.bk
+.DS_Store
+*.h264
+*.h265
+*.jpg

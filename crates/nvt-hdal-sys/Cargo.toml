@@ -1,0 +1,12 @@
+[package]
+name = "nvt-hdal-sys"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+publish.workspace = true
+repository.workspace = true
+description = "Cleanroom Novatek HDAL FFI definitions and runtime libhdal.so loader"
+
+[dependencies]
+libc.workspace = true

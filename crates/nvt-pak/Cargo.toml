@@ -1,0 +1,11 @@
+[package]
+name = "nvt-pak"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+publish.workspace = true
+repository.workspace = true
+description = "Cleanroom v1 .pak firmware container builder and verifier for IPC_56064M8MP"
+
+[dependencies]

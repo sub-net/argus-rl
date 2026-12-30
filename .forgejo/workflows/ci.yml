@@ -1,0 +1,300 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [master]
+    paths-ignore: ["docs/**", "**/*.md"]
+    tags: ["v*.*.*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: argus-rl-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: linux-amd64
+    timeout-minutes: 30
+    env:
+      CARGO_HOME: /var/lib/act_runner/.cargo
+      RUSTUP_HOME: /var/lib/act_runner/.rustup
+      GIT_TERMINAL_PROMPT: "0"
+    steps:
+      - name: Check out source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          clean: true
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Toolchain versions
+        run: |
+          set -euo pipefail
+          export PATH="$CARGO_HOME/bin:$PATH"
+          rustc --version
+          cargo --version
+          cargo audit --version
+          cargo-zigbuild --version
+          zig version
+          zccache --version
+
+      - name: Source and dependency integrity
+        run: |
+          set -euo pipefail
+          export PATH="$CARGO_HOME/bin:$PATH"
+          cargo fmt --all -- --check
+          cargo metadata --locked --format-version 1 --no-deps >/dev/null
+          cargo audit --deny warnings
+          shellcheck -s sh scripts/ram-smoke.sh scripts/build-mtd5-pak.sh deploy/mtd5/vg_boot.sh
+
+      - name: Clippy lint (host x86_64)
+        run: |
+          set -euo pipefail
+          export PATH="$CARGO_HOME/bin:$PATH"
+          cargo clippy --locked --workspace --all-targets -- -D warnings
+
+      - name: Test (host x86_64)
+        run: |
+          set -euo pipefail
+          export PATH="$CARGO_HOME/bin:$PATH"
+          cargo test --locked --workspace --no-fail-fast
+
+      - name: Clippy lint (ARMv7 32-bit target & ABI layout assertions)
+        env:
+          CARGO_TARGET_ARMV7_UNKNOWN_LINUX_GNUEABIHF_RUSTFLAGS: "-C target-cpu=cortex-a9"
+        run: |
+          set -euo pipefail
+          export PATH="$CARGO_HOME/bin:$PATH"
+          cargo clippy --locked --workspace --target armv7-unknown-linux-gnueabihf -- -D warnings
+
+      - name: Cross-build ARMv7 release binaries (glibc 2.30)
+        env:
+          CARGO_TARGET_ARMV7_UNKNOWN_LINUX_GNUEABIHF_RUSTFLAGS: "-C target-cpu=cortex-a9"
+          ZIG_GLOBAL_CACHE_DIR: ${{ runner.temp }}/zig-global-cache
+          ZIG_LOCAL_CACHE_DIR: ${{ runner.temp }}/zig-local-cache
+        run: |
+          set -euo pipefail
+          export PATH="$CARGO_HOME/bin:$PATH"
+          cargo zigbuild --locked --release \
+            --target armv7-unknown-linux-gnueabihf.2.30 \
+            --bin hdal-smoke \
+            --bin argus-rl
+
+      - name: Verify ARMv7 ELF, hard-float ABI, glibc <= 2.30, DT_NEEDED, size budget
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import os
+          import re
+          import subprocess
+          import sys
+
+          MAX_GLIBC = (2, 30)
+          MAX_SIZE = 4 * 1024 * 1024  # 4 MiB flash budget
+          ALLOWED_NEEDED = {
+              "libc.so.6",
+              "libdl.so.2",
+              "libpthread.so.0",
+              "libm.so.6",
+              "libgcc_s.so.1",
+              "librt.so.1",
+              "ld-linux-armhf.so.3",
+          }
+
+          def run_readelf(*args):
+              return subprocess.check_output(["readelf", *args], text=True)
+
+          for name in ("hdal-smoke", "argus-rl"):
+              path = f"target/armv7-unknown-linux-gnueabihf/release/{name}"
+              if not os.path.isfile(path):
+                  sys.exit(f"missing binary: {path}")
+
+              size = os.path.getsize(path)
+              print(f"=== {name}: {size} bytes ({size / 1024:.1f} KiB) ===")
+              if size > MAX_SIZE:
+                  sys.exit(f"{name}: size {size} exceeds {MAX_SIZE} bytes")
+
+              hdr = run_readelf("-h", path)
+              if (
+                  "ELF32" not in hdr
+                  or "ARM" not in hdr
+                  or "Version5 EABI" not in hdr
+                  or "hard-float ABI" not in hdr
+              ):
+                  sys.exit(f"{name}: unexpected ELF header (need ELF32 ARM EABI5 hard-float ABI):\n{hdr}")
+
+              attrs = run_readelf("-A", path)
+              if "Tag_CPU_arch: v7" not in attrs or "Tag_FP_arch: VFPv3" not in attrs:
+                  sys.exit(f"{name}: unexpected ARM attributes (need ARMv7 + VFPv3):\n{attrs}")
+
+              phdrs = run_readelf("-l", path)
+              if "/lib/ld-linux-armhf.so.3" not in phdrs:
+                  sys.exit(f"{name}: unexpected program interpreter:\n{phdrs}")
+
+              dyn = run_readelf("-d", path)
+              needed = re.findall(r"\(NEEDED\)\s+Shared library:\s+\[([^\]]+)\]", dyn)
+              print(f"  DT_NEEDED: {needed}")
+              disallowed = sorted(set(needed) - ALLOWED_NEEDED)
+              if disallowed:
+                  sys.exit(f"{name}: disallowed DT_NEEDED libraries: {disallowed}")
+
+              ver = run_readelf("-V", path)
+              glibc_versions = sorted(
+                  {(int(a), int(b)) for a, b in re.findall(r"GLIBC_(\d+)\.(\d+)", ver)}
+              )
+              print(f"  GLIBC versions: {['%d.%d' % v for v in glibc_versions]}")
+              too_new = [v for v in glibc_versions if v > MAX_GLIBC]
+              if too_new:
+                  sys.exit(f"{name}: GLIBC symbol version exceeds 2.30: {too_new}")
+
+              syms = run_readelf("--dyn-syms", path)
+              t64 = re.findall(r"\b\w+_time64\b", syms)
+              if t64:
+                  sys.exit(f"{name}: unexpected 64-bit time_t symbols (incompatible with glibc 2.30): {sorted(set(t64))}")
+
+          print("All ARMv7 ELF / glibc <= 2.30 / size checks PASSED.")
+          PY
+
+      - name: Build and verify mtd5-only v1 .pak firmware image
+        env:
+          CAM_AUTH_USER: ${{ secrets.CAM_AUTH_USER }}
+          CAM_AUTH_PASS: ${{ secrets.CAM_AUTH_PASS }}
+        run: |
+          set -euo pipefail
+          set +x
+          export PATH="$CARGO_HOME/bin:$PATH"
+          cargo build --locked --release --bin nvt-pak
+          package_version="$(cargo metadata --locked --format-version 1 --no-deps \
+            | jq -r '.packages[] | select(.name == "argus-rl") | .version')"
+          rm -rf target/pak
+          auth_tmp=""
+          cleanup_auth() {
+            if [ -n "${auth_tmp:-}" ]; then
+              rm -f "$auth_tmp"
+            fi
+          }
+          trap cleanup_auth EXIT
+          pak_args=(
+            --bin-dir target/armv7-unknown-linux-gnueabihf/release
+            --nvt-pak target/release/nvt-pak
+            --version "v${package_version}"
+            --out-dir target/pak
+          )
+          if [ -n "${CAM_AUTH_PASS:-}" ]; then
+            umask 077
+            auth_tmp="$RUNNER_TEMP/baked-auth.env"
+            python3 - "$auth_tmp" <<'PY'
+          import os, sys
+          path = sys.argv[1]
+          user = os.environ.get("CAM_AUTH_USER") or "admin"
+          pw = os.environ["CAM_AUTH_PASS"]
+          def sq(val: str) -> str:
+              return "'" + val.replace("'", "'\\''") + "'"
+          fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+          with os.fdopen(fd, "w", encoding="utf-8") as f:
+              f.write(f"ARGUS_RL_USER={sq(user)}\n")
+              f.write(f"ARGUS_RL_PASS={sq(pw)}\n")
+          PY
+            pak_args+=(--auth-env "$auth_tmp")
+            echo "Baking /mnt/app/auth.env into mtd5 .pak (secret values redacted)"
+          else
+            echo "Building unauthenticated mtd5 .pak (CAM_AUTH_PASS unset)"
+          fi
+          ./scripts/build-mtd5-pak.sh "${pak_args[@]}"
+          cleanup_auth
+
+      - name: Verify release tag provenance
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          FORGEJO_JOB_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tag="${GITHUB_REF#refs/tags/}"
+          [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          test -n "$FORGEJO_JOB_TOKEN"
+
+          api_base="${GITHUB_SERVER_URL%/}/api/v1"
+          api_curl_config="$RUNNER_TEMP/argus-rl-release-api.curl"
+          umask 077
+          printf 'header = "Authorization: token %s"\n' "$FORGEJO_JOB_TOKEN" > "$api_curl_config"
+          trap 'rm -f "$api_curl_config"' EXIT
+
+          ref_json="$(curl --fail --silent --show-error \
+            --config "$api_curl_config" \
+            "$api_base/repos/$GITHUB_REPOSITORY/git/refs/tags/$tag")"
+          test "$(jq 'length' <<<"$ref_json")" = 1
+          test "$(jq -r '.[0].ref' <<<"$ref_json")" = "refs/tags/$tag"
+          test "$(jq -r '.[0].object.type' <<<"$ref_json")" = tag
+          tag_sha="$(jq -r '.[0].object.sha' <<<"$ref_json")"
+          [[ "$tag_sha" =~ ^[0-9a-f]{40}$ ]]
+
+          tag_json="$(curl --fail --silent --show-error \
+            --config "$api_curl_config" \
+            "$api_base/repos/$GITHUB_REPOSITORY/git/tags/$tag_sha")"
+          test "$(jq -r '.tag' <<<"$tag_json")" = "$tag"
+          test "$(jq -r '.sha' <<<"$tag_json")" = "$tag_sha"
+          test "$(jq -r '.object.type' <<<"$tag_json")" = commit
+          tag_commit="$(jq -r '.object.sha' <<<"$tag_json")"
+          [[ "$tag_commit" =~ ^[0-9a-f]{40}$ ]]
+          test "$tag_commit" = "$GITHUB_SHA"
+          git merge-base --is-ancestor "$GITHUB_SHA" origin/master
+
+          export PATH="$CARGO_HOME/bin:$PATH"
+          package_version="$(cargo metadata --locked --format-version 1 --no-deps \
+            | jq -r '.packages[] | select(.name == "argus-rl") | .version')"
+          test "$tag" = "v$package_version"
+
+      - name: Package and publish Forgejo release tarball
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          FORGEJO_JOB_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tag="${GITHUB_REF#refs/tags/}"
+          stage="$RUNNER_TEMP/argus-rl-${tag}-armv7-linux-gnueabihf"
+          rm -rf "$stage"
+          mkdir -p "$stage"
+          install -m 0755 target/armv7-unknown-linux-gnueabihf/release/argus-rl "$stage/argus-rl"
+          install -m 0755 target/armv7-unknown-linux-gnueabihf/release/hdal-smoke "$stage/hdal-smoke"
+          install -m 0755 scripts/ram-smoke.sh "$stage/ram-smoke.sh"
+          install -m 0644 README.md LICENSE "$stage/"
+
+          tarball="$RUNNER_TEMP/argus-rl-${tag}-armv7-linux-gnueabihf.tar.gz"
+          ver_tag="${tag#v}"
+          pak_src="target/pak/IPC_56064M8MP.argus_rl_${ver_tag}.pak"
+          test -f "$pak_src"
+          pak_out="$RUNNER_TEMP/IPC_56064M8MP.argus_rl_${ver_tag}.pak"
+          cp "$pak_src" "$pak_out"
+          sums="$RUNNER_TEMP/SHA256SUMS"
+          tar -C "$RUNNER_TEMP" -czf "$tarball" "argus-rl-${tag}-armv7-linux-gnueabihf"
+          (cd "$RUNNER_TEMP" && sha256sum "$(basename "$tarball")" "$(basename "$pak_out")" > "$sums")
+
+          api_base="${GITHUB_SERVER_URL%/}/api/v1"
+          api_curl_config="$RUNNER_TEMP/argus-rl-upload.curl"
+          umask 077
+          printf 'header = "Authorization: token %s"\n' "$FORGEJO_JOB_TOKEN" > "$api_curl_config"
+          trap 'rm -f "$api_curl_config"' EXIT
+
+          rel_json="$(curl --fail --silent --show-error \
+            --config "$api_curl_config" \
+            -X POST -H "Content-Type: application/json" \
+            -d "$(jq -nc --arg t "$tag" '{tag_name:$t, name:$t, draft:false, prerelease:false}')" \
+            "$api_base/repos/$GITHUB_REPOSITORY/releases")"
+          rel_id="$(jq -r '.id' <<<"$rel_json")"
+          [[ "$rel_id" =~ ^[0-9]+$ ]]
+
+          for asset in "$tarball" "$pak_out" "$sums"; do
+            curl --fail --silent --show-error \
+              --config "$api_curl_config" \
+              -X POST -F "attachment=@$asset" \
+              "$api_base/repos/$GITHUB_REPOSITORY/releases/$rel_id/assets?name=$(basename "$asset")" >/dev/null
+          done
+          echo "Published Forgejo release $tag (id=$rel_id)"
+
+      - name: zccache stats
+        if: always()
+        run: zccache status || true
