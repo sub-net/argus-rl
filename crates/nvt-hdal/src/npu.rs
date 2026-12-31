@@ -684,6 +684,16 @@ pub trait NpuTransport: Send + 'static {
     fn ioctl_trigger(&self, trig: &AiTrigInfo) -> NpuResult<()>;
 }
 
+/// Computes `(map_pa, page_off, map_len)` for 4 KiB page-aligned `/dev/nvtmpp` `mmap()`
+/// covering `[pa, pa + alloc_len)`, handling sub-page-aligned `nvtmpp` physical addresses.
+#[inline]
+pub const fn align_arena_mmap_range(pa: u32, alloc_len: usize) -> (u32, usize, usize) {
+    let map_pa = pa & !0xfff;
+    let page_off = (pa - map_pa) as usize;
+    let map_len = (page_off + alloc_len + 0xfff) & !0xfff;
+    (map_pa, page_off, map_len)
+}
+
 /// Live Linux `/dev/nvt_ai_module0` + `/dev/nvtmpp` NPU transport (`NA51089` / `IPC_56064M8MP`).
 ///
 /// Allocates an exact-sized contiguous CMA arena dynamically at model load via verified `[V]`
@@ -819,7 +829,10 @@ impl NpuTransport for LinuxNpuTransport {
                     &raw mut create,
                 )
             };
-            if rc != 0 || create.out_pool < 0 {
+            // On 32-bit ARMv7, `NVTMPP_IOC_VB_CREATE_POOL` returns a kernel VA handle (e.g.
+            // `0x88b2_e720`, bit 31 set -> negative as `i32`). Only `0` and `-4095..=-1`
+            // (`NVTMPP_VB_INVALID_POOL = -1`) are invalid.
+            if rc != 0 || nvt_hdal_sys::is_invalid_vb_pool(create.out_pool) {
                 let err = std::io::Error::last_os_error()
                     .raw_os_error()
                     .unwrap_or(libc::ENOMEM);
@@ -864,7 +877,7 @@ impl NpuTransport for LinuxNpuTransport {
                     &raw mut blk2pa,
                 )
             };
-            if rc != 0 || blk2pa.out_pa == 0 || (blk2pa.out_pa & 0xfff) != 0 {
+            if rc != 0 || blk2pa.out_pa == 0 {
                 self.destroy_pool(fd, pool);
                 return Err(NpuError::Driver {
                     op: "NVTMPP_IOC_VB_BLK2PA",
@@ -891,15 +904,17 @@ impl NpuTransport for LinuxNpuTransport {
             }
             let kva = pa2va.va;
 
-            // 5. Cacheable `mmap` of `/dev/nvtmpp` at `pa` -> `user_va`.
+            // 5. Cacheable `mmap` of `/dev/nvtmpp` aligned down to a 4 KiB page boundary so even
+            // sub-page-aligned `nvtmpp` physical addresses map cleanly without `EINVAL`.
+            let (map_pa, page_off, map_len) = align_arena_mmap_range(pa, alloc_len);
             let mapped = unsafe {
                 libc::mmap(
                     ptr::null_mut(),
-                    alloc_len,
+                    map_len,
                     libc::PROT_READ | libc::PROT_WRITE,
                     libc::MAP_SHARED,
                     fd,
-                    pa as libc::off_t,
+                    map_pa as libc::off_t,
                 )
             };
             if mapped == libc::MAP_FAILED || mapped.is_null() {
@@ -916,7 +931,7 @@ impl NpuTransport for LinuxNpuTransport {
             Ok(NpuArena {
                 pa,
                 kva,
-                uva: mapped.cast::<u8>(),
+                uva: unsafe { mapped.cast::<u8>().add(page_off) },
                 len: alloc_len,
                 handle: u64::from(pool as u32),
             })
@@ -925,8 +940,11 @@ impl NpuTransport for LinuxNpuTransport {
 
     fn free_arena(&self, arena: NpuArena) -> NpuResult<()> {
         if !arena.uva.is_null() && arena.len > 0 {
+            let page_off = (arena.uva as usize) & 0xfff;
+            let map_base = unsafe { arena.uva.sub(page_off) };
+            let map_len = (page_off + arena.len + 0xfff) & !0xfff;
             unsafe {
-                libc::munmap(arena.uva.cast(), arena.len);
+                libc::munmap(map_base.cast(), map_len);
             }
         }
         #[cfg(target_pointer_width = "32")]
@@ -959,13 +977,16 @@ impl NpuTransport for LinuxNpuTransport {
                 code: -libc::EBADF,
             });
         }
-        let aligned_start = offset & !63;
-        let aligned_end = ((offset + len).saturating_add(63) & !63).min(arena.len);
-        let aligned_len = aligned_end.saturating_sub(aligned_start);
+        let page_off = (arena.uva as usize) & 0xfff;
+        let map_base = (arena.uva as usize) - page_off;
+        let map_end = map_base + ((page_off + arena.len + 0xfff) & !0xfff);
+        let raw_va = (arena.uva as usize).wrapping_add(offset);
+        let va = raw_va & !63;
+        let end_va = (raw_va.saturating_add(len).saturating_add(63) & !63).min(map_end);
+        let aligned_len = end_va.saturating_sub(va);
         if aligned_len == 0 {
             return Ok(());
         }
-        let va = unsafe { arena.uva.add(aligned_start) } as usize;
         let dir = if to_device {
             nvt_hdal_sys::NVTMPP_CACHE_SYNC_TO_DEVICE
         } else {
@@ -2186,5 +2207,33 @@ mod tests {
         // Second: class 2 car (`score > 0.88`), kept despite identical box because class differs.
         assert_eq!(dets[1].class_id, 2);
         assert!(dets[1].score > 0.88);
+    }
+
+    #[test]
+    fn high_bit_vb_pool_handle_accepted_and_subpage_pa_aligned_for_mmap() {
+        // Real ARMv7 kernel VA pool handle (`0x88b2_e720`, bit 31 set -> negative as i32) must be valid.
+        let kva_pool = 0x88b2_e720_u32 as i32;
+        assert!(kva_pool < 0);
+        assert!(!nvt_hdal_sys::is_invalid_vb_pool(kva_pool));
+        assert!(!nvt_hdal_sys::is_invalid_vb_pool(0xc000_0040_u32 as i32));
+        // Invalid sentinel / error handles must still be rejected.
+        assert!(nvt_hdal_sys::is_invalid_vb_pool(0));
+        assert!(nvt_hdal_sys::is_invalid_vb_pool(-1));
+        assert!(nvt_hdal_sys::is_invalid_vb_pool(-libc::ENOMEM));
+
+        // Sub-page physical address (e.g. 64 B or 2 KiB offset) rounds map base down to 4 KiB
+        // and expands map_len to cover `[page_off, page_off + alloc_len)` in whole pages.
+        assert_eq!(
+            align_arena_mmap_range(0x0b00_0000, 4096),
+            (0x0b00_0000, 0, 4096)
+        );
+        assert_eq!(
+            align_arena_mmap_range(0x0b00_0040, 4096),
+            (0x0b00_0000, 0x40, 8192)
+        );
+        assert_eq!(
+            align_arena_mmap_range(0x0b00_0800, 4_644_864),
+            (0x0b00_0000, 0x800, 4_648_960)
+        );
     }
 }

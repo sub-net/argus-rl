@@ -347,6 +347,16 @@ pub const fn is_invalid_vb_blk(blk: HdCommonMemVbBlk) -> bool {
     blk == 0 || blk >= 0xffff_f000
 }
 
+/// Returns `true` if a pool handle returned by `NVTMPP_IOC_VB_CREATE_POOL` (`0xc028_5004`) is invalid.
+///
+/// Mirrors [`is_invalid_vb_blk`]: rejects `0` and `-4095..=-1` (`NVTMPP_VB_INVALID_POOL = -1`
+/// and Linux `-errno`), while accepting valid 32-bit ARMv7 kernel VA pool handles with bit 31 set
+/// (e.g. `0x88b2_e720` -> negative as `i32`).
+#[inline]
+pub const fn is_invalid_vb_pool(pool: i32) -> bool {
+    is_invalid_vb_blk(pool as u32)
+}
+
 pub const HD_COMMON_MEM_MAX_POOL_NUM: usize = 128;
 pub const HD_COMMON_MEM_WIRE_MAX_POOLS: usize = 32;
 
@@ -1099,6 +1109,11 @@ const _: () = {
     assert!(!is_invalid_vb_blk(0xc000_1000));
     assert!(!is_invalid_vb_blk(0x8000_0001));
     assert!(!is_invalid_vb_blk(1));
+    assert!(is_invalid_vb_pool(0));
+    assert!(is_invalid_vb_pool(-1));
+    assert!(is_invalid_vb_pool(-22));
+    assert!(!is_invalid_vb_pool(0x88b2_e720_u32 as i32));
+    assert!(!is_invalid_vb_pool(0xc000_0001_u32 as i32));
     assert!(NA51089_MAX_DIRECT_STRIPE_WIDTH == 2688);
     assert!(IPC_56064M8MP_SENSOR_PINMUX == 0x220);
     assert!(IPC_56064M8MP_SERIAL_IF_PINMUX == 0xf01);
