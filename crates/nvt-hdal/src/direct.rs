@@ -89,12 +89,12 @@ use nvt_hdal_sys::{
     VDOENC_PARAM_MULTI_TEMP_LAYER, VDOENC_PARAM_PROFILE, VDOENC_PARAM_REC_FORMAT,
     VDOENC_PARAM_RESET_IFRAME, VDOENC_PARAM_SVC_LAYER, VDOENC_PARAM_TIMER_TRIG_COMP,
     VDOENC_PARAM_TRIG_SNAPSHOT, VDOENC_PARAM_VBR, VDOENC_REC_FORMAT_LIVEVIEW,
-    VDOPRC_PARAM_CTRL_FUNC, VDOPRC_PARAM_CTRL_MAX_FUNC, VDOPRC_PARAM_IN_FUNC,
-    VDOPRC_PARAM_INIT_CAPS, VDOPRC_PARAM_ISP_ID, VDOPRC_PARAM_OUT_FUNC, VDOPRC_PARAM_OUT_ORDER,
-    VDOPRC_PARAM_PIPE, VDOPRC_PARAM_REF_3DNR, VDS_CFG_MAX_DEFAULT, VDS_PHASE_IME_MASK,
-    VDS_USER_CMD_CFG_MAX, VDS_USER_CMD_CLOSE, VDS_USER_CMD_OPEN, VDS_USER_CMD_RESET,
-    VDS_USER_CMD_SET_MASK_ATTR, VDS_USER_CMD_START, VDS_USER_CMD_STOP, VDS_USER_MAGIC,
-    VdsUserIoctl, audioenc_hdata_to_blk, hd_videoenc_min_snapshot_buf_size,
+    VDOPRC_INIT_P2_KEEP_CNN_SRAM, VDOPRC_PARAM_CTRL_FUNC, VDOPRC_PARAM_CTRL_MAX_FUNC,
+    VDOPRC_PARAM_IN_FUNC, VDOPRC_PARAM_INIT_CAPS, VDOPRC_PARAM_ISP_ID, VDOPRC_PARAM_OUT_FUNC,
+    VDOPRC_PARAM_OUT_ORDER, VDOPRC_PARAM_PIPE, VDOPRC_PARAM_REF_3DNR, VDS_CFG_MAX_DEFAULT,
+    VDS_PHASE_IME_MASK, VDS_USER_CMD_CFG_MAX, VDS_USER_CMD_CLOSE, VDS_USER_CMD_OPEN,
+    VDS_USER_CMD_RESET, VDS_USER_CMD_SET_MASK_ATTR, VDS_USER_CMD_START, VDS_USER_CMD_STOP,
+    VDS_USER_MAGIC, VdsUserIoctl, audioenc_hdata_to_blk, hd_videoenc_min_snapshot_buf_size,
     hd_videoproc_mask_vid_rgn, hdal_path_to_wire_ctrl, hdal_path_to_wire_in, hdal_path_to_wire_out,
     is_hd_videoproc_mask_port, is_hdal_ctrl_path, isf_wire_path,
     md::{HD_VIDEO_FRAME_SIGN, HdVideoFrame, HdVideoprocOutEx},
@@ -1558,7 +1558,15 @@ impl<T: KernelIoctlTransport> HdalBackend for DirectIoctlBackend<T> {
             .unwrap_or_else(|e| e.into_inner())
             .vdoprc_maxdevice;
         let ctrl = isf_wire_path(ISF_UNIT_VIDEOPROC_BASE, ISF_PORT_CTRL);
-        let rc = self.unit_cmd(ISF_CMD_UNIT_INIT, ctrl, max_dev, 0);
+        // `13` §4 [V]: pass `p2 = VDOPRC_INIT_P2_KEEP_CNN_SRAM` (`0x0001_0000`, bit 16 set) so
+        // `kflow_videoprocess` keeps `CNN_SRAM_EN = 0` (`CG+0x18[29:28]` stays `cnn_sram_cnn`
+        // instead of stealing CNN0's shared SRAM for DCE) and runs 4K DCE cleanly in 2-stripe LV2.
+        let rc = self.unit_cmd(
+            ISF_CMD_UNIT_INIT,
+            ctrl,
+            max_dev,
+            VDOPRC_INIT_P2_KEEP_CNN_SRAM,
+        );
         if rc != HD_OK {
             return rc;
         }
@@ -4181,6 +4189,17 @@ mod tests {
             u32::from_le_bytes(vb_conf.payload[12..16].try_into().unwrap()),
             POOL_BLK_RAW12_4K
         );
+
+        // Verify `VIDEOPROC` `ISF_CMD_UNIT_INIT` (`0x008b_ffff`) sets `p2 = 0x0001_0000` so DCE
+        // keeps `cnn_shared_sram` on `cnn_sram_cnn` for concurrent CNN0 inference (`13` §4 `[V]`).
+        assert!(recs.iter().any(|r| {
+            r.dev == KernelDev::IsfFlow
+                && r.cmd == ISF_FLOW_IOC_CMD
+                && r.path_id == 0x008b_ffff
+                && u32::from_le_bytes(r.payload[4..8].try_into().unwrap()) == ISF_CMD_UNIT_INIT
+                && u32::from_le_bytes(r.payload[16..20].try_into().unwrap())
+                    == VDOPRC_INIT_P2_KEEP_CNN_SRAM
+        }));
 
         // Verify inverted DRAM mode (`0x8000_101d = 1`) on `videocap` ctrl `0x0081_ffff`.
         assert!(recs.iter().any(|r| {

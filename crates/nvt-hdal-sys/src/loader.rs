@@ -45,6 +45,9 @@ impl std::error::Error for HdalLoadError {}
 // Verified against `04` §4, `07` §1/§3.3/§4, and `11` §2.1/§2.3 `[V]`.
 pub type FnHdCommonInit = unsafe extern "C" fn(sys_config_id: u32) -> HdResult;
 pub type FnHdCommonUninit = unsafe extern "C" fn() -> HdResult;
+/// Configures global HDAL system flags (e.g. `VIDEOPROC` shared CNN/DCE SRAM mux; `09` §1.1, `13` §4). `[V]`
+pub type FnHdCommonSysconfig =
+    unsafe extern "C" fn(vcap_cfg: u32, vprc_cfg: u32, reserved: u32, vprc_mask: u32) -> HdResult;
 pub type FnHdCommonMemInit = unsafe extern "C" fn(cfg: *const HdCommonMemInitConfig) -> HdResult;
 pub type FnHdCommonMemUninit = unsafe extern "C" fn() -> HdResult;
 pub type FnHdCommonMemMmap =
@@ -121,6 +124,7 @@ pub struct HdalApi {
     // Common & memory
     pub hd_common_init: FnHdCommonInit,
     pub hd_common_uninit: FnHdCommonUninit,
+    pub hd_common_sysconfig: Option<FnHdCommonSysconfig>,
     pub hd_common_mem_init: FnHdCommonMemInit,
     pub hd_common_mem_uninit: FnHdCommonMemUninit,
     pub hd_common_mem_mmap: FnHdCommonMemMmap,
@@ -329,6 +333,7 @@ impl HdalApi {
                 handle: h,
                 hd_common_init: load_sym(h, c"hd_common_init")?,
                 hd_common_uninit: load_sym(h, c"hd_common_uninit")?,
+                hd_common_sysconfig: load_sym(h, c"hd_common_sysconfig").ok(),
                 hd_common_mem_init: load_sym(h, c"hd_common_mem_init")?,
                 hd_common_mem_uninit: load_sym(h, c"hd_common_mem_uninit")?,
                 hd_common_mem_mmap: load_sym(h, c"hd_common_mem_mmap")?,

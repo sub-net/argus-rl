@@ -190,7 +190,22 @@ impl LibHdalBackend {
 
 impl HdalBackend for LibHdalBackend {
     fn common_init(&self, sys_config_id: u32) -> HdResult {
-        unsafe { (self.api.hd_common_init)(sys_config_id) }
+        let rc = unsafe { (self.api.hd_common_init)(sys_config_id) };
+        if rc == nvt_hdal_sys::HD_OK
+            && let Some(sysconfig) = self.api.hd_common_sysconfig
+        {
+            // Keep `cnn_shared_sram` on `cnn_sram_cnn` so CNN0 NPU can run concurrently
+            // with 4K `VIDEOPROC` DCE (`09` §1.1, `13` §4 `[V]`).
+            let _ = unsafe {
+                sysconfig(
+                    0,
+                    nvt_hdal_sys::VDOPRC_INIT_P2_KEEP_CNN_SRAM,
+                    0,
+                    nvt_hdal_sys::HD_COMMON_SYSCONFIG_VDOPRC_CNN_MASK,
+                )
+            };
+        }
+        rc
     }
     fn common_uninit(&self) -> HdResult {
         unsafe { (self.api.hd_common_uninit)() }

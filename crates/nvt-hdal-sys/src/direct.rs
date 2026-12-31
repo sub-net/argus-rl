@@ -188,6 +188,16 @@ pub const ISF_FLOW_IOC_POLL_LIST_64: u32 = 0xc0a4_4911;
 pub const ISF_CMD_UNIT_UNINIT: u32 = 0;
 pub const ISF_CMD_UNIT_INIT: u32 = 1;
 
+/// `ISF_FLOW_IOC_CMD` (`cmd = ISF_CMD_UNIT_INIT`, `dest = 0x008b_ffff`) `p2` flag for `VIDEOPROC`:
+/// setting bit 16 (`CNN_SRAM_EN = 0`) stops `kdrv_videoprocess` from switching `cnn_shared_sram`
+/// (`CG+0x18[29:28]`) away from `cnn_sram_cnn` to DCE and runs 4K DCE in 2-stripe LV2 so CNN0
+/// NPU inference runs concurrently without shared-SRAM corruption (`13` §4). `[V]`
+pub const VDOPRC_INIT_P2_KEEP_CNN_SRAM: u32 = 0x0001_0000;
+
+/// Mask passed to `hd_common_sysconfig(0, VDOPRC_INIT_P2_KEEP_CNN_SRAM, 0, mask)` when using
+/// `libhdal.so` (`09` §1.1, `13` §4). `[V]`
+pub const HD_COMMON_SYSCONFIG_VDOPRC_CNN_MASK: u32 = 0x000f_0000;
+
 /// `ISF_FLOW_IOC_SET_STATE` (`0xc00c_4903`) wire state commands (`11` §2.4). `[V]`
 pub const ISF_STATE_CMD_OPEN: u32 = 0;
 pub const ISF_STATE_CMD_START: u32 = 1;
