@@ -604,6 +604,7 @@ struct VideoEncChannelState {
 
 #[derive(Debug, Default)]
 struct AudioEncChannelState {
+    max_mem_configured: bool,
     started: bool,
     codec_type: u32,
 }
@@ -2371,11 +2372,18 @@ impl<T: KernelIoctlTransport> HdalBackend for DirectIoctlBackend<T> {
         let Some(wire_out) = hdal_path_to_wire_out(path_id) else {
             return HD_ERR_EINVAL;
         };
-        self.state
+        let had_max_mem = self
+            .state
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .adoenc_ch
-            .remove(&wire_out);
+            .remove(&wire_out)
+            .is_some_and(|ch| ch.max_mem_configured);
+        // `11` §8.2 [V]: release audioenc max memory (`0xf008` 28 B `b_release = 1`) before CLOSE.
+        if had_max_mem {
+            let mut rel = KflowAudioencMaxMem::release();
+            let _ = self.set_param_struct(wire_out, AUDENC_PARAM_MAX_MEM, &mut rel);
+        }
         self.set_state(wire_out, ISF_STATE_CMD_CLOSE)
     }
 
@@ -2431,33 +2439,23 @@ impl<T: KernelIoctlTransport> HdalBackend for DirectIoctlBackend<T> {
                 if rc != HD_OK {
                     return rc;
                 }
+                let ch_cnt = if mode == 1 { 1 } else { 2 };
+                // `11` §8.2 [V]: 28-byte `0xf008` `MAX_MEM` struct on OUT port (`0x012f_0000 | ch`).
                 let mut max_mem = KflowAudioencMaxMem {
-                    unit_codec: codec,
-                    mode: 7,
+                    codec_type: codec,
+                    rec_format: 7,
+                    channel_cnt: ch_cnt,
+                    sample_rate: sr,
+                    bit_width: bit,
+                    b_release: 0,
+                    max_mem_size: 0,
                 };
                 let rc = self.set_param_struct(wire_out, AUDENC_PARAM_MAX_MEM, &mut max_mem);
-                if rc != HD_OK {
-                    return rc;
-                }
-                let ch_cnt = if mode == 1 { 1 } else { 2 };
-                let mut in_batch = [
-                    IsfParamPair {
-                        param_id: AUDENC_PARAM_SAMPLE_RATE,
-                        value: sr,
-                    },
-                    IsfParamPair {
-                        param_id: AUDENC_PARAM_CHANNELS,
-                        value: ch_cnt,
-                    },
-                    IsfParamPair {
-                        param_id: AUDENC_PARAM_SAMPLE_BIT,
-                        value: bit,
-                    },
-                ];
-                let rc = self.set_param_batch(wire_in, &mut in_batch);
                 if rc == HD_OK {
                     let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-                    st.adoenc_ch.entry(wire_out).or_default().codec_type = codec;
+                    let ch = st.adoenc_ch.entry(wire_out).or_default();
+                    ch.max_mem_configured = true;
+                    ch.codec_type = codec;
                 }
                 rc
             }
@@ -2501,6 +2499,12 @@ impl<T: KernelIoctlTransport> HdalBackend for DirectIoctlBackend<T> {
                         return HD_ERR_NOT_ALLOW;
                     }
                 }
+                // `11` §8.2 [V]: `0xff00` is 1 for PCM, 2 for compressed codecs (AAC/ULAW/ALAW).
+                let pull_mode = if cfg.codec_type == HD_AUDIO_CODEC_PCM {
+                    1
+                } else {
+                    2
+                };
                 let mut batch = [
                     IsfParamPair {
                         param_id: AUDENC_PARAM_CODEC,
@@ -2516,7 +2520,7 @@ impl<T: KernelIoctlTransport> HdalBackend for DirectIoctlBackend<T> {
                     },
                     IsfParamPair {
                         param_id: AUDENC_PARAM_PULL_QUEUE_MODE,
-                        value: 1,
+                        value: pull_mode,
                     },
                 ];
                 let rc = self.set_param_batch(wire_out, &mut batch);
@@ -2699,6 +2703,7 @@ struct MockKernelState {
     pull_queues: HashMap<u32, std::collections::VecDeque<IsfDataBlob>>,
     held_blks: HashMap<u32, u32>,
     last_snap_size: HashMap<u32, u32>,
+    audenc_max_mem_armed: HashMap<u32, bool>,
     cache_sync_count: usize,
 }
 
@@ -2717,6 +2722,7 @@ impl MockKernelState {
             pull_queues: HashMap::new(),
             held_blks: HashMap::new(),
             last_snap_size: HashMap::new(),
+            audenc_max_mem_armed: HashMap::new(),
             cache_sync_count: 0,
         }
     }
@@ -2919,8 +2925,14 @@ impl KernelIoctlTransport for MockKernelTransport {
                 let next = match (cur, arg) {
                     (0, ISF_STATE_CMD_OPEN) => Ok(1),
                     (1, ISF_STATE_CMD_START) | (2, ISF_STATE_CMD_START) => {
-                        if (path >> 16) == ISF_UNIT_VIDEOENC || (path >> 16) == ISF_UNIT_AUDIOENC {
+                        if (path >> 16) == ISF_UNIT_VIDEOENC {
                             let _ = st.ensure_ring(path);
+                        } else if (path >> 16) == ISF_UNIT_AUDIOENC {
+                            // Mirror live `kflow_audioenc` `_ISF_AudEnc_Start()`: only allocate
+                            // ring if 28-byte `0xf008` `MAX_MEM` was armed first!
+                            if st.audenc_max_mem_armed.get(&path).copied().unwrap_or(false) {
+                                let _ = st.ensure_ring(path);
+                            }
                         }
                         Ok(2)
                     }
@@ -3010,6 +3022,20 @@ impl KernelIoctlTransport for MockKernelTransport {
         } else {
             ISF_FLOW_IOC_SET_PARAM
         };
+        if !is_get
+            && (path_id >> 16) == ISF_UNIT_AUDIOENC
+            && param_id == AUDENC_PARAM_MAX_MEM
+            && buf.len() == core::mem::size_of::<KflowAudioencMaxMem>()
+        {
+            let ch_cnt = u32::from_le_bytes(buf[0x08..0x0c].try_into().unwrap());
+            let sr = u32::from_le_bytes(buf[0x0c..0x10].try_into().unwrap());
+            let b_release = u32::from_le_bytes(buf[0x14..0x18].try_into().unwrap());
+            if b_release != 0 {
+                st.audenc_max_mem_armed.insert(path_id, false);
+            } else if ch_cnt > 0 && sr > 0 {
+                st.audenc_max_mem_armed.insert(path_id, true);
+            }
+        }
         if !is_get
             && param_id == VDOENC_PARAM_TRIG_SNAPSHOT
             && buf.len() == core::mem::size_of::<KflowVideoencTrigSnapshot>()
@@ -3743,6 +3769,52 @@ mod tests {
                 && r.param_id == ISF_PARAM_AUD_MAX_FRAME
                 && r.payload.len() == 16
                 && u32::from_le_bytes(r.payload[12..16].try_into().unwrap()) == 16_000
+        }));
+        // Verify 28-byte `0xf008` `MAX_MEM` armed on `0x012f_0000` with `[2, 7, 1, 16000, 16, 0, 0]`.
+        let aud_max_mem = recs
+            .iter()
+            .find(|r| {
+                r.path_id == 0x012f_0000
+                    && r.param_id == AUDENC_PARAM_MAX_MEM
+                    && r.payload.len() == 0x1c
+                    && u32::from_le_bytes(r.payload[0x14..0x18].try_into().unwrap()) == 0
+            })
+            .expect("28-byte audioenc 0xf008 MAX_MEM alloc recorded");
+        assert_eq!(
+            u32::from_le_bytes(aud_max_mem.payload[0x00..0x04].try_into().unwrap()),
+            HD_AUDIO_CODEC_AAC
+        );
+        assert_eq!(
+            u32::from_le_bytes(aud_max_mem.payload[0x04..0x08].try_into().unwrap()),
+            7
+        );
+        assert_eq!(
+            u32::from_le_bytes(aud_max_mem.payload[0x08..0x0c].try_into().unwrap()),
+            1
+        );
+        assert_eq!(
+            u32::from_le_bytes(aud_max_mem.payload[0x0c..0x10].try_into().unwrap()),
+            16_000
+        );
+        assert_eq!(
+            u32::from_le_bytes(aud_max_mem.payload[0x10..0x14].try_into().unwrap()),
+            16
+        );
+        // Verify 28-byte `0xf008` `b_release = 1` sent on close.
+        assert!(recs.iter().any(|r| {
+            r.path_id == 0x012f_0000
+                && r.param_id == AUDENC_PARAM_MAX_MEM
+                && r.payload.len() == 0x1c
+                && u32::from_le_bytes(r.payload[0x14..0x18].try_into().unwrap()) == 1
+        }));
+        // Verify `0x100f` OUT batch (32 B) sent `[0xf000=2, 0xf005=0, 0xf007=7, 0xff00=2]`.
+        assert!(recs.iter().any(|r| {
+            r.path_id == 0x012f_0000
+                && r.param_id == ISF_PARAM_MULTI_BATCH
+                && r.payload.len() == 32
+                && u32::from_le_bytes(r.payload[24..28].try_into().unwrap())
+                    == AUDENC_PARAM_PULL_QUEUE_MODE
+                && u32::from_le_bytes(r.payload[28..32].try_into().unwrap()) == 2
         }));
         // Verify `0xc018_490a` release echoed `"ISFD"` + raw `h_data` + `"AENC"`.
         assert!(recs.iter().any(|r| {

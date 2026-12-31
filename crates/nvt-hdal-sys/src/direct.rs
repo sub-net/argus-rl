@@ -897,12 +897,32 @@ pub struct IsfAudFps {
     pub sample_rate: u32,
 }
 
-/// 8-byte `kflow_audioenc` max-mem / codec struct (`0xf008`; `11` §8.2). `[V]`
+/// 28-byte (`0x1c`, 7 × `u32`) `kflow_audioenc` `MAX_MEM` alloc/release struct (`0xf008`; `11` §8.2). `[V]`
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct KflowAudioencMaxMem {
-    pub unit_codec: u32,
-    pub mode: u32,
+    pub codec_type: u32,
+    pub rec_format: u32,
+    pub channel_cnt: u32,
+    pub sample_rate: u32,
+    pub bit_width: u32,
+    pub b_release: u32,
+    pub max_mem_size: u32,
+}
+
+impl KflowAudioencMaxMem {
+    /// Teardown descriptor sent on `hd_audioenc_close` before `set_state(CLOSE)` (`11` §8.2). `[V]`
+    pub const fn release() -> Self {
+        Self {
+            codec_type: 0,
+            rec_format: 0,
+            channel_cnt: 0,
+            sample_rate: 0,
+            bit_width: 0,
+            b_release: 1,
+            max_mem_size: 0,
+        }
+    }
 }
 
 /// 144-byte (`0x90`) reordered `kflow_videocap` driver config (`0x8000_1015`; `11` §3.2). `[V]`
@@ -1268,7 +1288,14 @@ const _: () = {
     assert!(offset_of!(IsfAudMaxFrame, sample_per_second) == 0x0c);
     assert!(size_of::<IsfAudFrame>() == 12);
     assert!(size_of::<IsfAudFps>() == 4);
-    assert!(size_of::<KflowAudioencMaxMem>() == 8);
+    assert!(size_of::<KflowAudioencMaxMem>() == 0x1c);
+    assert!(offset_of!(KflowAudioencMaxMem, codec_type) == 0x00);
+    assert!(offset_of!(KflowAudioencMaxMem, rec_format) == 0x04);
+    assert!(offset_of!(KflowAudioencMaxMem, channel_cnt) == 0x08);
+    assert!(offset_of!(KflowAudioencMaxMem, sample_rate) == 0x0c);
+    assert!(offset_of!(KflowAudioencMaxMem, bit_width) == 0x10);
+    assert!(offset_of!(KflowAudioencMaxMem, b_release) == 0x14);
+    assert!(offset_of!(KflowAudioencMaxMem, max_mem_size) == 0x18);
     assert!(audioenc_hdata_to_blk(0x0001_0007) == 0x1201_0007);
     assert!(audioenc_blk_to_hdata(0x1201_0007) == 0x0001_0007);
     // Audio offsets inside 176-byte `IsfDataBlob` (`11` §8.3)
