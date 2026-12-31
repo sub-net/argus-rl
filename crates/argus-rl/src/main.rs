@@ -16,6 +16,7 @@ mod ir_json;
 mod metrics;
 mod net;
 mod ota;
+mod ptz_json;
 mod signal;
 mod smoke;
 
@@ -29,8 +30,8 @@ use nvt_hdal::{LibHdalBackend, MockBackend};
 
 use crate::cli::{ParseOutcome, USAGE, parse_args};
 use crate::daemon::{
-    BoundEndpoints, DaemonRuntime, MockBoardDir, run_degraded_recovery, run_live_daemon,
-    run_mock_isp_daemon,
+    BoardCapabilities, BoundEndpoints, DaemonRuntime, MockBoardDir, run_degraded_recovery,
+    run_live_daemon, run_mock_isp_daemon,
 };
 
 fn main() -> ExitCode {
@@ -110,6 +111,7 @@ fn run_dry_run_mock(args: &cli::CliArgs, shutdown: Arc<AtomicBool>) -> Result<()
     let runtime = DaemonRuntime {
         board_paths: mock_board.board_paths().clone(),
         diag_paths: mock_board.diag_paths().clone(),
+        capabilities: BoardCapabilities::mock_all(),
         fast_ir_delays: true,
         mock_ircut_pulse: Duration::from_millis(1),
         reboot_hook: Some(Arc::new(|| {
@@ -129,7 +131,14 @@ fn run_dry_run_mock(args: &cli::CliArgs, shutdown: Arc<AtomicBool>) -> Result<()
 }
 
 fn run_live(args: &cli::CliArgs, shutdown: Arc<AtomicBool>) -> Result<(), String> {
-    let runtime = DaemonRuntime::default();
+    let runtime = DaemonRuntime {
+        capabilities: if args.mock_ptz {
+            BoardCapabilities::mock_all()
+        } else {
+            BoardCapabilities::none()
+        },
+        ..DaemonRuntime::default()
+    };
     let backend = match LibHdalBackend::load(args.hdal_lib.as_deref()) {
         Ok(b) => Arc::new(b),
         Err(e) => {

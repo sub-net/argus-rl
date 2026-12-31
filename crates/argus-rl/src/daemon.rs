@@ -13,10 +13,10 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use nvt_board::{
-    BoardPaths, DEFAULT_ISP_DTB_PATH, DayNightConfig, DayNightController, DayNightStatus,
-    IR_LED_PWM_CHANNEL, IrCutController, IrLedPwm, IrMode, IrState, IspControl,
-    LiveDayNightController, MockIspControl, MotionDetector, SAR_ADC_IIO_REL, SarAdc, Watchdog,
-    detect_sensor,
+    BoardError, BoardPaths, DEFAULT_ISP_DTB_PATH, DayNightConfig, DayNightController,
+    DayNightStatus, IR_LED_PWM_CHANNEL, IrCutController, IrLedPwm, IrMode, IrState, IspControl,
+    LensMotor, LiveDayNightController, MockIspControl, MockLensMotor, MockPanTilt, MockSpotlight,
+    MotionDetector, PanTiltDriver, SAR_ADC_IIO_REL, SarAdc, SpotlightPwm, Watchdog, detect_sensor,
 };
 use nvt_hdal::sys::{
     H264_NALU_IDR, H265_NALU_IDR_N_LP, H265_NALU_IDR_W_RADL, HD_AUDIOCAP_0_CTRL,
@@ -45,9 +45,10 @@ use rtsp_server::{
 
 use crate::cli::{CliArgs, DEFAULT_PULL_TIMEOUT_MS, IrModeArg};
 use crate::diag::{DiagPaths, collect_diagnostics};
-use crate::http::{HttpHooks, HttpServerHandle, IrStatusView};
+use crate::http::{CapabilityError, HttpHooks, HttpServerHandle, IrStatusView};
 use crate::ir_json::IrUpdate;
-use crate::metrics::{DaemonMetrics, StreamCounters};
+use crate::metrics::{DaemonMetrics, HardwareCapabilities, StreamCounters};
+use crate::ptz_json::{LightStatusView, PtzCommand, PtzStatusView, ZoomCommand, ZoomStatusView};
 use crate::smoke::{default_smoke_candidates, run_smoke_binary};
 
 /// Main stream geometry & codec parameters (4K H.265 @ 25 fps -> RTSP `/main`).
@@ -95,6 +96,66 @@ const AUDIO_FRAME_STEP_US: u64 = 64_000;
 /// Injectable reboot callback (live default runs `sync()` + `libc::reboot(RB_AUTOBOOT)`).
 pub type RebootHook = Arc<dyn Fn() + Send + Sync>;
 
+/// Optional shared Pan/Tilt PTZ driver handle.
+pub type PtzHandle = Arc<Mutex<Box<dyn PanTiltDriver + Send>>>;
+
+/// Optional shared motorized optical zoom/AF lens handle.
+pub type LensHandle = Arc<Mutex<Box<dyn LensMotor + Send>>>;
+
+/// Optional shared warm-white spotlight PWM handle.
+pub type SpotlightHandle = Arc<Mutex<Box<dyn SpotlightPwm + Send>>>;
+
+/// Optional board-specific peripheral capabilities attached to the daemon.
+///
+/// Fixed cameras leave all fields `None` (zero threads, zero memory overhead;
+/// `/api/v1/{ptz,zoom,light}` return `501 Not Implemented`).
+#[derive(Clone, Default)]
+pub struct BoardCapabilities {
+    pub ptz: Option<PtzHandle>,
+    pub lens: Option<LensHandle>,
+    pub spotlight: Option<SpotlightHandle>,
+}
+
+impl BoardCapabilities {
+    pub fn none() -> Self {
+        Self::default()
+    }
+
+    /// Construct deterministic mock PTZ, zoom/AF, and spotlight handles (`--dry-run-mock` / `--mock-ptz`).
+    pub fn mock_all() -> Self {
+        Self {
+            ptz: Some(Arc::new(Mutex::new(Box::new(MockPanTilt::default())))),
+            lens: Some(Arc::new(Mutex::new(Box::new(MockLensMotor::default())))),
+            spotlight: Some(Arc::new(Mutex::new(Box::new(MockSpotlight::default())))),
+        }
+    }
+
+    pub fn summary(&self) -> HardwareCapabilities {
+        HardwareCapabilities {
+            ptz: self.ptz.is_some(),
+            zoom: self.lens.is_some(),
+            light: self.spotlight.is_some(),
+        }
+    }
+
+    /// Best-effort hardware safety teardown on graceful daemon shutdown:
+    /// turns spotlight off and stops any active PTZ movement.
+    pub fn shutdown(&self) {
+        if let Some(ref light) = self.spotlight {
+            let mut guard = light.lock().unwrap_or_else(|e| e.into_inner());
+            if let Err(err) = guard.off() {
+                eprintln!("argus-rl: spotlight shutdown warning: {err}");
+            }
+        }
+        if let Some(ref ptz) = self.ptz {
+            let mut guard = ptz.lock().unwrap_or_else(|e| e.into_inner());
+            if let Err(err) = guard.stop() {
+                eprintln!("argus-rl: ptz stop warning: {err}");
+            }
+        }
+    }
+}
+
 /// Bound socket endpoints reported once RTSP (if live) and HTTP listeners are active.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BoundEndpoints {
@@ -112,6 +173,7 @@ pub struct DaemonRuntime {
     pub board_paths: BoardPaths,
     pub diag_paths: DiagPaths,
     pub smoke_candidates: Vec<PathBuf>,
+    pub capabilities: BoardCapabilities,
     pub pull_timeout_ms: i32,
     pub ir_poll_interval: Duration,
     pub motion_poll_interval: Duration,
@@ -130,6 +192,7 @@ impl Default for DaemonRuntime {
             board_paths: BoardPaths::default(),
             diag_paths: DiagPaths::default(),
             smoke_candidates: default_smoke_candidates(),
+            capabilities: BoardCapabilities::none(),
             pull_timeout_ms: DEFAULT_PULL_TIMEOUT_MS,
             ir_poll_interval: DEFAULT_IR_POLL_INTERVAL,
             motion_poll_interval: DEFAULT_MOTION_POLL_INTERVAL,
@@ -299,11 +362,55 @@ impl<I: IspControl + Send> IrBridge<I> {
     }
 }
 
+fn map_board_cap_err(err: BoardError) -> CapabilityError {
+    match err {
+        BoardError::InvalidArgument(msg) => CapabilityError::InvalidInput(msg),
+        other => CapabilityError::Hardware(other.to_string()),
+    }
+}
+
+fn read_ptz_view(drv: &mut dyn PanTiltDriver) -> Result<PtzStatusView, CapabilityError> {
+    let caps = drv.capabilities();
+    let pos = drv.position().map_err(map_board_cap_err)?;
+    let busy = drv.is_busy().map_err(map_board_cap_err)?;
+    Ok(PtzStatusView {
+        pan: pos.pan,
+        tilt: pos.tilt,
+        busy: busy.pan || busy.tilt,
+        pan_max: caps.pan_max,
+        tilt_min: caps.tilt_min,
+        tilt_max: caps.tilt_max,
+    })
+}
+
+fn read_zoom_view(drv: &dyn LensMotor) -> Result<ZoomStatusView, CapabilityError> {
+    let zoom = drv.zoom_pos().map_err(map_board_cap_err)?;
+    let focus = drv.focus_pos().map_err(map_board_cap_err)?;
+    let zoom_busy = drv.is_zoom_busy().map_err(map_board_cap_err)?;
+    let focus_busy = drv.is_focus_busy().map_err(map_board_cap_err)?;
+    Ok(ZoomStatusView {
+        zoom,
+        focus,
+        zoom_busy,
+        focus_busy,
+    })
+}
+
+fn read_light_view(drv: &dyn SpotlightPwm) -> LightStatusView {
+    let st = drv.status();
+    LightStatusView {
+        enabled: st.enabled,
+        percent: st.percent,
+        duty_ns: st.duty_ns,
+    }
+}
+
 struct DaemonHttpHooks<B: HdalBackend, I: IspControl + Send + 'static> {
     snapshot_ctrl: VideoEncControl<B>,
     snapshot_cfg: SnapshotConfig,
     rtsp_metrics: Arc<RtspMetrics>,
     ir: Arc<IrBridge<I>>,
+    capabilities: BoardCapabilities,
     diag_paths: DiagPaths,
     smoke_candidates: Vec<PathBuf>,
     ota_mtd9_path: Option<PathBuf>,
@@ -337,6 +444,102 @@ impl<B: HdalBackend, I: IspControl + Send + 'static> HttpHooks for DaemonHttpHoo
 
     fn set_ir(&self, update: IrUpdate) -> Result<IrStatusView, String> {
         self.ir.apply_update(update)
+    }
+
+    fn has_ptz(&self) -> bool {
+        self.capabilities.ptz.is_some()
+    }
+
+    fn get_ptz(&self) -> Result<PtzStatusView, CapabilityError> {
+        let Some(ref ptz) = self.capabilities.ptz else {
+            return Err(CapabilityError::NotSupported);
+        };
+        let mut guard = ptz.lock().unwrap_or_else(|e| e.into_inner());
+        read_ptz_view(&mut **guard)
+    }
+
+    fn apply_ptz(&self, cmd: PtzCommand) -> Result<PtzStatusView, CapabilityError> {
+        let Some(ref ptz) = self.capabilities.ptz else {
+            return Err(CapabilityError::NotSupported);
+        };
+        let mut guard = ptz.lock().unwrap_or_else(|e| e.into_inner());
+        match cmd {
+            PtzCommand::Stop => guard.stop().map_err(map_board_cap_err)?,
+            PtzCommand::Home => guard.home().map_err(map_board_cap_err)?,
+            PtzCommand::Goto { pan, tilt, speed } => {
+                guard.move_to(pan, tilt, speed).map_err(map_board_cap_err)?;
+            }
+            PtzCommand::Move {
+                pan_dir,
+                tilt_dir,
+                speed,
+            } => {
+                guard
+                    .move_continuous(pan_dir, tilt_dir, speed)
+                    .map_err(map_board_cap_err)?;
+            }
+        }
+        read_ptz_view(&mut **guard)
+    }
+
+    fn has_zoom(&self) -> bool {
+        self.capabilities.lens.is_some()
+    }
+
+    fn get_zoom(&self) -> Result<ZoomStatusView, CapabilityError> {
+        let Some(ref lens) = self.capabilities.lens else {
+            return Err(CapabilityError::NotSupported);
+        };
+        let guard = lens.lock().unwrap_or_else(|e| e.into_inner());
+        read_zoom_view(&**guard)
+    }
+
+    fn apply_zoom(&self, cmd: ZoomCommand) -> Result<ZoomStatusView, CapabilityError> {
+        let Some(ref lens) = self.capabilities.lens else {
+            return Err(CapabilityError::NotSupported);
+        };
+        let guard = lens.lock().unwrap_or_else(|e| e.into_inner());
+        match cmd {
+            ZoomCommand::ZoomTo { pos } => guard.zoom_to(pos).map_err(map_board_cap_err)?,
+            ZoomCommand::ZoomStep { delta } => {
+                let _ = guard.zoom_step(delta).map_err(map_board_cap_err)?;
+            }
+            ZoomCommand::FocusTo { pos } => guard.focus_to(pos).map_err(map_board_cap_err)?,
+            ZoomCommand::FocusStep { delta } => {
+                let _ = guard.focus_step(delta).map_err(map_board_cap_err)?;
+            }
+            ZoomCommand::Autofocus => guard.trigger_autofocus().map_err(map_board_cap_err)?,
+            ZoomCommand::Stop => {
+                guard.stop_zoom().map_err(map_board_cap_err)?;
+                guard.stop_focus().map_err(map_board_cap_err)?;
+            }
+        }
+        read_zoom_view(&**guard)
+    }
+
+    fn has_light(&self) -> bool {
+        self.capabilities.spotlight.is_some()
+    }
+
+    fn get_light(&self) -> Result<LightStatusView, CapabilityError> {
+        let Some(ref light) = self.capabilities.spotlight else {
+            return Err(CapabilityError::NotSupported);
+        };
+        let guard = light.lock().unwrap_or_else(|e| e.into_inner());
+        Ok(read_light_view(&**guard))
+    }
+
+    fn set_light(&self, percent: u8) -> Result<LightStatusView, CapabilityError> {
+        let Some(ref light) = self.capabilities.spotlight else {
+            return Err(CapabilityError::NotSupported);
+        };
+        let mut guard = light.lock().unwrap_or_else(|e| e.into_inner());
+        if percent == 0 {
+            guard.off().map_err(map_board_cap_err)?;
+        } else {
+            guard.set_percent(percent).map_err(map_board_cap_err)?;
+        }
+        Ok(read_light_view(&**guard))
     }
 
     fn collect_diag(&self) -> String {
@@ -675,8 +878,9 @@ where
     R: FnOnce(BoundEndpoints),
 {
     let sensor = detect_sensor(&runtime.board_paths).map_err(|e| format!("detect_sensor: {e}"))?;
-    let metrics = Arc::new(DaemonMetrics::new(
+    let metrics = Arc::new(DaemonMetrics::new_with_capabilities(
         sensor.driver_name.clone(),
+        runtime.capabilities.summary(),
         args.ir_mode,
         args.ir_led_percent,
     ));
@@ -1116,6 +1320,7 @@ where
         snapshot_cfg: snap_cfg,
         rtsp_metrics,
         ir: Arc::clone(&ir_bridge),
+        capabilities: runtime.capabilities.clone(),
         diag_paths: runtime.diag_paths.clone(),
         smoke_candidates: runtime.smoke_candidates.clone(),
         ota_mtd9_path: args.ota_mtd9_device.clone(),
@@ -1298,14 +1503,16 @@ where
     });
 
     // -----------------------------------------------------------------------
-    // 10. Guaranteed watchdog magic-close `'V'` + IR safety shutdown (LED off + IR-cut (0, 0)),
-    //     followed by exact reverse-order RAII HDAL teardown on return.
+    // 10. Guaranteed watchdog magic-close `'V'` + IR & spotlight/PTZ safety shutdown
+    //     (spotlight off, PTZ stop, LED off + IR-cut (0, 0)), followed by exact
+    //     reverse-order RAII HDAL teardown on return.
     // -----------------------------------------------------------------------
     if let Some(mut wdt) = watchdog
         && let Err(err) = wdt.disarm()
     {
         eprintln!("argus-rl: watchdog disarm warning: {err}");
     }
+    runtime.capabilities.shutdown();
     ir_bridge.shutdown();
 
     main_res?;
@@ -2027,6 +2234,7 @@ mod e2e_tests {
             recovery_on_hdal_error: false,
             ota_mtd9_device: None,
             allow_unauthenticated_admin: false,
+            mock_ptz: false,
             dry_run_mock: true,
         };
         let runtime = DaemonRuntime {
@@ -2391,6 +2599,7 @@ mod e2e_tests {
             recovery_on_hdal_error: false,
             ota_mtd9_device: None,
             allow_unauthenticated_admin: false,
+            mock_ptz: false,
             dry_run_mock: true,
         };
         let runtime = DaemonRuntime {
@@ -2496,6 +2705,7 @@ mod e2e_tests {
             recovery_on_hdal_error: true,
             ota_mtd9_device: Some(ota_sink.clone()),
             allow_unauthenticated_admin: false,
+            mock_ptz: false,
             dry_run_mock: false,
         };
         let runtime = DaemonRuntime {
@@ -2710,6 +2920,7 @@ mod e2e_tests {
             recovery_on_hdal_error: false,
             ota_mtd9_device: None,
             allow_unauthenticated_admin: true,
+            mock_ptz: false,
             dry_run_mock: true,
         };
         let runtime = DaemonRuntime {
@@ -2873,5 +3084,264 @@ mod e2e_tests {
         assert!(tracker.on_frame());
         assert!(!tracker.stalled);
         assert!(!tracker.on_frame());
+    }
+
+    #[test]
+    fn e2e_fixed_camera_returns_501_for_ptz_zoom_light_and_advertises_false_capabilities() {
+        let board = MockBoardDir::create("e2e-fixed-caps", "nvt_sen_imx415").unwrap();
+        let mock = MockBackend::with_synthetic_dual_stream(4);
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let (ready_tx, ready_rx) = mpsc::channel();
+
+        let args = CliArgs {
+            rtsp_bind: "127.0.0.1:0".parse().unwrap(),
+            http_bind: "127.0.0.1:0".parse().unwrap(),
+            auth_user: "admin".to_owned(),
+            auth_pass: Some("testpass".to_owned()),
+            dry_run_mock: true,
+            ..CliArgs::default()
+        };
+        let runtime = DaemonRuntime {
+            board_paths: board.board_paths().clone(),
+            diag_paths: board.diag_paths().clone(),
+            capabilities: BoardCapabilities::none(),
+            pull_timeout_ms: 50,
+            ir_poll_interval: Duration::from_millis(50),
+            motion_poll_interval: Duration::from_millis(50),
+            watchdog_pet_interval: Duration::from_millis(50),
+            fast_ir_delays: true,
+            mock_ircut_pulse: Duration::from_millis(1),
+            ..DaemonRuntime::default()
+        };
+
+        let shutdown_run = Arc::clone(&shutdown);
+        let daemon_thread = std::thread::spawn(move || {
+            run_mock_isp_daemon(mock, &args, &runtime, shutdown_run, None, move |ep| {
+                let _ = ready_tx.send(ep);
+            })
+        });
+
+        let endpoints = ready_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        let auth_hdr = "Basic YWRtaW46dGVzdHBhc3M=";
+
+        let (code, _, body) = http_req(
+            endpoints.http_addr,
+            "GET /healthz HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        );
+        assert_eq!(code, 200);
+        let health = String::from_utf8(body).unwrap();
+        assert!(
+            health.contains("\"capabilities\":{\"ptz\":false,\"zoom\":false,\"light\":false}"),
+            "{health}"
+        );
+
+        for ep in ["/api/v1/ptz", "/api/v1/zoom", "/api/v1/light"] {
+            // Unauthenticated -> 401
+            let (code, _, _) = http_req(
+                endpoints.http_addr,
+                &format!("GET {ep} HTTP/1.1\r\nHost: localhost\r\n\r\n"),
+            );
+            assert_eq!(code, 401, "expected 401 for unauth GET {ep}");
+
+            // Authenticated GET -> 501
+            let (code, _, body) = http_req(
+                endpoints.http_addr,
+                &format!(
+                    "GET {ep} HTTP/1.1\r\nHost: localhost\r\nAuthorization: {auth_hdr}\r\n\r\n"
+                ),
+            );
+            assert_eq!(code, 501, "expected 501 for GET {ep}");
+            assert_eq!(
+                String::from_utf8(body).unwrap(),
+                "{\"error\":\"not supported on this hardware\"}"
+            );
+
+            // Authenticated POST -> 501
+            let (code, _, body) = http_req(
+                endpoints.http_addr,
+                &format!(
+                    "POST {ep} HTTP/1.1\r\nHost: localhost\r\nAuthorization: {auth_hdr}\r\nContent-Length: 2\r\n\r\n{{}}"
+                ),
+            );
+            assert_eq!(code, 501, "expected 501 for POST {ep}");
+            assert_eq!(
+                String::from_utf8(body).unwrap(),
+                "{\"error\":\"not supported on this hardware\"}"
+            );
+        }
+
+        shutdown.store(true, Ordering::SeqCst);
+        daemon_thread.join().unwrap().unwrap();
+    }
+
+    #[test]
+    fn e2e_ptz_zoom_and_light_endpoints_auth_control_and_shutdown_off() {
+        let board = MockBoardDir::create("e2e-ptz-caps", "nvt_sen_imx415").unwrap();
+        let mock = MockBackend::with_synthetic_dual_stream(4);
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let (ready_tx, ready_rx) = mpsc::channel();
+
+        let caps = BoardCapabilities::mock_all();
+        let spotlight_check = Arc::clone(caps.spotlight.as_ref().unwrap());
+
+        let args = CliArgs {
+            rtsp_bind: "127.0.0.1:0".parse().unwrap(),
+            http_bind: "127.0.0.1:0".parse().unwrap(),
+            auth_user: "admin".to_owned(),
+            auth_pass: Some("testpass".to_owned()),
+            mock_ptz: true,
+            dry_run_mock: true,
+            ..CliArgs::default()
+        };
+        let runtime = DaemonRuntime {
+            board_paths: board.board_paths().clone(),
+            diag_paths: board.diag_paths().clone(),
+            capabilities: caps,
+            pull_timeout_ms: 50,
+            ir_poll_interval: Duration::from_millis(50),
+            motion_poll_interval: Duration::from_millis(50),
+            watchdog_pet_interval: Duration::from_millis(50),
+            fast_ir_delays: true,
+            mock_ircut_pulse: Duration::from_millis(1),
+            ..DaemonRuntime::default()
+        };
+
+        let shutdown_run = Arc::clone(&shutdown);
+        let daemon_thread = std::thread::spawn(move || {
+            run_mock_isp_daemon(mock, &args, &runtime, shutdown_run, None, move |ep| {
+                let _ = ready_tx.send(ep);
+            })
+        });
+
+        let endpoints = ready_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        let addr = endpoints.http_addr;
+        let auth_hdr = "Basic YWRtaW46dGVzdHBhc3M=";
+
+        // /healthz advertises all 3 capabilities = true
+        let (code, _, body) = http_req(addr, "GET /healthz HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        assert_eq!(code, 200);
+        let health = String::from_utf8(body).unwrap();
+        assert!(
+            health.contains("\"capabilities\":{\"ptz\":true,\"zoom\":true,\"light\":true}"),
+            "{health}"
+        );
+
+        // PTZ: unauth -> 401, GET -> 200, goto -> 200, move -> 200, stop -> 200, home -> 200, bad -> 400
+        let (code, _, _) = http_req(addr, "POST /api/v1/ptz HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        assert_eq!(code, 401);
+
+        let (code, _, body) = http_req(
+            addr,
+            &format!(
+                "GET /api/v1/ptz HTTP/1.1\r\nHost: localhost\r\nAuthorization: {auth_hdr}\r\n\r\n"
+            ),
+        );
+        assert_eq!(code, 200);
+        let ptz_get = String::from_utf8(body).unwrap();
+        assert!(ptz_get.contains("\"supported\":true"), "{ptz_get}");
+        assert!(ptz_get.contains("\"pan_max\":3600"), "{ptz_get}");
+        assert!(ptz_get.contains("\"tilt_min\":15"), "{ptz_get}");
+        assert!(ptz_get.contains("\"tilt_max\":900"), "{ptz_get}");
+
+        let post_json = |path: &str, payload: &str| {
+            http_req(
+                addr,
+                &format!(
+                    "POST {path} HTTP/1.1\r\nHost: localhost\r\nAuthorization: {auth_hdr}\r\nContent-Length: {}\r\n\r\n{payload}",
+                    payload.len()
+                ),
+            )
+        };
+
+        let (code, _, body) = post_json(
+            "/api/v1/ptz",
+            r#"{"action":"goto","pan":1200,"tilt":300,"speed":40}"#,
+        );
+        assert_eq!(code, 200);
+        let txt = String::from_utf8(body).unwrap();
+        assert!(txt.contains("\"pan\":1200,\"tilt\":300"), "{txt}");
+
+        let (code, _, body) = post_json(
+            "/api/v1/ptz",
+            r#"{"action":"move","pan_dir":"left","tilt_dir":"up","speed":20}"#,
+        );
+        assert_eq!(code, 200);
+        assert!(String::from_utf8(body).unwrap().contains("\"busy\":true"));
+
+        let (code, _, body) = post_json("/api/v1/ptz", r#"{"action":"stop"}"#);
+        assert_eq!(code, 200);
+        assert!(String::from_utf8(body).unwrap().contains("\"busy\":false"));
+
+        let (code, _, body) = post_json("/api/v1/ptz", r#"{"action":"home"}"#);
+        assert_eq!(code, 200);
+        let txt = String::from_utf8(body).unwrap();
+        assert!(txt.contains("\"pan\":1800,\"tilt\":450"), "{txt}");
+
+        let (code, _, _) = post_json(
+            "/api/v1/ptz",
+            r#"{"action":"goto","pan":10,"tilt":10,"speed":65}"#,
+        );
+        assert_eq!(code, 400);
+
+        // Zoom/AF: GET -> 200, zoom_to -> 200, zoom_step -> 200, focus_to -> 200, autofocus -> 200, stop -> 200, bad -> 400
+        let (code, _, body) = http_req(
+            addr,
+            &format!(
+                "GET /api/v1/zoom HTTP/1.1\r\nHost: localhost\r\nAuthorization: {auth_hdr}\r\n\r\n"
+            ),
+        );
+        assert_eq!(code, 200);
+        assert!(
+            String::from_utf8(body)
+                .unwrap()
+                .contains("\"supported\":true")
+        );
+
+        let (code, _, body) = post_json("/api/v1/zoom", r#"{"action":"zoom_to","pos":400}"#);
+        assert_eq!(code, 200);
+        assert!(String::from_utf8(body).unwrap().contains("\"zoom\":400"));
+
+        let (code, _, body) = post_json("/api/v1/zoom", r#"{"action":"zoom_step","delta":50}"#);
+        assert_eq!(code, 200);
+        assert!(String::from_utf8(body).unwrap().contains("\"zoom\":450"));
+
+        let (code, _, body) = post_json("/api/v1/zoom", r#"{"action":"focus_to","pos":1000}"#);
+        assert_eq!(code, 200);
+        assert!(String::from_utf8(body).unwrap().contains("\"focus\":1000"));
+
+        let (code, _, _) = post_json("/api/v1/zoom", r#"{"action":"autofocus"}"#);
+        assert_eq!(code, 200);
+
+        let (code, _, _) = post_json("/api/v1/zoom", r#"{"action":"stop"}"#);
+        assert_eq!(code, 200);
+
+        let (code, _, _) = post_json("/api/v1/zoom", r#"{"action":"bogus"}"#);
+        assert_eq!(code, 400);
+
+        // Light: GET -> 200, POST 75 -> 200, POST 101 -> 400, leaves light ON before shutdown
+        let (code, _, body) = http_req(
+            addr,
+            &format!(
+                "GET /api/v1/light HTTP/1.1\r\nHost: localhost\r\nAuthorization: {auth_hdr}\r\n\r\n"
+            ),
+        );
+        assert_eq!(code, 200);
+        assert!(String::from_utf8(body).unwrap().contains("\"percent\":0"));
+
+        let (code, _, body) = post_json("/api/v1/light", r#"{"percent":75}"#);
+        assert_eq!(code, 200);
+        let txt = String::from_utf8(body).unwrap();
+        assert!(txt.contains("\"enabled\":true,\"percent\":75"), "{txt}");
+
+        let (code, _, _) = post_json("/api/v1/light", r#"{"percent":101}"#);
+        assert_eq!(code, 400);
+
+        // Shutdown MUST turn spotlight off!
+        assert!(spotlight_check.lock().unwrap().status().enabled);
+        shutdown.store(true, Ordering::SeqCst);
+        daemon_thread.join().unwrap().unwrap();
+        let final_light = spotlight_check.lock().unwrap().status();
+        assert!(!final_light.enabled, "spotlight must be off after shutdown");
+        assert_eq!(final_light.percent, 0);
     }
 }

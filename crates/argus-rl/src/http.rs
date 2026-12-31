@@ -29,6 +29,11 @@ use crate::ir_json::{IrUpdate, format_ir_status_json, parse_ir_update};
 use crate::metrics::{DaemonMetrics, escape_json_str};
 use crate::net::{bind_tcp_with_ipv6_fallback, configure_client_socket, poll_readable};
 use crate::ota::{OtaError, OtaOutcome, stage_ota_pak, validate_ota_content_length};
+use crate::ptz_json::{
+    LightStatusView, PtzCommand, PtzStatusView, ZoomCommand, ZoomStatusView,
+    format_light_status_json, format_ptz_status_json, format_zoom_status_json, parse_light_percent,
+    parse_ptz_command, parse_zoom_command,
+};
 
 /// `WWW-Authenticate` header value returned on `401 Unauthorized`.
 const WWW_AUTHENTICATE: &str = "Basic realm=\"argus-rl\"";
@@ -75,6 +80,14 @@ impl IrStatusView {
     }
 }
 
+/// Error returned by optional hardware capability hooks (`/api/v1/{ptz,zoom,light}`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CapabilityError {
+    NotSupported,
+    InvalidInput(String),
+    Hardware(String),
+}
+
 /// Runtime callbacks wired into the HTTP server by the daemon.
 pub trait HttpHooks: Send + Sync + 'static {
     /// Returns `true` when running in degraded recovery mode (no live HDAL pipeline).
@@ -93,6 +106,51 @@ pub trait HttpHooks: Send + Sync + 'static {
 
     /// Apply an IR mode and/or LED brightness update and return the updated state.
     fn set_ir(&self, update: IrUpdate) -> Result<IrStatusView, String>;
+
+    /// Whether a Pan/Tilt PTZ driver is attached on this camera.
+    fn has_ptz(&self) -> bool {
+        false
+    }
+
+    /// Query current PTZ position, busy state, and axis limits.
+    fn get_ptz(&self) -> Result<PtzStatusView, CapabilityError> {
+        Err(CapabilityError::NotSupported)
+    }
+
+    /// Execute a PTZ command and return updated status.
+    fn apply_ptz(&self, _cmd: PtzCommand) -> Result<PtzStatusView, CapabilityError> {
+        Err(CapabilityError::NotSupported)
+    }
+
+    /// Whether a motorized optical zoom/AF lens driver is attached on this camera.
+    fn has_zoom(&self) -> bool {
+        false
+    }
+
+    /// Query current zoom/focus positions and busy flags.
+    fn get_zoom(&self) -> Result<ZoomStatusView, CapabilityError> {
+        Err(CapabilityError::NotSupported)
+    }
+
+    /// Execute a zoom/focus/AF command and return updated status.
+    fn apply_zoom(&self, _cmd: ZoomCommand) -> Result<ZoomStatusView, CapabilityError> {
+        Err(CapabilityError::NotSupported)
+    }
+
+    /// Whether a warm-white spotlight PWM driver is attached on this camera.
+    fn has_light(&self) -> bool {
+        false
+    }
+
+    /// Query current spotlight brightness and duty cycle.
+    fn get_light(&self) -> Result<LightStatusView, CapabilityError> {
+        Err(CapabilityError::NotSupported)
+    }
+
+    /// Set spotlight brightness (`0..=100`) and return updated status.
+    fn set_light(&self, _percent: u8) -> Result<LightStatusView, CapabilityError> {
+        Err(CapabilityError::NotSupported)
+    }
 
     /// Collect a bounded `text/plain` device diagnostics bundle.
     fn collect_diag(&self) -> String;
@@ -775,6 +833,180 @@ fn dispatch_request<H: HttpHooks>(
                 }
             }
         }
+        "/api/v1/ptz" => {
+            if head.method != "GET" && head.method != "POST" {
+                let _ = write_method_not_allowed(stream);
+                return false;
+            }
+            if head.method == "GET" {
+                if !check_auth(&head, state.auth.as_ref()) {
+                    let _ = write_unauthorized(stream);
+                    return false;
+                }
+                match state.hooks.get_ptz() {
+                    Ok(st) => {
+                        let body = format_ptz_status_json(st);
+                        let _ = write_response(
+                            stream,
+                            200,
+                            "OK",
+                            "application/json",
+                            None,
+                            body.as_bytes(),
+                        );
+                    }
+                    Err(err) => write_capability_error(stream, err),
+                }
+            } else {
+                if !check_admin_auth(stream, &head, state) {
+                    return false;
+                }
+                if !state.hooks.has_ptz() {
+                    write_capability_error(stream, CapabilityError::NotSupported);
+                    return false;
+                }
+                let Some(body) = read_json_body_or_respond(stream, &head) else {
+                    return false;
+                };
+                let cmd = match parse_ptz_command(&body) {
+                    Ok(c) => c,
+                    Err(msg) => {
+                        let _ = write_json_error(stream, 400, "Bad Request", msg);
+                        return false;
+                    }
+                };
+                match state.hooks.apply_ptz(cmd) {
+                    Ok(st) => {
+                        let body = format_ptz_status_json(st);
+                        let _ = write_response(
+                            stream,
+                            200,
+                            "OK",
+                            "application/json",
+                            None,
+                            body.as_bytes(),
+                        );
+                    }
+                    Err(err) => write_capability_error(stream, err),
+                }
+            }
+        }
+        "/api/v1/zoom" => {
+            if head.method != "GET" && head.method != "POST" {
+                let _ = write_method_not_allowed(stream);
+                return false;
+            }
+            if head.method == "GET" {
+                if !check_auth(&head, state.auth.as_ref()) {
+                    let _ = write_unauthorized(stream);
+                    return false;
+                }
+                match state.hooks.get_zoom() {
+                    Ok(st) => {
+                        let body = format_zoom_status_json(st);
+                        let _ = write_response(
+                            stream,
+                            200,
+                            "OK",
+                            "application/json",
+                            None,
+                            body.as_bytes(),
+                        );
+                    }
+                    Err(err) => write_capability_error(stream, err),
+                }
+            } else {
+                if !check_admin_auth(stream, &head, state) {
+                    return false;
+                }
+                if !state.hooks.has_zoom() {
+                    write_capability_error(stream, CapabilityError::NotSupported);
+                    return false;
+                }
+                let Some(body) = read_json_body_or_respond(stream, &head) else {
+                    return false;
+                };
+                let cmd = match parse_zoom_command(&body) {
+                    Ok(c) => c,
+                    Err(msg) => {
+                        let _ = write_json_error(stream, 400, "Bad Request", msg);
+                        return false;
+                    }
+                };
+                match state.hooks.apply_zoom(cmd) {
+                    Ok(st) => {
+                        let body = format_zoom_status_json(st);
+                        let _ = write_response(
+                            stream,
+                            200,
+                            "OK",
+                            "application/json",
+                            None,
+                            body.as_bytes(),
+                        );
+                    }
+                    Err(err) => write_capability_error(stream, err),
+                }
+            }
+        }
+        "/api/v1/light" => {
+            if head.method != "GET" && head.method != "POST" {
+                let _ = write_method_not_allowed(stream);
+                return false;
+            }
+            if head.method == "GET" {
+                if !check_auth(&head, state.auth.as_ref()) {
+                    let _ = write_unauthorized(stream);
+                    return false;
+                }
+                match state.hooks.get_light() {
+                    Ok(st) => {
+                        let body = format_light_status_json(st);
+                        let _ = write_response(
+                            stream,
+                            200,
+                            "OK",
+                            "application/json",
+                            None,
+                            body.as_bytes(),
+                        );
+                    }
+                    Err(err) => write_capability_error(stream, err),
+                }
+            } else {
+                if !check_admin_auth(stream, &head, state) {
+                    return false;
+                }
+                if !state.hooks.has_light() {
+                    write_capability_error(stream, CapabilityError::NotSupported);
+                    return false;
+                }
+                let Some(body) = read_json_body_or_respond(stream, &head) else {
+                    return false;
+                };
+                let pct = match parse_light_percent(&body) {
+                    Ok(p) => p,
+                    Err(msg) => {
+                        let _ = write_json_error(stream, 400, "Bad Request", msg);
+                        return false;
+                    }
+                };
+                match state.hooks.set_light(pct) {
+                    Ok(st) => {
+                        let body = format_light_status_json(st);
+                        let _ = write_response(
+                            stream,
+                            200,
+                            "OK",
+                            "application/json",
+                            None,
+                            body.as_bytes(),
+                        );
+                    }
+                    Err(err) => write_capability_error(stream, err),
+                }
+            }
+        }
         "/api/v1/diag" => {
             if head.method != "GET" {
                 let _ = write_method_not_allowed(stream);
@@ -961,6 +1193,40 @@ pub fn parse_snapshot_quality(query: Option<&str>) -> Result<u32, &'static str> 
         }
     }
     Ok(found.unwrap_or(DEFAULT_SNAPSHOT_QUALITY))
+}
+
+fn read_json_body_or_respond(stream: &mut TcpStream, head: &ParsedHead) -> Option<Vec<u8>> {
+    match read_small_body(stream, head) {
+        Ok(b) => Some(b),
+        Err(ParseError::PayloadTooLarge) => {
+            let _ = write_json_error(stream, 413, "Payload Too Large", "request body too large");
+            None
+        }
+        Err(ParseError::BadRequest(msg)) => {
+            let _ = write_json_error(stream, 400, "Bad Request", msg);
+            None
+        }
+        Err(_) => None,
+    }
+}
+
+fn write_capability_error(stream: &mut TcpStream, err: CapabilityError) {
+    match err {
+        CapabilityError::NotSupported => {
+            let _ = write_json_error(
+                stream,
+                501,
+                "Not Implemented",
+                "not supported on this hardware",
+            );
+        }
+        CapabilityError::InvalidInput(msg) => {
+            let _ = write_json_error(stream, 400, "Bad Request", &msg);
+        }
+        CapabilityError::Hardware(msg) => {
+            let _ = write_json_error(stream, 503, "Service Unavailable", &msg);
+        }
+    }
 }
 
 fn write_ota_error(stream: &mut TcpStream, err: OtaError) {
@@ -1398,13 +1664,16 @@ mod tests {
             );
         }
 
-        // All 5 admin/mutating endpoints MUST fail closed with 403 Forbidden.
+        // All 8 admin/mutating endpoints MUST fail closed with 403 Forbidden.
         let admin_reqs = [
             "GET /api/v1/diag HTTP/1.1\r\nHost: localhost\r\n\r\n",
             "POST /api/v1/smoke HTTP/1.1\r\nHost: localhost\r\n\r\n",
             "POST /api/v1/ota/pak HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2048\r\n\r\n",
             "POST /api/v1/reboot HTTP/1.1\r\nHost: localhost\r\n\r\n",
             "POST /api/v1/ir HTTP/1.1\r\nHost: localhost\r\nContent-Length: 16\r\n\r\n{\"mode\":\"night\"}",
+            "POST /api/v1/ptz HTTP/1.1\r\nHost: localhost\r\nContent-Length: 17\r\n\r\n{\"action\":\"stop\"}",
+            "POST /api/v1/zoom HTTP/1.1\r\nHost: localhost\r\nContent-Length: 17\r\n\r\n{\"action\":\"stop\"}",
+            "POST /api/v1/light HTTP/1.1\r\nHost: localhost\r\nContent-Length: 14\r\n\r\n{\"percent\":50}",
         ];
         for req in admin_reqs {
             let (code, _, body) = http_raw(addr, req);

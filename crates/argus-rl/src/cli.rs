@@ -87,6 +87,8 @@ pub struct CliArgs {
     pub ota_mtd9_device: Option<PathBuf>,
     /// Explicitly allow mutating/admin HTTP endpoints when Basic auth is disabled.
     pub allow_unauthenticated_admin: bool,
+    /// Enable mock PTZ, optical zoom/AF, and spotlight endpoints for host/dev testing.
+    pub mock_ptz: bool,
     /// Run full daemon with `nvt-hdal`'s `MockBackend` and a temporary board sysfs directory.
     pub dry_run_mock: bool,
 }
@@ -111,6 +113,7 @@ impl Default for CliArgs {
             recovery_on_hdal_error: false,
             ota_mtd9_device: None,
             allow_unauthenticated_admin: false,
+            mock_ptz: false,
             dry_run_mock: false,
         }
     }
@@ -144,6 +147,7 @@ Options:
   --recovery-on-hdal-error Keep HTTP running in degraded recovery mode if HDAL init fails
   --ota-mtd9-device <PATH> Enable POST /api/v1/ota/pak staging to MTD device (e.g. /dev/mtd9)
   --allow-unauthenticated-admin Allow admin/mutating HTTP endpoints when auth is unset
+  --mock-ptz               Enable mock PTZ, zoom/AF, and spotlight controllers
   --dry-run-mock           Run full daemon with MockBackend + temporary board sysfs
   -h, --help               Print this help message
   -V, --version            Print version information";
@@ -210,6 +214,10 @@ where
         }
         if s == "--allow-unauthenticated-admin" {
             args.allow_unauthenticated_admin = true;
+            continue;
+        }
+        if s == "--mock-ptz" {
+            args.mock_ptz = true;
             continue;
         }
         if s == "--dry-run-mock" {
@@ -381,6 +389,7 @@ mod tests {
                 "--recovery-on-hdal-error",
                 "--ota-mtd9-device=/dev/mtd9",
                 "--allow-unauthenticated-admin",
+                "--mock-ptz",
             ],
             Some("env-user".to_owned()),
             Some("env-pass".to_owned()),
@@ -403,6 +412,7 @@ mod tests {
                 recovery_on_hdal_error: true,
                 ota_mtd9_device: Some(PathBuf::from("/dev/mtd9")),
                 allow_unauthenticated_admin: true,
+                mock_ptz: true,
                 dry_run_mock: false,
             })
         );

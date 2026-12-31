@@ -42,12 +42,21 @@ impl StreamCounters {
     }
 }
 
+/// Optional hardware capabilities advertised in `/healthz` for auto-discovery.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct HardwareCapabilities {
+    pub ptz: bool,
+    pub zoom: bool,
+    pub light: bool,
+}
+
 /// Shared daemon state read by HTTP `/healthz`, `/metrics`, `/api/v1/ir`, and `/api/v1/motion`.
 #[derive(Debug)]
 pub struct DaemonMetrics {
     start_time: Instant,
     sensor_name: String,
     degraded_error: Option<String>,
+    capabilities: HardwareCapabilities,
     pub main: StreamCounters,
     pub sub: StreamCounters,
     pub audio_frames: AtomicU64,
@@ -66,8 +75,30 @@ pub struct DaemonMetrics {
 }
 
 impl DaemonMetrics {
+    #[cfg(test)]
     pub fn new(sensor_name: String, initial_mode: IrModeArg, initial_led_percent: u8) -> Self {
-        Self::with_status(sensor_name, None, initial_mode, initial_led_percent)
+        Self::with_status(
+            sensor_name,
+            None,
+            HardwareCapabilities::default(),
+            initial_mode,
+            initial_led_percent,
+        )
+    }
+
+    pub fn new_with_capabilities(
+        sensor_name: String,
+        capabilities: HardwareCapabilities,
+        initial_mode: IrModeArg,
+        initial_led_percent: u8,
+    ) -> Self {
+        Self::with_status(
+            sensor_name,
+            None,
+            capabilities,
+            initial_mode,
+            initial_led_percent,
+        )
     }
 
     pub fn new_degraded(
@@ -79,6 +110,7 @@ impl DaemonMetrics {
         Self::with_status(
             sensor_name,
             Some(hdal_error),
+            HardwareCapabilities::default(),
             initial_mode,
             initial_led_percent,
         )
@@ -87,6 +119,7 @@ impl DaemonMetrics {
     fn with_status(
         sensor_name: String,
         degraded_error: Option<String>,
+        capabilities: HardwareCapabilities,
         initial_mode: IrModeArg,
         initial_led_percent: u8,
     ) -> Self {
@@ -94,6 +127,7 @@ impl DaemonMetrics {
             start_time: Instant::now(),
             sensor_name,
             degraded_error,
+            capabilities,
             main: StreamCounters::default(),
             sub: StreamCounters::default(),
             audio_frames: AtomicU64::new(0),
@@ -191,13 +225,14 @@ impl DaemonMetrics {
 
     /// Render `GET /healthz` JSON body.
     pub fn format_healthz_json(&self, rtsp_clients: u64) -> String {
-        let mut out = String::with_capacity(320);
+        let mut out = String::with_capacity(384);
         let sensor = escape_json_str(&self.sensor_name);
+        let caps = self.capabilities;
         if let Some(ref err) = self.degraded_error {
             let escaped_err = escape_json_str(err);
             let _ = write!(
                 out,
-                "{{\"status\":\"degraded\",\"hdal_error\":\"{escaped_err}\",\"sensor\":\"{sensor}\",\"uptime_s\":{},\"main_frames\":{},\"sub_frames\":{},\"ir_mode\":\"{}\",\"ir_state\":\"{}\",\"motion_active\":{},\"rtsp_clients\":{}}}",
+                "{{\"status\":\"degraded\",\"hdal_error\":\"{escaped_err}\",\"sensor\":\"{sensor}\",\"uptime_s\":{},\"main_frames\":{},\"sub_frames\":{},\"ir_mode\":\"{}\",\"ir_state\":\"{}\",\"motion_active\":{},\"rtsp_clients\":{},\"capabilities\":{{\"ptz\":{},\"zoom\":{},\"light\":{}}}}}",
                 self.uptime_secs(),
                 self.main.frames.load(Ordering::Relaxed),
                 self.sub.frames.load(Ordering::Relaxed),
@@ -205,6 +240,9 @@ impl DaemonMetrics {
                 self.ir_state_str(),
                 self.motion_active(),
                 rtsp_clients,
+                caps.ptz,
+                caps.zoom,
+                caps.light,
             );
         } else {
             let main_stalled = self.main.is_stalled();
@@ -218,7 +256,7 @@ impl DaemonMetrics {
             if let Some(stalled) = stall_label {
                 let _ = write!(
                     out,
-                    "{{\"status\":\"degraded\",\"stalled_streams\":\"{stalled}\",\"sensor\":\"{sensor}\",\"uptime_s\":{},\"main_frames\":{},\"sub_frames\":{},\"ir_mode\":\"{}\",\"ir_state\":\"{}\",\"motion_active\":{},\"rtsp_clients\":{}}}",
+                    "{{\"status\":\"degraded\",\"stalled_streams\":\"{stalled}\",\"sensor\":\"{sensor}\",\"uptime_s\":{},\"main_frames\":{},\"sub_frames\":{},\"ir_mode\":\"{}\",\"ir_state\":\"{}\",\"motion_active\":{},\"rtsp_clients\":{},\"capabilities\":{{\"ptz\":{},\"zoom\":{},\"light\":{}}}}}",
                     self.uptime_secs(),
                     self.main.frames.load(Ordering::Relaxed),
                     self.sub.frames.load(Ordering::Relaxed),
@@ -226,11 +264,14 @@ impl DaemonMetrics {
                     self.ir_state_str(),
                     self.motion_active(),
                     rtsp_clients,
+                    caps.ptz,
+                    caps.zoom,
+                    caps.light,
                 );
             } else {
                 let _ = write!(
                     out,
-                    "{{\"status\":\"ok\",\"sensor\":\"{sensor}\",\"uptime_s\":{},\"main_frames\":{},\"sub_frames\":{},\"ir_mode\":\"{}\",\"ir_state\":\"{}\",\"motion_active\":{},\"rtsp_clients\":{}}}",
+                    "{{\"status\":\"ok\",\"sensor\":\"{sensor}\",\"uptime_s\":{},\"main_frames\":{},\"sub_frames\":{},\"ir_mode\":\"{}\",\"ir_state\":\"{}\",\"motion_active\":{},\"rtsp_clients\":{},\"capabilities\":{{\"ptz\":{},\"zoom\":{},\"light\":{}}}}}",
                     self.uptime_secs(),
                     self.main.frames.load(Ordering::Relaxed),
                     self.sub.frames.load(Ordering::Relaxed),
@@ -238,6 +279,9 @@ impl DaemonMetrics {
                     self.ir_state_str(),
                     self.motion_active(),
                     rtsp_clients,
+                    caps.ptz,
+                    caps.zoom,
+                    caps.light,
                 );
             }
         }
