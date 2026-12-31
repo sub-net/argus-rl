@@ -74,6 +74,8 @@ pub struct RtpPacketizer {
     rtp_channel: u8,
     max_rtp_payload: usize,
     payload_type: u8,
+    packets_sent: u32,
+    octets_sent: u32,
 }
 
 impl RtpPacketizer {
@@ -86,6 +88,8 @@ impl RtpPacketizer {
             rtp_channel,
             max_rtp_payload: clamped_mtu - RTP_HEADER_LEN,
             payload_type: RTP_PAYLOAD_TYPE,
+            packets_sent: 0,
+            octets_sent: 0,
         }
     }
 
@@ -97,6 +101,18 @@ impl RtpPacketizer {
     #[inline]
     pub const fn ssrc(&self) -> u32 {
         self.ssrc
+    }
+
+    /// Total RTP packets emitted by this packetizer (RFC 3550 §6.4.1 sender's packet count).
+    #[inline]
+    pub const fn packets_sent(&self) -> u32 {
+        self.packets_sent
+    }
+
+    /// Total RTP payload octets emitted (excluding RTP headers; RFC 3550 §6.4.1).
+    #[inline]
+    pub const fn octets_sent(&self) -> u32 {
+        self.octets_sent
     }
 
     #[inline]
@@ -130,6 +146,8 @@ impl RtpPacketizer {
             self.write_prefix(scratch, rtp_len, is_last_nal_in_au, rtp_timestamp);
             scratch.extend_from_slice(nal);
             emit(scratch.as_slice())?;
+            self.packets_sent = self.packets_sent.wrapping_add(1);
+            self.octets_sent = self.octets_sent.wrapping_add(nal.len() as u32);
             return Ok(1);
         }
 
@@ -154,7 +172,8 @@ impl RtpPacketizer {
                     let fu_hdr = (if is_first { 0x80 } else { 0 })
                         | (if is_last { 0x40 } else { 0 })
                         | nal_type;
-                    let rtp_len = RTP_HEADER_LEN + 3 + chunk.len();
+                    let payload_len = 3 + chunk.len();
+                    let rtp_len = RTP_HEADER_LEN + payload_len;
                     self.write_prefix(
                         scratch,
                         rtp_len,
@@ -166,6 +185,8 @@ impl RtpPacketizer {
                     scratch.push(fu_hdr);
                     scratch.extend_from_slice(chunk);
                     emit(scratch.as_slice())?;
+                    self.packets_sent = self.packets_sent.wrapping_add(1);
+                    self.octets_sent = self.octets_sent.wrapping_add(payload_len as u32);
                 }
                 Ok(total_frags)
             }
@@ -184,7 +205,8 @@ impl RtpPacketizer {
                     let fu_hdr = (if is_first { 0x80 } else { 0 })
                         | (if is_last { 0x40 } else { 0 })
                         | nal_type;
-                    let rtp_len = RTP_HEADER_LEN + 2 + chunk.len();
+                    let payload_len = 2 + chunk.len();
+                    let rtp_len = RTP_HEADER_LEN + payload_len;
                     self.write_prefix(
                         scratch,
                         rtp_len,
@@ -195,6 +217,8 @@ impl RtpPacketizer {
                     scratch.push(fu_hdr);
                     scratch.extend_from_slice(chunk);
                     emit(scratch.as_slice())?;
+                    self.packets_sent = self.packets_sent.wrapping_add(1);
+                    self.octets_sent = self.octets_sent.wrapping_add(payload_len as u32);
                 }
                 Ok(total_frags)
             }
@@ -231,6 +255,8 @@ pub struct AacRtpPacketizer {
     rtp_channel: u8,
     max_au_payload: usize,
     payload_type: u8,
+    packets_sent: u32,
+    octets_sent: u32,
 }
 
 impl AacRtpPacketizer {
@@ -246,6 +272,8 @@ impl AacRtpPacketizer {
             rtp_channel,
             max_au_payload,
             payload_type: RTP_AUDIO_PAYLOAD_TYPE,
+            packets_sent: 0,
+            octets_sent: 0,
         }
     }
 
@@ -257,6 +285,18 @@ impl AacRtpPacketizer {
     #[inline]
     pub const fn ssrc(&self) -> u32 {
         self.ssrc
+    }
+
+    /// Total AAC RTP packets emitted by this packetizer (RFC 3550 §6.4.1).
+    #[inline]
+    pub const fn packets_sent(&self) -> u32 {
+        self.packets_sent
+    }
+
+    /// Total AAC RTP payload octets emitted (including RFC 3640 AU headers, excluding RTP header).
+    #[inline]
+    pub const fn octets_sent(&self) -> u32 {
+        self.octets_sent
     }
 
     #[inline]
@@ -283,7 +323,8 @@ impl AacRtpPacketizer {
             return Ok(0);
         }
 
-        let rtp_len = RTP_HEADER_LEN + RFC3640_SINGLE_AU_HEADER_LEN + raw_au.len();
+        let payload_len = RFC3640_SINGLE_AU_HEADER_LEN + raw_au.len();
+        let rtp_len = RTP_HEADER_LEN + payload_len;
         write_interleaved_rtp_prefix(
             scratch,
             self.rtp_channel,
@@ -304,6 +345,8 @@ impl AacRtpPacketizer {
         scratch.extend_from_slice(raw_au);
 
         emit(scratch.as_slice())?;
+        self.packets_sent = self.packets_sent.wrapping_add(1);
+        self.octets_sent = self.octets_sent.wrapping_add(payload_len as u32);
         Ok(1)
     }
 }

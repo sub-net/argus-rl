@@ -13,10 +13,12 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use nvt_board::{
-    BoardError, BoardPaths, DEFAULT_ISP_DTB_PATH, DayNightConfig, DayNightController,
-    DayNightStatus, IR_LED_PWM_CHANNEL, IrCutController, IrLedPwm, IrMode, IrState, IspControl,
-    LensMotor, LiveDayNightController, MockIspControl, MockLensMotor, MockPanTilt, MockSpotlight,
-    MotionDetector, PanTiltDriver, SAR_ADC_IIO_REL, SarAdc, SpotlightPwm, Watchdog, detect_sensor,
+    AntiFlicker, BoardError, BoardPaths, DEFAULT_ISP_DTB_PATH, DEFAULT_RESET_HOLD_DURATION,
+    DayNightConfig, DayNightController, DayNightStatus, IR_LED_PWM_CHANNEL, ImageSettings,
+    IrCutController, IrLedPwm, IrMode, IrState, IspControl, LensMotor, LiveDayNightController,
+    MockIspControl, MockLensMotor, MockPanTilt, MockSpotlight, MotionConfig, MotionDetector,
+    PanTiltDriver, RESET_BUTTON_GPIO, ResetButton, ResetButtonEvent, SAR_ADC_IIO_REL, SarAdc,
+    SpotlightPwm, THERMAL_ZONE0_TEMP_REL, Watchdog, detect_sensor, try_read_soc_temp_celsius,
 };
 use nvt_hdal::sys::{
     H264_NALU_IDR, H265_NALU_IDR_N_LP, H265_NALU_IDR_W_RADL, HD_AUDIOCAP_0_CTRL,
@@ -34,22 +36,32 @@ use nvt_hdal::sys::{
     HdVideoprocFuncConfigCtrl, HdVideoprocOut, hd_video_frc_ratio,
 };
 use nvt_hdal::{
-    AudioCap, AudioEnc, AudioPreset, DEFAULT_SNAPSHOT_QUALITY, HdalBackend, HdalContext, MemPools,
-    SnapshotConfig, StartedAudioEnc, StartedVideoEnc, VideoCap, VideoEnc, VideoEncControl,
-    VideoProc, dual_stream_pools_for_sensor,
+    AudioCap, AudioEnc, AudioPreset, DEFAULT_SNAPSHOT_QUALITY, HdalBackend, HdalContext,
+    LiveRateControl, MemPools, PrivacyMaskController, PrivacyMaskRect, SnapshotConfig,
+    StartedAudioEnc, StartedVideoEnc, VideoCap, VideoEnc, VideoEncControl, VideoProc,
+    VideoProcControl, dual_stream_pools_for_sensor,
 };
 use rtsp_server::{
     AudioCodec, AudioTrackHandle, BasicAuth, Codec, DEFAULT_CLIENT_QUEUE_CAPACITY,
     DEFAULT_MAX_CLIENTS, DEFAULT_MTU, RtspConfig, RtspMetrics, RtspServer, TrackHandle,
 };
 
+use crate::api_json::{
+    AuthUpdate, ImageUpdate, MaskRegionView, MaskSetRequest, MotionConfigUpdate, MotionConfigView,
+    RcModeArg, VideoConfigView, VideoStreamTarget, VideoStreamView, VideoUpdate,
+};
 use crate::cli::{CliArgs, DEFAULT_PULL_TIMEOUT_MS, IrModeArg};
 use crate::diag::{DiagPaths, collect_diagnostics};
 use crate::http::{CapabilityError, HttpHooks, HttpServerHandle, IrStatusView};
 use crate::ir_json::IrUpdate;
 use crate::metrics::{DaemonMetrics, HardwareCapabilities, StreamCounters};
+use crate::persist::{
+    DEFAULT_AUTH_ENV_PATH, DEFAULT_CONF_PATH, MAX_PRIVACY_MASKS, PersistedConfig, PersistedMask,
+    factory_reset_wipe, write_auth_env_atomic,
+};
 use crate::ptz_json::{LightStatusView, PtzCommand, PtzStatusView, ZoomCommand, ZoomStatusView};
 use crate::smoke::{default_smoke_candidates, run_smoke_binary};
+use crate::sntp::{SntpWake, run_sntp_loop};
 
 /// Main stream geometry & codec parameters (4K H.265 @ 25 fps -> RTSP `/main`).
 pub const MAIN_WIDTH: u32 = 3840;
@@ -172,6 +184,8 @@ pub struct BoundEndpoints {
 pub struct DaemonRuntime {
     pub board_paths: BoardPaths,
     pub diag_paths: DiagPaths,
+    pub conf_path: PathBuf,
+    pub auth_env_path: PathBuf,
     pub smoke_candidates: Vec<PathBuf>,
     pub capabilities: BoardCapabilities,
     pub pull_timeout_ms: i32,
@@ -179,6 +193,7 @@ pub struct DaemonRuntime {
     pub motion_poll_interval: Duration,
     pub watchdog_pet_interval: Duration,
     pub stream_stall_duration: Duration,
+    pub reset_hold_duration: Duration,
     pub fast_ir_delays: bool,
     pub mock_ircut_pulse: Duration,
     pub reboot_hook: Option<RebootHook>,
@@ -191,6 +206,8 @@ impl Default for DaemonRuntime {
         Self {
             board_paths: BoardPaths::default(),
             diag_paths: DiagPaths::default(),
+            conf_path: PathBuf::from(DEFAULT_CONF_PATH),
+            auth_env_path: PathBuf::from(DEFAULT_AUTH_ENV_PATH),
             smoke_candidates: default_smoke_candidates(),
             capabilities: BoardCapabilities::none(),
             pull_timeout_ms: DEFAULT_PULL_TIMEOUT_MS,
@@ -198,6 +215,7 @@ impl Default for DaemonRuntime {
             motion_poll_interval: DEFAULT_MOTION_POLL_INTERVAL,
             watchdog_pet_interval: DEFAULT_WATCHDOG_PET_INTERVAL,
             stream_stall_duration: DEFAULT_STREAM_STALL_DURATION,
+            reset_hold_duration: DEFAULT_RESET_HOLD_DURATION,
             fast_ir_delays: false,
             mock_ircut_pulse: Duration::from_millis(1),
             reboot_hook: None,
@@ -326,17 +344,23 @@ impl<I: IspControl + Send> IrBridge<I> {
         }
     }
 
-    fn poll_motion_once(&self, motion: &mut MotionDetector) {
+    fn poll_motion_with(&self, motion: &MotionBridge) {
         let guard = self.ctrl.lock().unwrap_or_else(|e| e.into_inner());
-        match motion.poll(guard.isp()) {
-            Ok(st) => {
-                self.metrics
-                    .update_motion(st.active, st.score, st.active_blocks, st.total_blocks);
-            }
-            Err(err) => {
-                eprintln!("argus-rl: motion poll warning: {err}");
-            }
-        }
+        motion.poll_with(guard.isp(), &self.metrics);
+    }
+
+    fn get_image_settings(&self) -> Result<ImageSettings, String> {
+        let guard = self.ctrl.lock().unwrap_or_else(|e| e.into_inner());
+        guard.isp().get_image_settings(0).map_err(|e| e.to_string())
+    }
+
+    fn apply_image_settings(&self, settings: &ImageSettings) -> Result<ImageSettings, String> {
+        let guard = self.ctrl.lock().unwrap_or_else(|e| e.into_inner());
+        guard
+            .isp()
+            .apply_image_settings(0, settings)
+            .map_err(|e| e.to_string())?;
+        Ok(*settings)
     }
 
     fn shutdown(&self) {
@@ -405,11 +429,181 @@ fn read_light_view(drv: &dyn SpotlightPwm) -> LightStatusView {
     }
 }
 
+/// Shared live motion-detector handle updated by `POST /api/v1/motion/config` and polled at 4 Hz.
+struct MotionBridge {
+    config: Mutex<MotionConfig>,
+    detector: Mutex<MotionDetector>,
+}
+
+impl MotionBridge {
+    fn new(config: MotionConfig) -> Self {
+        let detector =
+            MotionDetector::new(config.clone()).unwrap_or_else(|_| MotionDetector::with_defaults());
+        Self {
+            config: Mutex::new(config),
+            detector: Mutex::new(detector),
+        }
+    }
+
+    fn view(&self) -> MotionConfigView {
+        let cfg = self.config.lock().unwrap_or_else(|e| e.into_inner());
+        MotionConfigView {
+            block_threshold: cfg.block_threshold,
+            min_active_blocks: cfg.min_active_blocks,
+            cooldown_ms: cfg.cooldown.as_millis().min(u128::from(u64::MAX)) as u64,
+        }
+    }
+
+    fn apply_update(&self, update: MotionConfigUpdate) -> Result<MotionConfigView, String> {
+        let mut cfg = self.config.lock().unwrap_or_else(|e| e.into_inner());
+        let mut next = cfg.clone();
+        if let Some(bt) = update.block_threshold {
+            next.block_threshold = bt;
+        }
+        if let Some(min_b) = update.min_active_blocks {
+            next.min_active_blocks = min_b;
+        }
+        if let Some(cd) = update.cooldown_ms {
+            next.cooldown = Duration::from_millis(cd);
+        }
+        let next_detector = MotionDetector::new(next.clone()).map_err(|e| e.to_string())?;
+        *self.detector.lock().unwrap_or_else(|e| e.into_inner()) = next_detector;
+        *cfg = next;
+        Ok(MotionConfigView {
+            block_threshold: cfg.block_threshold,
+            min_active_blocks: cfg.min_active_blocks,
+            cooldown_ms: cfg.cooldown.as_millis().min(u128::from(u64::MAX)) as u64,
+        })
+    }
+
+    fn poll_with<I: IspControl>(&self, isp: &I, metrics: &DaemonMetrics) {
+        let mut det = self.detector.lock().unwrap_or_else(|e| e.into_inner());
+        match det.poll(isp) {
+            Ok(st) => {
+                metrics.update_motion(st.active, st.score, st.active_blocks, st.total_blocks);
+            }
+            Err(err) => {
+                eprintln!("argus-rl: motion poll warning: {err}");
+            }
+        }
+    }
+}
+
+fn build_live_rc(rc_mode: RcModeArg, bitrate_bps: u32, fps: u32) -> LiveRateControl {
+    match rc_mode {
+        RcModeArg::Cbr => LiveRateControl::cbr(bitrate_bps, fps),
+        RcModeArg::Vbr => LiveRateControl::vbr(bitrate_bps, fps, 80),
+        RcModeArg::FixQp => LiveRateControl::fix_qp(fps, 26, 28),
+    }
+}
+
+fn mask_attr_to_view(region: u32, attr: nvt_hdal::sys::HdOsgMaskAttr) -> MaskRegionView {
+    let tl = attr.position[0];
+    let br = attr.position[2];
+    let width = (br.x - tl.x).max(0) as u32;
+    let height = (br.y - tl.y).max(0) as u32;
+    MaskRegionView {
+        region,
+        x: tl.x,
+        y: tl.y,
+        width,
+        height,
+        color_rgb: attr.color & 0x00ff_ffff,
+        alpha: attr.alpha.min(255),
+    }
+}
+
+fn apply_persisted_image(base: &mut ImageSettings, cfg: &PersistedConfig) -> bool {
+    let mut changed = false;
+    if let Some(v) = cfg.image_brightness {
+        base.brightness = v;
+        changed = true;
+    }
+    if let Some(v) = cfg.image_contrast {
+        base.contrast = v;
+        changed = true;
+    }
+    if let Some(v) = cfg.image_saturation {
+        base.saturation = v;
+        changed = true;
+    }
+    if let Some(v) = cfg.image_sharpness {
+        base.sharpness = v;
+        changed = true;
+    }
+    if let Some(v) = cfg.image_nr_level {
+        base.nr_2d = v;
+        changed = true;
+    }
+    if let Some(v) = cfg.image_3dnr_level {
+        base.nr_3d = v;
+        changed = true;
+    }
+    if let Some(v) = cfg.image_mirror {
+        base.mirror = v;
+        changed = true;
+    }
+    if let Some(v) = cfg.image_flip {
+        base.flip = v;
+        changed = true;
+    }
+    if let Some(hz) = cfg.image_flicker_hz {
+        base.anti_flicker = match hz {
+            50 => AntiFlicker::Hz50,
+            60 => AntiFlicker::Hz60,
+            _ => AntiFlicker::Off,
+        };
+        changed = true;
+    }
+    if let Some(v) = cfg.image_ev {
+        base.ev = v;
+        changed = true;
+    }
+    if let Some(v) = cfg.image_wdr_enable {
+        base.wdr_enable = v;
+        changed = true;
+    }
+    if let Some(v) = cfg.image_wdr_level {
+        base.wdr_strength = Some(v);
+        changed = true;
+    }
+    changed
+}
+
+fn store_image_to_persisted(dst: &mut PersistedConfig, st: &ImageSettings) {
+    dst.image_brightness = Some(st.brightness);
+    dst.image_contrast = Some(st.contrast);
+    dst.image_saturation = Some(st.saturation);
+    dst.image_sharpness = Some(st.sharpness);
+    dst.image_nr_level = Some(st.nr_2d);
+    dst.image_3dnr_level = Some(st.nr_3d);
+    dst.image_mirror = Some(st.mirror);
+    dst.image_flip = Some(st.flip);
+    dst.image_flicker_hz = Some(match st.anti_flicker {
+        AntiFlicker::Hz50 => 50,
+        AntiFlicker::Hz60 => 60,
+        AntiFlicker::Off => 0,
+    });
+    dst.image_ev = Some(st.ev);
+    dst.image_wdr_enable = Some(st.wdr_enable);
+    dst.image_wdr_level = st.wdr_strength;
+}
+
 struct DaemonHttpHooks<B: HdalBackend, I: IspControl + Send + 'static> {
     snapshot_ctrl: VideoEncControl<B>,
     snapshot_cfg: SnapshotConfig,
+    main_enc_ctrl: VideoEncControl<B>,
+    sub_enc_ctrl: VideoEncControl<B>,
+    sub_proc_ctrl: VideoProcControl<B>,
+    video_state: Mutex<VideoConfigView>,
+    masks: PrivacyMaskController<B>,
     rtsp_metrics: Arc<RtspMetrics>,
     ir: Arc<IrBridge<I>>,
+    motion: Arc<MotionBridge>,
+    persisted: Arc<Mutex<PersistedConfig>>,
+    conf_path: PathBuf,
+    auth_env_path: PathBuf,
+    current_auth_user: Mutex<String>,
     capabilities: BoardCapabilities,
     diag_paths: DiagPaths,
     smoke_candidates: Vec<PathBuf>,
@@ -438,12 +632,222 @@ impl<B: HdalBackend, I: IspControl + Send + 'static> HttpHooks for DaemonHttpHoo
         )
     }
 
+    fn rtcp_sr_sent(&self) -> u64 {
+        self.rtsp_metrics.rtcp_sr_sent()
+    }
+
     fn get_ir(&self) -> Result<IrStatusView, String> {
         Ok(self.ir.status())
     }
 
     fn set_ir(&self, update: IrUpdate) -> Result<IrStatusView, String> {
-        self.ir.apply_update(update)
+        let view = self.ir.apply_update(update)?;
+        let mut cfg = self.persisted.lock().unwrap_or_else(|e| e.into_inner());
+        cfg.ir_mode = Some(view.mode);
+        cfg.ir_led_percent = Some(view.led_percent);
+        if let Err(err) = cfg.save_atomic(&self.conf_path) {
+            eprintln!(
+                "argus-rl: warning: failed persisting IR config to {}: {err}",
+                self.conf_path.display()
+            );
+        }
+        Ok(view)
+    }
+
+    fn get_image(&self) -> Result<ImageSettings, String> {
+        self.ir.get_image_settings()
+    }
+
+    fn set_image(&self, update: ImageUpdate) -> Result<ImageSettings, String> {
+        let mut cur = self.ir.get_image_settings()?;
+        if let Some(v) = update.brightness {
+            cur.brightness = v;
+        }
+        if let Some(v) = update.contrast {
+            cur.contrast = v;
+        }
+        if let Some(v) = update.saturation {
+            cur.saturation = v;
+        }
+        if let Some(v) = update.sharpness {
+            cur.sharpness = v;
+        }
+        if let Some(v) = update.nr_2d {
+            cur.nr_2d = v;
+        }
+        if let Some(v) = update.nr_3d {
+            cur.nr_3d = v;
+        }
+        if let Some(v) = update.mirror {
+            cur.mirror = v;
+        }
+        if let Some(v) = update.flip {
+            cur.flip = v;
+        }
+        if let Some(v) = update.anti_flicker {
+            cur.anti_flicker = v;
+        }
+        if let Some(v) = update.ev {
+            cur.ev = v;
+        }
+        if let Some(v) = update.wdr_enable {
+            cur.wdr_enable = v;
+        }
+        if let Some(v) = update.wdr_strength {
+            cur.wdr_strength = v;
+        }
+        let applied = self.ir.apply_image_settings(&cur)?;
+        let mut cfg = self.persisted.lock().unwrap_or_else(|e| e.into_inner());
+        store_image_to_persisted(&mut cfg, &applied);
+        cfg.save_atomic(&self.conf_path)
+            .map_err(|e| format!("failed persisting image settings: {e}"))?;
+        Ok(applied)
+    }
+
+    fn get_video(&self) -> Result<VideoConfigView, String> {
+        Ok(*self.video_state.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+
+    fn set_video(&self, update: VideoUpdate) -> Result<VideoConfigView, String> {
+        let mut st = self.video_state.lock().unwrap_or_else(|e| e.into_inner());
+        let (target_view, enc_ctrl, is_sub) = match update.stream {
+            VideoStreamTarget::Main => (&mut st.main, &self.main_enc_ctrl, false),
+            VideoStreamTarget::Sub => (&mut st.sub, &self.sub_enc_ctrl, true),
+        };
+        let next_bitrate = update.bitrate_bps.unwrap_or(target_view.bitrate_bps);
+        let next_gop = update.gop.unwrap_or(target_view.gop);
+        let next_fps = update.fps.unwrap_or(target_view.fps);
+        let next_rc_mode = update.rc_mode.unwrap_or(target_view.rc_mode);
+
+        let rc = build_live_rc(next_rc_mode, next_bitrate, next_fps);
+        let frc = if update.fps.is_some() {
+            if is_sub {
+                self.sub_proc_ctrl
+                    .update_out_frc(next_fps, MAIN_FPS)
+                    .map_err(|e| e.to_string())?;
+                None
+            } else if next_fps == MAIN_FPS {
+                Some((1, 1))
+            } else {
+                Some((next_fps, MAIN_FPS))
+            }
+        } else {
+            None
+        };
+
+        enc_ctrl
+            .reconfigure_stream(Some(rc), Some(next_gop), frc)
+            .map_err(|e| e.to_string())?;
+
+        target_view.bitrate_bps = next_bitrate;
+        target_view.gop = next_gop;
+        target_view.fps = next_fps;
+        target_view.rc_mode = next_rc_mode;
+        let snapshot = *st;
+        drop(st);
+
+        let mut cfg = self.persisted.lock().unwrap_or_else(|e| e.into_inner());
+        cfg.main_bitrate_bps = Some(snapshot.main.bitrate_bps);
+        cfg.main_gop = Some(snapshot.main.gop);
+        cfg.main_fps = Some(snapshot.main.fps);
+        cfg.main_rc_mode = Some(snapshot.main.rc_mode.as_str().to_owned());
+        cfg.sub_bitrate_bps = Some(snapshot.sub.bitrate_bps);
+        cfg.sub_gop = Some(snapshot.sub.gop);
+        cfg.sub_fps = Some(snapshot.sub.fps);
+        cfg.sub_rc_mode = Some(snapshot.sub.rc_mode.as_str().to_owned());
+        cfg.save_atomic(&self.conf_path)
+            .map_err(|e| format!("failed persisting video config: {e}"))?;
+        Ok(snapshot)
+    }
+
+    fn get_masks(&self) -> Result<Vec<MaskRegionView>, String> {
+        Ok(self
+            .masks
+            .active_regions()
+            .into_iter()
+            .map(|(rgn, attr)| mask_attr_to_view(rgn, attr))
+            .collect())
+    }
+
+    fn set_mask(&self, req: MaskSetRequest) -> Result<Vec<MaskRegionView>, String> {
+        let rect = PrivacyMaskRect {
+            x: req.x,
+            y: req.y,
+            width: req.width,
+            height: req.height,
+            color_rgb: req.color_rgb,
+            alpha: req.alpha,
+        };
+        self.masks
+            .set_rect(req.region, rect)
+            .map_err(|e| e.to_string())?;
+
+        let x0 = req.x.max(0) as u32;
+        let y0 = req.y.max(0) as u32;
+        let x1 = x0.saturating_add(req.width);
+        let y1 = y0.saturating_add(req.height);
+        let color_argb = ((req.alpha & 0xff) << 24) | (req.color_rgb & 0x00ff_ffff);
+        let mut cfg = self.persisted.lock().unwrap_or_else(|e| e.into_inner());
+        if (req.region as usize) < MAX_PRIVACY_MASKS {
+            cfg.masks[req.region as usize] = Some(PersistedMask {
+                enabled: true,
+                color_argb,
+                points: [(x0, y0), (x1, y0), (x1, y1), (x0, y1)],
+            });
+        }
+        cfg.save_atomic(&self.conf_path)
+            .map_err(|e| format!("failed persisting mask config: {e}"))?;
+        self.get_masks()
+    }
+
+    fn clear_mask(&self, region: Option<u32>) -> Result<Vec<MaskRegionView>, String> {
+        match region {
+            Some(rgn) => {
+                self.masks.clear(rgn).map_err(|e| e.to_string())?;
+                let mut cfg = self.persisted.lock().unwrap_or_else(|e| e.into_inner());
+                if (rgn as usize) < MAX_PRIVACY_MASKS {
+                    cfg.masks[rgn as usize] = None;
+                }
+                cfg.save_atomic(&self.conf_path)
+                    .map_err(|e| format!("failed persisting mask clear: {e}"))?;
+            }
+            None => {
+                self.masks.clear_all().map_err(|e| e.to_string())?;
+                let mut cfg = self.persisted.lock().unwrap_or_else(|e| e.into_inner());
+                cfg.masks = [None; MAX_PRIVACY_MASKS];
+                cfg.save_atomic(&self.conf_path)
+                    .map_err(|e| format!("failed persisting mask clear_all: {e}"))?;
+            }
+        }
+        self.get_masks()
+    }
+
+    fn get_motion_config(&self) -> Result<MotionConfigView, String> {
+        Ok(self.motion.view())
+    }
+
+    fn set_motion_config(&self, update: MotionConfigUpdate) -> Result<MotionConfigView, String> {
+        let view = self.motion.apply_update(update)?;
+        let mut cfg = self.persisted.lock().unwrap_or_else(|e| e.into_inner());
+        cfg.motion_block_threshold = Some(view.block_threshold);
+        cfg.motion_min_active_blocks = Some(view.min_active_blocks);
+        cfg.motion_cooldown_ms = Some(view.cooldown_ms);
+        cfg.save_atomic(&self.conf_path)
+            .map_err(|e| format!("failed persisting motion config: {e}"))?;
+        Ok(view)
+    }
+
+    fn rotate_auth(&self, update: AuthUpdate) -> Result<(String, BasicAuth), String> {
+        let mut user_guard = self
+            .current_auth_user
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let user = update.user.unwrap_or_else(|| user_guard.clone());
+        write_auth_env_atomic(&self.auth_env_path, &user, &update.pass)
+            .map_err(|e| format!("failed persisting {}: {e}", self.auth_env_path.display()))?;
+        *user_guard = user.clone();
+        let new_auth = BasicAuth::new(&user, &update.pass);
+        Ok((user, new_auth))
     }
 
     fn has_ptz(&self) -> bool {
@@ -583,6 +987,8 @@ struct DegradedHttpHooks {
     diag_paths: DiagPaths,
     smoke_candidates: Vec<PathBuf>,
     ota_mtd9_path: Option<PathBuf>,
+    auth_env_path: PathBuf,
+    current_auth_user: Mutex<String>,
     #[cfg(test)]
     use_file_ota_test_sink: bool,
     shutdown: Arc<AtomicBool>,
@@ -608,6 +1014,19 @@ impl HttpHooks for DegradedHttpHooks {
 
     fn set_ir(&self, _update: IrUpdate) -> Result<IrStatusView, String> {
         Err("IR controller unavailable in degraded recovery mode".to_owned())
+    }
+
+    fn rotate_auth(&self, update: AuthUpdate) -> Result<(String, BasicAuth), String> {
+        let mut user_guard = self
+            .current_auth_user
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let user = update.user.unwrap_or_else(|| user_guard.clone());
+        write_auth_env_atomic(&self.auth_env_path, &user, &update.pass)
+            .map_err(|e| format!("failed persisting {}: {e}", self.auth_env_path.display()))?;
+        *user_guard = user.clone();
+        let new_auth = BasicAuth::new(&user, &update.pass);
+        Ok((user, new_auth))
     }
 
     fn collect_diag(&self) -> String {
@@ -680,6 +1099,8 @@ where
         diag_paths: runtime.diag_paths.clone(),
         smoke_candidates: runtime.smoke_candidates.clone(),
         ota_mtd9_path: args.ota_mtd9_device.clone(),
+        auth_env_path: runtime.auth_env_path.clone(),
+        current_auth_user: Mutex::new(args.auth_user.clone()),
         #[cfg(test)]
         use_file_ota_test_sink: runtime.use_file_ota_test_sink,
         shutdown: Arc::clone(&shutdown),
@@ -878,12 +1299,36 @@ where
     R: FnOnce(BoundEndpoints),
 {
     let sensor = detect_sensor(&runtime.board_paths).map_err(|e| format!("detect_sensor: {e}"))?;
+    let loaded_persisted = match PersistedConfig::load_or_default(&runtime.conf_path) {
+        Ok(cfg) => cfg,
+        Err(err) => {
+            eprintln!(
+                "argus-rl: warning: ignoring invalid {}: {err}",
+                runtime.conf_path.display()
+            );
+            PersistedConfig::default()
+        }
+    };
+    let mut initial_motion_cfg = MotionConfig::default();
+    if let Some(bt) = loaded_persisted.motion_block_threshold {
+        initial_motion_cfg.block_threshold = bt;
+    }
+    if let Some(min_b) = loaded_persisted.motion_min_active_blocks {
+        initial_motion_cfg.min_active_blocks = min_b;
+    }
+    if let Some(cd_ms) = loaded_persisted.motion_cooldown_ms {
+        initial_motion_cfg.cooldown = Duration::from_millis(cd_ms);
+    }
+    let motion_bridge = Arc::new(MotionBridge::new(initial_motion_cfg));
+    let persisted = Arc::new(Mutex::new(loaded_persisted));
+
     let metrics = Arc::new(DaemonMetrics::new_with_capabilities(
         sensor.driver_name.clone(),
         runtime.capabilities.summary(),
         args.ir_mode,
         args.ir_led_percent,
     ));
+    metrics.set_soc_temp_celsius(try_read_soc_temp_celsius(&runtime.board_paths));
 
     // Optional `/dev/watchdog` — strictly opt-in via `--watchdog` so manual RAM testing
     // never arms a hardware watchdog unintentionally. `Drop` writes magic-close `'V'`.
@@ -953,6 +1398,17 @@ where
     }
     let ir_ctrl = open_ir(&runtime.board_paths, ir_cfg)?;
     let ir_bridge = Arc::new(IrBridge::new(ir_ctrl, Arc::clone(&metrics)));
+
+    // Restore persisted ISP image controls AFTER initial day/night `.cfg` load.
+    {
+        let cfg_guard = persisted.lock().unwrap_or_else(|e| e.into_inner());
+        if let Ok(mut img) = ir_bridge.get_image_settings()
+            && apply_persisted_image(&mut img, &cfg_guard)
+            && let Err(err) = ir_bridge.apply_image_settings(&img)
+        {
+            eprintln!("argus-rl: warning: failed applying persisted image settings: {err}");
+        }
+    }
 
     // -----------------------------------------------------------------------
     // 4. Configure videocap path in verified DRAM mode (uncompressed RAW12):
@@ -1244,7 +1700,7 @@ where
 
     let _run_cap = cap_path.start().map_err(|e| e.to_string())?;
     let _run_proc_main = proc_main.start().map_err(|e| e.to_string())?;
-    let _run_proc_sub = proc_sub.start().map_err(|e| e.to_string())?;
+    let run_proc_sub = proc_sub.start().map_err(|e| e.to_string())?;
     let run_enc_main = enc_main.start_and_mmap().map_err(|e| e.to_string())?;
     let run_enc_sub = enc_sub.start_and_mmap().map_err(|e| e.to_string())?;
     let _run_acap = if let Some(ref path) = acap_path {
@@ -1260,6 +1716,130 @@ where
 
     let main_ctrl = run_enc_main.control_handle();
     let sub_ctrl = run_enc_sub.control_handle();
+    let sub_proc_ctrl = run_proc_sub.control_handle();
+    let masks = proc.privacy_mask_controller(0);
+
+    // Restore persisted video RC/GOP/FPS and hardware privacy masks on startup.
+    let mut initial_video_view = VideoConfigView {
+        main: VideoStreamView {
+            width: MAIN_WIDTH,
+            height: MAIN_HEIGHT,
+            codec: "h265",
+            bitrate_bps: MAIN_TARGET_BITRATE_BPS,
+            gop: MAIN_GOP,
+            fps: MAIN_FPS,
+            rc_mode: RcModeArg::Cbr,
+        },
+        sub: VideoStreamView {
+            width: SUB_WIDTH,
+            height: SUB_HEIGHT,
+            codec: "h264",
+            bitrate_bps: SUB_TARGET_BITRATE_BPS,
+            gop: SUB_GOP,
+            fps: SUB_FPS,
+            rc_mode: RcModeArg::Cbr,
+        },
+    };
+    {
+        let cfg_guard = persisted.lock().unwrap_or_else(|e| e.into_inner());
+        if cfg_guard.main_bitrate_bps.is_some()
+            || cfg_guard.main_gop.is_some()
+            || cfg_guard.main_fps.is_some()
+            || cfg_guard.main_rc_mode.is_some()
+        {
+            let br = cfg_guard
+                .main_bitrate_bps
+                .unwrap_or(initial_video_view.main.bitrate_bps);
+            let gop = cfg_guard.main_gop.unwrap_or(initial_video_view.main.gop);
+            let fps = cfg_guard
+                .main_fps
+                .unwrap_or(initial_video_view.main.fps)
+                .clamp(1, MAIN_FPS);
+            let rc_mode = cfg_guard
+                .main_rc_mode
+                .as_deref()
+                .and_then(RcModeArg::parse)
+                .unwrap_or(RcModeArg::Cbr);
+            let frc = if fps == MAIN_FPS {
+                None
+            } else {
+                Some((fps, MAIN_FPS))
+            };
+            if let Err(err) =
+                main_ctrl.reconfigure_stream(Some(build_live_rc(rc_mode, br, fps)), Some(gop), frc)
+            {
+                eprintln!("argus-rl: warning: failed restoring main video config: {err}");
+            } else {
+                initial_video_view.main.bitrate_bps = br;
+                initial_video_view.main.gop = gop;
+                initial_video_view.main.fps = fps;
+                initial_video_view.main.rc_mode = rc_mode;
+            }
+        }
+        if cfg_guard.sub_bitrate_bps.is_some()
+            || cfg_guard.sub_gop.is_some()
+            || cfg_guard.sub_fps.is_some()
+            || cfg_guard.sub_rc_mode.is_some()
+        {
+            let br = cfg_guard
+                .sub_bitrate_bps
+                .unwrap_or(initial_video_view.sub.bitrate_bps);
+            let gop = cfg_guard.sub_gop.unwrap_or(initial_video_view.sub.gop);
+            let fps = cfg_guard
+                .sub_fps
+                .unwrap_or(initial_video_view.sub.fps)
+                .clamp(1, MAIN_FPS);
+            let rc_mode = cfg_guard
+                .sub_rc_mode
+                .as_deref()
+                .and_then(RcModeArg::parse)
+                .unwrap_or(RcModeArg::Cbr);
+            let mut ok = true;
+            if fps != SUB_FPS
+                && let Err(err) = sub_proc_ctrl.update_out_frc(fps, MAIN_FPS)
+            {
+                eprintln!("argus-rl: warning: failed restoring sub video FPS: {err}");
+                ok = false;
+            }
+            if ok {
+                if let Err(err) = sub_ctrl.reconfigure_stream(
+                    Some(build_live_rc(rc_mode, br, fps)),
+                    Some(gop),
+                    None,
+                ) {
+                    eprintln!("argus-rl: warning: failed restoring sub video config: {err}");
+                } else {
+                    initial_video_view.sub.bitrate_bps = br;
+                    initial_video_view.sub.gop = gop;
+                    initial_video_view.sub.fps = fps;
+                    initial_video_view.sub.rc_mode = rc_mode;
+                }
+            }
+        }
+        for (slot, entry) in cfg_guard.masks.iter().enumerate() {
+            if let Some(m) = entry
+                && m.enabled
+            {
+                let x = m.points[0].0 as i32;
+                let y = m.points[0].1 as i32;
+                let width = m.points[2].0.saturating_sub(m.points[0].0);
+                let height = m.points[2].1.saturating_sub(m.points[0].1);
+                if width > 0 && height > 0 {
+                    let rect = PrivacyMaskRect {
+                        x,
+                        y,
+                        width,
+                        height,
+                        color_rgb: m.color_argb & 0x00ff_ffff,
+                        alpha: (m.color_argb >> 24) & 0xff,
+                    };
+                    if let Err(err) = masks.set_rect(slot as u32, rect) {
+                        eprintln!("argus-rl: warning: failed restoring privacy mask {slot}: {err}");
+                    }
+                }
+            }
+        }
+    }
 
     // -----------------------------------------------------------------------
     // 8. Start RTSP server (`/main` H.265 [+ AAC] + `/sub` H.264) & HTTP/1.1 server
@@ -1316,10 +1896,20 @@ where
     let rtsp_metrics = rtsp_handle.metrics();
 
     let http_hooks = Arc::new(DaemonHttpHooks {
-        snapshot_ctrl: main_ctrl,
+        snapshot_ctrl: main_ctrl.clone(),
         snapshot_cfg: snap_cfg,
+        main_enc_ctrl: main_ctrl,
+        sub_enc_ctrl: sub_ctrl,
+        sub_proc_ctrl,
+        video_state: Mutex::new(initial_video_view),
+        masks,
         rtsp_metrics,
         ir: Arc::clone(&ir_bridge),
+        motion: Arc::clone(&motion_bridge),
+        persisted,
+        conf_path: runtime.conf_path.clone(),
+        auth_env_path: runtime.auth_env_path.clone(),
+        current_auth_user: Mutex::new(args.auth_user.clone()),
         capabilities: runtime.capabilities.clone(),
         diag_paths: runtime.diag_paths.clone(),
         smoke_candidates: runtime.smoke_candidates.clone(),
@@ -1327,7 +1917,7 @@ where
         #[cfg(test)]
         use_file_ota_test_sink: runtime.use_file_ota_test_sink,
         shutdown: Arc::clone(&shutdown),
-        reboot_requested,
+        reboot_requested: Arc::clone(&reboot_requested),
     });
     let http_handle = match HttpServerHandle::start(
         args.http_bind,
@@ -1381,6 +1971,7 @@ where
     // RTSP, and HDAL pull threads drain during shutdown, and is only stopped right
     // before `wdt.disarm()` magic-close `'V'`.
     let board_stop = AtomicBool::new(false);
+    let sntp_wake = Arc::new(SntpWake::new());
 
     let (main_res, sub_res, audio_res) = std::thread::scope(|s| {
         let t_main = s.spawn(|| {
@@ -1439,7 +2030,18 @@ where
         };
 
         let t_board = s.spawn(|| {
-            let mut motion = MotionDetector::with_defaults();
+            let mut reset_btn = match ResetButton::init_with_hold(
+                &runtime.board_paths,
+                runtime.reset_hold_duration,
+            ) {
+                Ok(btn) => Some(btn),
+                Err(err) => {
+                    eprintln!(
+                        "argus-rl: reset button GPIO {RESET_BUTTON_GPIO} unavailable (skipping): {err}"
+                    );
+                    None
+                }
+            };
             let mut last_ir_poll = Instant::now();
             let mut last_motion_poll = Instant::now() - motion_poll_interval;
             let mut last_wdt_pet = Instant::now();
@@ -1447,11 +2049,36 @@ where
             while !board_stop.load(Ordering::Acquire) {
                 if !shutdown.load(Ordering::Relaxed) {
                     if last_motion_poll.elapsed() >= motion_poll_interval {
-                        ir_bridge.poll_motion_once(&mut motion);
+                        ir_bridge.poll_motion_with(&motion_bridge);
+                        if let Some(btn) = reset_btn.as_mut() {
+                            match btn.poll() {
+                                Ok(ResetButtonEvent::Triggered) => {
+                                    eprintln!(
+                                        "argus-rl: hardware reset button held >= {} ms — wiping persistent config/auth and rebooting",
+                                        runtime.reset_hold_duration.as_millis()
+                                    );
+                                    if let Err(err) = factory_reset_wipe(
+                                        &runtime.conf_path,
+                                        &runtime.auth_env_path,
+                                    ) {
+                                        eprintln!("argus-rl: factory_reset_wipe warning: {err}");
+                                    }
+                                    reboot_requested.store(true, Ordering::Release);
+                                    shutdown.store(true, Ordering::SeqCst);
+                                }
+                                Ok(ResetButtonEvent::Holding(_) | ResetButtonEvent::Released) => {}
+                                Err(err) => {
+                                    eprintln!("argus-rl: reset button poll warning: {err}");
+                                }
+                            }
+                        }
                         last_motion_poll = Instant::now();
                     }
                     if last_ir_poll.elapsed() >= ir_poll_interval {
                         ir_bridge.poll_ir_once();
+                        metrics.set_soc_temp_celsius(try_read_soc_temp_celsius(
+                            &runtime.board_paths,
+                        ));
                         last_ir_poll = Instant::now();
                     }
                 }
@@ -1467,6 +2094,16 @@ where
             }
         });
 
+        let apply_sntp_clock = !args.dry_run_mock;
+        let t_sntp = args.ntp_server.as_deref().map(|server| {
+            let sntp_metrics = &metrics;
+            let sntp_shutdown = &shutdown;
+            let wake = &sntp_wake;
+            s.spawn(move || {
+                run_sntp_loop(server, apply_sntp_clock, sntp_metrics, wake, sntp_shutdown);
+            })
+        });
+
         // Wait until shutdown is triggered (by signal handler, reboot endpoint, test, or error).
         while !shutdown.load(Ordering::Relaxed) {
             if external_stop.is_some_and(|f| f()) {
@@ -1476,10 +2113,15 @@ where
             std::thread::sleep(Duration::from_millis(25));
         }
 
-        // Stop network servers and pull threads FIRST while `t_board` continues petting
-        // `/dev/watchdog` so slow teardown cannot trigger a spurious hardware reset.
+        // Wake SNTP thread immediately, then stop network servers and pull threads while
+        // `t_board` continues petting `/dev/watchdog` so slow teardown cannot trigger a reset.
+        sntp_wake.notify();
         http_handle.stop_and_join();
         rtsp_handle.shutdown_and_join();
+
+        if let Some(h) = t_sntp {
+            let _ = h.join();
+        }
 
         let r_main = t_main
             .join()
@@ -1833,6 +2475,20 @@ impl MockBoardDir {
             fs::write(dir.join("direction"), "in").map_err(|e| format!("write direction: {e}"))?;
             fs::write(dir.join("value"), "0").map_err(|e| format!("write value: {e}"))?;
         }
+        // Reset button GPIO 49 (active-low: "1" = released, "0" = pressed).
+        let reset_dir = sys_root.join(format!("class/gpio/gpio{RESET_BUTTON_GPIO}"));
+        fs::create_dir_all(&reset_dir)
+            .map_err(|e| format!("create {}: {e}", reset_dir.display()))?;
+        fs::write(reset_dir.join("direction"), "in")
+            .map_err(|e| format!("write reset direction: {e}"))?;
+        fs::write(reset_dir.join("value"), "1").map_err(|e| format!("write reset value: {e}"))?;
+
+        // Synthetic SoC die temperature node (whole degrees Celsius, matching nvt_adc.ko).
+        let thermal_file = sys_root.join(THERMAL_ZONE0_TEMP_REL);
+        if let Some(parent) = thermal_file.parent() {
+            fs::create_dir_all(parent).map_err(|e| format!("create {}: {e}", parent.display()))?;
+        }
+        fs::write(&thermal_file, "48\n").map_err(|e| format!("write thermal temp: {e}"))?;
 
         let pwm_dir = sys_root.join(format!("class/pwm/pwmchip0/pwm{IR_LED_PWM_CHANNEL}"));
         fs::create_dir_all(&pwm_dir).map_err(|e| format!("create {}: {e}", pwm_dir.display()))?;
@@ -1880,6 +2536,14 @@ impl MockBoardDir {
 
     pub fn diag_paths(&self) -> &DiagPaths {
         &self.diag_paths
+    }
+
+    pub fn conf_path(&self) -> PathBuf {
+        self.root.join("para/argus-rl.conf")
+    }
+
+    pub fn auth_env_path(&self) -> PathBuf {
+        self.root.join("para/auth.env")
     }
 
     #[cfg(test)]
@@ -2227,6 +2891,7 @@ mod e2e_tests {
             auth_pass: Some("testpass".to_owned()),
             hdal_lib: None,
             direct_ioctl: false,
+            ntp_server: None,
             isp_cfg_dir: PathBuf::from("/usr"),
             ir_mode: IrModeArg::Auto,
             ir_led_percent: 100,
@@ -2241,6 +2906,8 @@ mod e2e_tests {
         let runtime = DaemonRuntime {
             board_paths: board.board_paths().clone(),
             diag_paths: board.diag_paths().clone(),
+            conf_path: board.conf_path(),
+            auth_env_path: board.auth_env_path(),
             smoke_candidates: Vec::new(),
             pull_timeout_ms: 50,
             ir_poll_interval: Duration::from_millis(20),
@@ -2593,6 +3260,7 @@ mod e2e_tests {
             auth_pass: None,
             hdal_lib: None,
             direct_ioctl: false,
+            ntp_server: None,
             isp_cfg_dir: PathBuf::from("/usr"),
             ir_mode: IrModeArg::Day,
             ir_led_percent: 50,
@@ -2607,6 +3275,8 @@ mod e2e_tests {
         let runtime = DaemonRuntime {
             board_paths: board.board_paths().clone(),
             diag_paths: board.diag_paths().clone(),
+            conf_path: board.conf_path(),
+            auth_env_path: board.auth_env_path(),
             smoke_candidates: Vec::new(),
             pull_timeout_ms: 50,
             ir_poll_interval: Duration::from_millis(50),
@@ -2700,6 +3370,7 @@ mod e2e_tests {
             auth_pass: Some("testpass".to_owned()),
             hdal_lib: None,
             direct_ioctl: false,
+            ntp_server: None,
             isp_cfg_dir: PathBuf::from("/usr"),
             ir_mode: IrModeArg::Auto,
             ir_led_percent: 100,
@@ -2916,6 +3587,7 @@ mod e2e_tests {
             auth_pass: None,
             hdal_lib: None,
             direct_ioctl: false,
+            ntp_server: None,
             isp_cfg_dir: PathBuf::from("/usr"),
             ir_mode: IrModeArg::Night,
             ir_led_percent: 80,
@@ -2930,6 +3602,8 @@ mod e2e_tests {
         let runtime = DaemonRuntime {
             board_paths: board.board_paths().clone(),
             diag_paths: board.diag_paths().clone(),
+            conf_path: board.conf_path(),
+            auth_env_path: board.auth_env_path(),
             smoke_candidates: Vec::new(),
             pull_timeout_ms: 50,
             ir_poll_interval: Duration::from_millis(50),
@@ -3347,5 +4021,279 @@ mod e2e_tests {
         let final_light = spotlight_check.lock().unwrap().status();
         assert!(!final_light.enabled, "spotlight must be off after shutdown");
         assert_eq!(final_light.percent, 0);
+    }
+
+    #[test]
+    fn e2e_auth_rotation_and_motion_config_persistence() {
+        let board = MockBoardDir::create("e2e-auth-motion", "nvt_sen_imx415").unwrap();
+        let conf_path = board.conf_path();
+        let auth_env_path = board.auth_env_path();
+        let mock = MockBackend::with_synthetic_dual_stream(4);
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let (ready_tx, ready_rx) = mpsc::channel();
+
+        let args = CliArgs {
+            rtsp_bind: "127.0.0.1:0".parse().unwrap(),
+            http_bind: "127.0.0.1:0".parse().unwrap(),
+            auth_user: "admin".to_owned(),
+            auth_pass: Some("testpass".to_owned()),
+            dry_run_mock: true,
+            ..CliArgs::default()
+        };
+        let runtime = DaemonRuntime {
+            board_paths: board.board_paths().clone(),
+            diag_paths: board.diag_paths().clone(),
+            conf_path: conf_path.clone(),
+            auth_env_path: auth_env_path.clone(),
+            pull_timeout_ms: 50,
+            ir_poll_interval: Duration::from_millis(50),
+            motion_poll_interval: Duration::from_millis(50),
+            watchdog_pet_interval: Duration::from_millis(50),
+            fast_ir_delays: true,
+            mock_ircut_pulse: Duration::from_millis(1),
+            ..DaemonRuntime::default()
+        };
+
+        let shutdown_run = Arc::clone(&shutdown);
+        let daemon_thread = std::thread::spawn(move || {
+            run_mock_isp_daemon(mock, &args, &runtime, shutdown_run, None, move |ep| {
+                let _ = ready_tx.send(ep);
+            })
+        });
+
+        let endpoints = ready_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        let addr = endpoints.http_addr;
+        // "admin:testpass" -> base64 "YWRtaW46dGVzdHBhc3M="
+        let old_auth = "Basic YWRtaW46dGVzdHBhc3M=";
+        // "admin:newpass" -> base64 "YWRtaW46bmV3cGFzcw=="
+        let new_auth = "Basic YWRtaW46bmV3cGFzcw==";
+
+        // 1. GET /api/v1/motion/config returns defaults; POST updates live & persists to conf_path.
+        let (code, _, body) = http_req(
+            addr,
+            &format!(
+                "GET /api/v1/motion/config HTTP/1.1\r\nHost: localhost\r\nAuthorization: {old_auth}\r\n\r\n"
+            ),
+        );
+        assert_eq!(code, 200);
+        assert_eq!(
+            String::from_utf8(body).unwrap(),
+            "{\"block_threshold\":15,\"min_active_blocks\":2,\"cooldown_ms\":5000}"
+        );
+
+        let mc_body = r#"{"block_threshold":30,"min_active_blocks":5,"cooldown_ms":9000}"#;
+        let (code, _, body) = http_req(
+            addr,
+            &format!(
+                "POST /api/v1/motion/config HTTP/1.1\r\nHost: localhost\r\nAuthorization: {old_auth}\r\nContent-Length: {}\r\n\r\n{mc_body}",
+                mc_body.len()
+            ),
+        );
+        assert_eq!(code, 200);
+        assert_eq!(
+            String::from_utf8(body).unwrap(),
+            "{\"block_threshold\":30,\"min_active_blocks\":5,\"cooldown_ms\":9000}"
+        );
+        let persisted_cfg = PersistedConfig::load_or_default(&conf_path).unwrap();
+        assert_eq!(persisted_cfg.motion_block_threshold, Some(30));
+        assert_eq!(persisted_cfg.motion_min_active_blocks, Some(5));
+        assert_eq!(persisted_cfg.motion_cooldown_ms, Some(9000));
+
+        // 2. POST /api/v1/auth rotates password atomically to auth.env AND swaps live HTTP BasicAuth!
+        let auth_body = r#"{"pass":"newpass"}"#;
+        let (code, _, body) = http_req(
+            addr,
+            &format!(
+                "POST /api/v1/auth HTTP/1.1\r\nHost: localhost\r\nAuthorization: {old_auth}\r\nContent-Length: {}\r\n\r\n{auth_body}",
+                auth_body.len()
+            ),
+        );
+        assert_eq!(code, 200);
+        assert_eq!(
+            String::from_utf8(body).unwrap(),
+            "{\"status\":\"updated\",\"user\":\"admin\"}"
+        );
+        let auth_env = fs::read_to_string(&auth_env_path).unwrap();
+        assert_eq!(auth_env, "ARGUS_RL_USER='admin'\nARGUS_RL_PASS='newpass'\n");
+
+        // Old password MUST now fail with 401; new password MUST succeed with 200!
+        let (code, _, _) = http_req(
+            addr,
+            &format!(
+                "GET /api/v1/motion/config HTTP/1.1\r\nHost: localhost\r\nAuthorization: {old_auth}\r\n\r\n"
+            ),
+        );
+        assert_eq!(code, 401);
+        let (code, _, body) = http_req(
+            addr,
+            &format!(
+                "GET /api/v1/motion/config HTTP/1.1\r\nHost: localhost\r\nAuthorization: {new_auth}\r\n\r\n"
+            ),
+        );
+        assert_eq!(code, 200);
+        assert!(
+            String::from_utf8(body)
+                .unwrap()
+                .contains("\"block_threshold\":30")
+        );
+
+        shutdown.store(true, Ordering::SeqCst);
+        daemon_thread.join().unwrap().unwrap();
+    }
+
+    #[test]
+    fn e2e_image_video_masks_thermal_and_reset_button_factory_wipe() {
+        let board = MockBoardDir::create("e2e-wave2", "nvt_sen_imx415").unwrap();
+        let conf_path = board.conf_path();
+        let auth_env_path = board.auth_env_path();
+        let mock = MockBackend::with_synthetic_dual_stream(4);
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let reboot_triggered = Arc::new(AtomicBool::new(false));
+        let reboot_hook_flag = Arc::clone(&reboot_triggered);
+        let (ready_tx, ready_rx) = mpsc::channel();
+
+        // Pre-seed auth.env so we can verify GPIO 49 factory reset wipes BOTH conf & auth.env.
+        write_auth_env_atomic(&auth_env_path, "admin", "testpass").unwrap();
+        assert!(auth_env_path.exists());
+
+        let args = CliArgs {
+            rtsp_bind: "127.0.0.1:0".parse().unwrap(),
+            http_bind: "127.0.0.1:0".parse().unwrap(),
+            auth_user: "admin".to_owned(),
+            auth_pass: Some("testpass".to_owned()),
+            dry_run_mock: true,
+            ..CliArgs::default()
+        };
+        let runtime = DaemonRuntime {
+            board_paths: board.board_paths().clone(),
+            diag_paths: board.diag_paths().clone(),
+            conf_path: conf_path.clone(),
+            auth_env_path: auth_env_path.clone(),
+            pull_timeout_ms: 50,
+            ir_poll_interval: Duration::from_millis(25),
+            motion_poll_interval: Duration::from_millis(20),
+            watchdog_pet_interval: Duration::from_millis(50),
+            reset_hold_duration: Duration::from_millis(60),
+            fast_ir_delays: true,
+            mock_ircut_pulse: Duration::from_millis(1),
+            reboot_hook: Some(Arc::new(move || {
+                reboot_hook_flag.store(true, Ordering::SeqCst);
+            })),
+            ..DaemonRuntime::default()
+        };
+
+        let shutdown_run = Arc::clone(&shutdown);
+        let daemon_thread = std::thread::spawn(move || {
+            run_mock_isp_daemon(mock, &args, &runtime, shutdown_run, None, move |ep| {
+                let _ = ready_tx.send(ep);
+            })
+        });
+
+        let endpoints = ready_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        let addr = endpoints.http_addr;
+        let auth_hdr = "Basic YWRtaW46dGVzdHBhc3M=";
+
+        // 1. Thermal + RTCP SR metrics exposed in /healthz and /metrics.
+        let (code, _, body) = http_req(addr, "GET /healthz HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        assert_eq!(code, 200);
+        let health = String::from_utf8(body).unwrap();
+        assert!(health.contains("\"soc_temp_celsius\":48.0"), "{health}");
+
+        let (code, _, body) = http_req(addr, "GET /metrics HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        assert_eq!(code, 200);
+        let prom = String::from_utf8(body).unwrap();
+        assert!(prom.contains("argus_rl_soc_temp_celsius 48.0\n"), "{prom}");
+        assert!(prom.contains("argus_rl_rtcp_sr_sent_total "), "{prom}");
+
+        let post_json = |path: &str, payload: &str| {
+            http_req(
+                addr,
+                &format!(
+                    "POST {path} HTTP/1.1\r\nHost: localhost\r\nAuthorization: {auth_hdr}\r\nContent-Length: {}\r\n\r\n{payload}",
+                    payload.len()
+                ),
+            )
+        };
+
+        // 2. GET/POST /api/v1/image updates ISP controls & persists to argus-rl.conf.
+        let (code, _, body) = post_json(
+            "/api/v1/image",
+            r#"{"brightness":125,"mirror":true,"anti_flicker":"60hz","ev":20,"wdr_enable":true,"wdr_strength":64}"#,
+        );
+        assert_eq!(code, 200);
+        let img_txt = String::from_utf8(body).unwrap();
+        assert!(img_txt.contains("\"brightness\":125"), "{img_txt}");
+        assert!(img_txt.contains("\"mirror\":true"), "{img_txt}");
+        assert!(img_txt.contains("\"anti_flicker\":\"60hz\""), "{img_txt}");
+        assert!(img_txt.contains("\"wdr_strength\":64"), "{img_txt}");
+
+        // 3. GET/POST /api/v1/video reconfigures main & sub live and persists.
+        let (code, _, body) = post_json(
+            "/api/v1/video",
+            r#"{"stream":"main","bitrate_bps":5000000,"gop":75,"fps":20,"rc_mode":"vbr"}"#,
+        );
+        assert_eq!(code, 200);
+        let vid_txt = String::from_utf8(body).unwrap();
+        assert!(vid_txt.contains("\"bitrate_bps\":5000000"), "{vid_txt}");
+        assert!(vid_txt.contains("\"rc_mode\":\"vbr\""), "{vid_txt}");
+
+        let (code, _, body) = post_json(
+            "/api/v1/video",
+            r#"{"stream":"sub","bitrate_bps":512000,"fps":10}"#,
+        );
+        assert_eq!(code, 200);
+        assert!(String::from_utf8(body).unwrap().contains("\"fps\":10"));
+
+        // 4. GET/POST/DELETE /api/v1/mask sets regions 0 & 2, deletes region 0, persists.
+        let (code, _, body) = post_json(
+            "/api/v1/mask",
+            r#"{"region":0,"x":100,"y":100,"width":300,"height":200,"color_rgb":0,"alpha":255}"#,
+        );
+        assert_eq!(code, 200);
+        assert!(String::from_utf8(body).unwrap().contains("\"region\":0"));
+
+        let (code, _, body) = post_json(
+            "/api/v1/mask",
+            r#"{"region":2,"x":500,"y":400,"width":200,"height":150}"#,
+        );
+        assert_eq!(code, 200);
+        let masks_txt = String::from_utf8(body).unwrap();
+        assert!(masks_txt.contains("\"region\":0") && masks_txt.contains("\"region\":2"));
+
+        let (code, _, body) = http_req(
+            addr,
+            &format!(
+                "DELETE /api/v1/mask/0 HTTP/1.1\r\nHost: localhost\r\nAuthorization: {auth_hdr}\r\n\r\n"
+            ),
+        );
+        assert_eq!(code, 200);
+        let masks_after = String::from_utf8(body).unwrap();
+        assert!(!masks_after.contains("\"region\":0"));
+        assert!(masks_after.contains("\"region\":2"));
+
+        // Verify persisted conf holds image, video, and mask 2 before factory reset!
+        let saved = PersistedConfig::load_or_default(&conf_path).unwrap();
+        assert_eq!(saved.image_brightness, Some(125));
+        assert_eq!(saved.main_bitrate_bps, Some(5_000_000));
+        assert!(saved.masks[0].is_none());
+        assert!(saved.masks[2].is_some());
+
+        // 5. Hold GPIO 49 active-low ("0") >= 60 ms -> triggers factory_reset_wipe + clean reboot!
+        fs::write(
+            board
+                .board_paths()
+                .sys_root
+                .join(format!("class/gpio/gpio{RESET_BUTTON_GPIO}/value")),
+            "0",
+        )
+        .unwrap();
+
+        daemon_thread.join().unwrap().unwrap();
+        assert!(
+            reboot_triggered.load(Ordering::SeqCst),
+            "reset button hold must trigger reboot hook"
+        );
+        assert!(!conf_path.exists(), "factory reset must wipe argus-rl.conf");
+        assert!(!auth_env_path.exists(), "factory reset must wipe auth.env");
     }
 }

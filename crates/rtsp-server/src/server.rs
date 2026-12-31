@@ -8,11 +8,15 @@ use std::net::{Shutdown, SocketAddr, SocketAddrV4, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::annexb::Codec;
 use crate::auth::BasicAuth;
-use crate::rtp::{AacRtpPacketizer, DEFAULT_MTU, RtpPacketizer};
+use crate::rtcp::{DEFAULT_RTCP_SR_INTERVAL, NtpClockAnchor, encode_interleaved_sr};
+use crate::rtp::{
+    AacRtpPacketizer, DEFAULT_MTU, RtpPacketizer, timestamp_us_to_rtp_90khz,
+    timestamp_us_to_rtp_clock,
+};
 use crate::sdp::AudioCodec;
 use crate::track::{
     AudioTrackHandle, DEFAULT_CLIENT_QUEUE_CAPACITY, OnPlayCallback, PopItem, RtspMetrics,
@@ -96,6 +100,7 @@ fn is_v6_unavailable(err: &io::Error) -> bool {
 /// Builder for configuring streams and binding an `RtspServer`.
 pub struct RtspServerBuilder {
     config: RtspConfig,
+    rtcp_sr_interval: Duration,
     metrics: Arc<RtspMetrics>,
     tracks: HashMap<String, Arc<TrackState>>,
 }
@@ -104,9 +109,19 @@ impl RtspServerBuilder {
     pub fn new(config: RtspConfig) -> Self {
         Self {
             config,
+            rtcp_sr_interval: DEFAULT_RTCP_SR_INTERVAL,
             metrics: Arc::new(RtspMetrics::new()),
             tracks: HashMap::new(),
         }
+    }
+
+    /// Override the periodic RFC 3550 RTCP Sender Report interval (default `5 s`).
+    ///
+    /// Video SRs are always also emitted on every IDR keyframe, and audio SRs are
+    /// emitted on the first audio frame so clients achieve immediate A/V sync.
+    pub fn with_rtcp_sr_interval(mut self, interval: Duration) -> Self {
+        self.rtcp_sr_interval = interval.max(Duration::from_millis(1));
+        self
     }
 
     /// Register a video-only stream (e.g. `"sub"` for H.264).
@@ -174,6 +189,7 @@ impl RtspServerBuilder {
             auth: self.config.auth,
             max_clients: self.config.max_clients.max(1),
             mtu: self.config.mtu,
+            rtcp_sr_interval: self.rtcp_sr_interval,
             tracks: self.tracks,
             metrics: self.metrics,
             shutdown,
@@ -194,6 +210,7 @@ struct ServerShared {
     auth: Option<BasicAuth>,
     max_clients: usize,
     mtu: usize,
+    rtcp_sr_interval: Duration,
     tracks: HashMap<String, Arc<TrackState>>,
     metrics: Arc<RtspMetrics>,
     shutdown: Arc<AtomicBool>,
@@ -383,15 +400,16 @@ enum ReadReqResult {
     BadRequest,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 struct TrackSetup {
+    control_url: String,
     rtp_channel: u8,
     rtcp_channel: u8,
     ssrc: u32,
 }
 
 #[inline]
-fn channels_overlap(rtp: u8, rtcp: u8, other: TrackSetup) -> bool {
+fn channels_overlap(rtp: u8, rtcp: u8, other: &TrackSetup) -> bool {
     rtp == other.rtp_channel
         || rtp == other.rtcp_channel
         || rtcp == other.rtp_channel
@@ -557,9 +575,13 @@ fn handle_client(stream: TcpStream, shared: Arc<ServerShared>, _slot: ConnSlotGu
 
                 // Reject colliding interleaved RTP or RTCP channels between video and audio (M4).
                 let channel_conflict = if is_audio {
-                    video_setup.is_some_and(|v| channels_overlap(ch_rtp, ch_rtcp, v))
+                    video_setup
+                        .as_ref()
+                        .is_some_and(|v| channels_overlap(ch_rtp, ch_rtcp, v))
                 } else {
-                    audio_setup.is_some_and(|a| channels_overlap(ch_rtp, ch_rtcp, a))
+                    audio_setup
+                        .as_ref()
+                        .is_some_and(|a| channels_overlap(ch_rtp, ch_rtcp, a))
                 };
                 if channel_conflict {
                     if let Ok(mut w) = writer.lock() {
@@ -582,7 +604,9 @@ fn handle_client(stream: TcpStream, shared: Arc<ServerShared>, _slot: ConnSlotGu
                     )
                 });
                 let ssrc = shared.next_ssrc.fetch_add(1, Ordering::Relaxed);
+                let control_url = canonical_track_url(&req.uri, if is_audio { 1 } else { 0 });
                 let ts = TrackSetup {
+                    control_url,
                     rtp_channel: ch_rtp,
                     rtcp_channel: ch_rtcp,
                     ssrc,
@@ -671,21 +695,45 @@ fn handle_client(stream: TcpStream, shared: Arc<ServerShared>, _slot: ConnSlotGu
                 // lands cleanly in this client's subscriber queue.
                 let sub = track.subscribe(video_setup.is_some(), audio_setup.is_some());
                 let init_seq: u16 = 1;
-                let base_uri = req.uri.trim_end_matches('/');
+
+                // RFC 2326 §12.33 RTP-Info: derive every track's `rtptime` from one shared
+                // microsecond instant (`ref_us`) so multi-track `PLAY` reports zero initial
+                // A/V clock skew across 90 kHz video and 16 kHz audio.
+                let v_us = if video_setup.is_some() {
+                    track.latest_timestamp_us()
+                } else {
+                    None
+                };
+                let a_us = if audio_setup.is_some() {
+                    track.audio_state().and_then(|a| a.latest_timestamp_us())
+                } else {
+                    None
+                };
+                let ref_us = match (v_us, a_us) {
+                    (Some(v), Some(a)) => v.max(a),
+                    (Some(v), None) => v,
+                    (None, Some(a)) => a,
+                    (None, None) => 0,
+                };
 
                 let mut rtp_info_parts: Vec<String> = Vec::with_capacity(2);
-                if video_setup.is_some() {
-                    let vts = track.latest_rtp_timestamp();
+                if let Some(ref v) = video_setup
+                    && matches!(play_track_id, None | Some(0))
+                {
+                    let vts = timestamp_us_to_rtp_90khz(ref_us);
                     rtp_info_parts.push(format!(
-                        "url={base_uri}/trackID=0;seq={init_seq};rtptime={vts}"
+                        "url={};seq={init_seq};rtptime={vts}",
+                        v.control_url
                     ));
                 }
-                if audio_setup.is_some()
+                if let Some(ref a) = audio_setup
+                    && matches!(play_track_id, None | Some(1))
                     && let Some(audio) = track.audio_state()
                 {
-                    let ats = audio.latest_rtp_timestamp();
+                    let ats = timestamp_us_to_rtp_clock(ref_us, audio.codec().sample_rate());
                     rtp_info_parts.push(format!(
-                        "url={base_uri}/trackID=1;seq={init_seq};rtptime={ats}"
+                        "url={};seq={init_seq};rtptime={ats}",
+                        a.control_url
                     ));
                 }
                 let rtp_info = rtp_info_parts.join(",");
@@ -1023,10 +1071,14 @@ fn run_playing_session(
         })
         .ok();
 
+    let video_rtcp_ch = video_setup.as_ref().map(|v| v.rtcp_channel);
+    let audio_rtcp_ch = audio_setup.as_ref().map(|a| a.rtcp_channel);
     let mut video_pkt = video_setup
+        .as_ref()
         .map(|v| RtpPacketizer::new(track.codec(), v.ssrc, init_seq, v.rtp_channel, shared.mtu));
-    let mut audio_pkt =
-        audio_setup.map(|a| AacRtpPacketizer::new(a.ssrc, init_seq, a.rtp_channel, shared.mtu));
+    let mut audio_pkt = audio_setup
+        .as_ref()
+        .map(|a| AacRtpPacketizer::new(a.ssrc, init_seq, a.rtp_channel, shared.mtu));
 
     let scratch_cap = video_pkt
         .as_ref()
@@ -1037,6 +1089,10 @@ fn run_playing_session(
                 .map_or(0, AacRtpPacketizer::max_interleaved_packet_len),
         );
     let mut scratch = Vec::with_capacity(scratch_cap);
+    let mut ntp_anchor: Option<NtpClockAnchor> = None;
+    let mut last_video_sr: Option<Instant> = None;
+    let mut last_audio_sr: Option<Instant> = None;
+    let sr_interval = shared.rtcp_sr_interval;
 
     while !stop_client.load(Ordering::Relaxed) && !shared.shutdown.load(Ordering::Relaxed) {
         match sub.inbox().pop_wait(SENDER_WAIT_INTERVAL) {
@@ -1049,24 +1105,51 @@ fn run_playing_session(
                 };
                 let nal_count = frame.nal_count();
                 let mut write_failed = false;
+                let mut emitted_pkts = 0usize;
 
                 for idx in 0..nal_count {
                     let nal = frame.nal(idx);
                     let is_last = idx + 1 == nal_count;
-                    let res = pkt.packetize_nal(
+                    match pkt.packetize_nal(
                         nal,
                         frame.rtp_timestamp,
                         is_last,
                         &mut scratch,
                         |packet| write_interleaved_packet(&writer, &shared.metrics, packet),
-                    );
-                    if res.is_err() {
-                        write_failed = true;
-                        break;
+                    ) {
+                        Ok(n) => emitted_pkts += n,
+                        Err(_) => {
+                            write_failed = true;
+                            break;
+                        }
                     }
                 }
                 if write_failed {
                     break;
+                }
+
+                // Emit RFC 3550 compound RTCP SR+SDES on every IDR keyframe and
+                // periodically every `sr_interval` (~5 s) on the negotiated RTCP channel.
+                if emitted_pkts > 0
+                    && let Some(rtcp_ch) = video_rtcp_ch
+                    && (frame.is_keyframe
+                        || last_video_sr.is_none_or(|t| t.elapsed() >= sr_interval))
+                {
+                    let anchor =
+                        *ntp_anchor.get_or_insert_with(|| NtpClockAnchor::now(frame.timestamp_us));
+                    let ntp = anchor.ntp_for_media_us(frame.timestamp_us);
+                    let sr = encode_interleaved_sr(
+                        rtcp_ch,
+                        pkt.ssrc(),
+                        ntp,
+                        frame.rtp_timestamp,
+                        pkt.packets_sent(),
+                        pkt.octets_sent(),
+                    );
+                    if write_interleaved_rtcp(&writer, &shared.metrics, &sr).is_err() {
+                        break;
+                    }
+                    last_video_sr = Some(Instant::now());
                 }
             }
             PopItem::Audio(frame) => {
@@ -1076,12 +1159,37 @@ fn run_playing_session(
                 let Some(ref mut pkt) = audio_pkt else {
                     continue;
                 };
-                let res =
-                    pkt.packetize_au(&frame.data, frame.rtp_timestamp, &mut scratch, |packet| {
-                        write_interleaved_packet(&writer, &shared.metrics, packet)
-                    });
-                if res.is_err() {
-                    break;
+                let emitted = match pkt.packetize_au(
+                    &frame.data,
+                    frame.rtp_timestamp,
+                    &mut scratch,
+                    |packet| write_interleaved_packet(&writer, &shared.metrics, packet),
+                ) {
+                    Ok(n) => n,
+                    Err(_) => break,
+                };
+
+                // Emit RFC 3550 compound RTCP SR+SDES on the first audio frame (for instant
+                // A/V lip-sync lock) and periodically every `sr_interval` (~5 s).
+                if emitted > 0
+                    && let Some(rtcp_ch) = audio_rtcp_ch
+                    && last_audio_sr.is_none_or(|t| t.elapsed() >= sr_interval)
+                {
+                    let anchor =
+                        *ntp_anchor.get_or_insert_with(|| NtpClockAnchor::now(frame.timestamp_us));
+                    let ntp = anchor.ntp_for_media_us(frame.timestamp_us);
+                    let sr = encode_interleaved_sr(
+                        rtcp_ch,
+                        pkt.ssrc(),
+                        ntp,
+                        frame.rtp_timestamp,
+                        pkt.packets_sent(),
+                        pkt.octets_sent(),
+                    );
+                    if write_interleaved_rtcp(&writer, &shared.metrics, &sr).is_err() {
+                        break;
+                    }
+                    last_audio_sr = Some(Instant::now());
                 }
             }
             PopItem::Timeout => continue,
@@ -1114,6 +1222,38 @@ fn write_interleaved_packet(
         .bytes_sent
         .fetch_add(packet.len() as u64, Ordering::Relaxed);
     Ok(())
+}
+
+#[inline]
+fn write_interleaved_rtcp(
+    writer: &Mutex<TcpStream>,
+    metrics: &RtspMetrics,
+    packet: &[u8],
+) -> io::Result<()> {
+    write_interleaved_packet(writer, metrics, packet)?;
+    metrics.rtcp_sr_sent.fetch_add(1, Ordering::Relaxed);
+    Ok(())
+}
+
+/// Build the canonical track control URL for RFC 2326 `RTP-Info` from a `SETUP` URI.
+///
+/// Strips query parameters and trailing slashes, and ensures a single `/trackID=<N>`
+/// suffix without duplicating it when `SETUP` already included `trackID=<N>` or `track<N>`.
+fn canonical_track_url(setup_uri: &str, track_id: u32) -> String {
+    let without_query = setup_uri
+        .split('?')
+        .next()
+        .unwrap_or(setup_uri)
+        .trim_end_matches('/');
+    if let Some((_, last)) = without_query.rsplit_once('/')
+        && (last.starts_with("trackID=")
+            || (last.starts_with("track")
+                && last[5..].chars().all(|c| c.is_ascii_digit())
+                && last.len() > 5))
+    {
+        return without_query.to_owned();
+    }
+    format!("{without_query}/trackID={track_id}")
 }
 
 fn write_simple_response(
@@ -1392,6 +1532,22 @@ mod tests {
         assert_eq!(
             parse_tcp_transport("RTP/AVP;unicast;client_port=5000-5001"),
             None
+        );
+    }
+
+    #[test]
+    fn canonical_track_url_avoids_duplicate_track_id_and_strips_query() {
+        assert_eq!(
+            canonical_track_url("rtsp://10.0.0.1:554/main/trackID=0", 0),
+            "rtsp://10.0.0.1:554/main/trackID=0"
+        );
+        assert_eq!(
+            canonical_track_url("rtsp://10.0.0.1:554/main/trackID=1?token=abc", 1),
+            "rtsp://10.0.0.1:554/main/trackID=1"
+        );
+        assert_eq!(
+            canonical_track_url("rtsp://10.0.0.1:554/main/?video=1", 0),
+            "rtsp://10.0.0.1:554/main/trackID=0"
         );
     }
 }

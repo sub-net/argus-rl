@@ -20,6 +20,7 @@ pub struct RtspMetrics {
     pub(crate) packets_sent: AtomicU64,
     pub(crate) bytes_sent: AtomicU64,
     pub(crate) dropped_frames: AtomicU64,
+    pub(crate) rtcp_sr_sent: AtomicU64,
 }
 
 impl RtspMetrics {
@@ -33,13 +34,13 @@ impl RtspMetrics {
         self.active_clients.load(Ordering::Relaxed)
     }
 
-    /// Total interleaved RTP packets written across all clients (video + audio).
+    /// Total interleaved RTP/RTCP packets written across all clients (video + audio).
     #[inline]
     pub fn packets_sent(&self) -> u64 {
         self.packets_sent.load(Ordering::Relaxed)
     }
 
-    /// Total bytes written (including 4-byte `$` interleaved headers and RTP headers).
+    /// Total bytes written (including 4-byte `$` interleaved headers and RTP/RTCP headers).
     #[inline]
     pub fn bytes_sent(&self) -> u64 {
         self.bytes_sent.load(Ordering::Relaxed)
@@ -50,11 +51,18 @@ impl RtspMetrics {
     pub fn dropped_frames(&self) -> u64 {
         self.dropped_frames.load(Ordering::Relaxed)
     }
+
+    /// Total compound RFC 3550 RTCP Sender Reports transmitted across all clients.
+    #[inline]
+    pub fn rtcp_sr_sent(&self) -> u64 {
+        self.rtcp_sr_sent.load(Ordering::Relaxed)
+    }
 }
 
 /// Shared encoded video access unit fanned out to video subscribers of a stream.
 #[derive(Debug)]
 pub(crate) struct QueuedFrame {
+    pub timestamp_us: u64,
     pub rtp_timestamp: u32,
     pub is_keyframe: bool,
     data: Vec<u8>,
@@ -77,6 +85,7 @@ impl QueuedFrame {
 /// Shared encoded AAC-LC audio access unit (raw AU, ADTS already stripped).
 #[derive(Debug)]
 pub(crate) struct QueuedAudioFrame {
+    pub timestamp_us: u64,
     pub rtp_timestamp: u32,
     pub data: Vec<u8>,
 }
@@ -237,6 +246,8 @@ fn pop_next_ready(inner: &mut InboxInner) -> Option<PopItem> {
 /// Optional callback invoked when a client issues `PLAY` on a video track (e.g. `request_iframe`).
 pub type OnPlayCallback = Arc<dyn Fn() + Send + Sync>;
 
+const NO_TIMESTAMP_US: u64 = u64::MAX;
+
 pub(crate) struct AudioTrackState {
     name: String,
     codec: AudioCodec,
@@ -245,6 +256,7 @@ pub(crate) struct AudioTrackState {
     active_subs: AtomicUsize,
     dropped_frames: AtomicU64,
     latest_rtp_ts: AtomicU32,
+    latest_ts_us: AtomicU64,
 }
 
 impl AudioTrackState {
@@ -257,6 +269,7 @@ impl AudioTrackState {
             active_subs: AtomicUsize::new(0),
             dropped_frames: AtomicU64::new(0),
             latest_rtp_ts: AtomicU32::new(0),
+            latest_ts_us: AtomicU64::new(NO_TIMESTAMP_US),
         }
     }
 
@@ -266,8 +279,9 @@ impl AudioTrackState {
     }
 
     #[inline]
-    pub fn latest_rtp_timestamp(&self) -> u32 {
-        self.latest_rtp_ts.load(Ordering::Relaxed)
+    pub fn latest_timestamp_us(&self) -> Option<u64> {
+        let v = self.latest_ts_us.load(Ordering::Relaxed);
+        if v == NO_TIMESTAMP_US { None } else { Some(v) }
     }
 
     fn add_subscriber(&self, inbox: &Arc<ClientInbox>) {
@@ -301,6 +315,8 @@ impl AudioTrackState {
     pub fn push_aac_slices(&self, timestamp_us: u64, first: &[u8], second: &[u8]) {
         let rtp_ts = timestamp_us_to_rtp_clock(timestamp_us, self.codec.sample_rate());
         self.latest_rtp_ts.store(rtp_ts, Ordering::Relaxed);
+        self.latest_ts_us
+            .store(timestamp_us.min(NO_TIMESTAMP_US - 1), Ordering::Relaxed);
 
         let total_len = first.len() + second.len();
         if total_len == 0 {
@@ -334,6 +350,7 @@ impl AudioTrackState {
         };
 
         let frame = Arc::new(QueuedAudioFrame {
+            timestamp_us,
             rtp_timestamp: rtp_ts,
             data: raw_data,
         });
@@ -360,6 +377,7 @@ pub(crate) struct TrackState {
     active_subs: AtomicUsize,
     dropped_frames: AtomicU64,
     latest_rtp_ts: AtomicU32,
+    latest_ts_us: AtomicU64,
     audio: Option<Arc<AudioTrackState>>,
 }
 
@@ -386,6 +404,7 @@ impl TrackState {
             active_subs: AtomicUsize::new(0),
             dropped_frames: AtomicU64::new(0),
             latest_rtp_ts: AtomicU32::new(0),
+            latest_ts_us: AtomicU64::new(NO_TIMESTAMP_US),
             audio,
         }
     }
@@ -406,8 +425,9 @@ impl TrackState {
     }
 
     #[inline]
-    pub fn latest_rtp_timestamp(&self) -> u32 {
-        self.latest_rtp_ts.load(Ordering::Relaxed)
+    pub fn latest_timestamp_us(&self) -> Option<u64> {
+        let v = self.latest_ts_us.load(Ordering::Relaxed);
+        if v == NO_TIMESTAMP_US { None } else { Some(v) }
     }
 
     pub fn build_sdp(&self) -> String {
@@ -491,6 +511,8 @@ impl TrackState {
     pub fn push_annexb_frame(&self, timestamp_us: u64, packs: &[(&[u8], &[u8])]) {
         let rtp_ts = timestamp_us_to_rtp_90khz(timestamp_us);
         self.latest_rtp_ts.store(rtp_ts, Ordering::Relaxed);
+        self.latest_ts_us
+            .store(timestamp_us.min(NO_TIMESTAMP_US - 1), Ordering::Relaxed);
 
         let mut saw_vps = false;
         let mut saw_sps = false;
@@ -599,6 +621,7 @@ impl TrackState {
         }
 
         let frame = Arc::new(QueuedFrame {
+            timestamp_us,
             rtp_timestamp: rtp_ts,
             is_keyframe,
             data,

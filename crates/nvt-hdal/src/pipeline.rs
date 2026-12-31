@@ -10,27 +10,31 @@
 //! 6. `StartedVideoCap`, `StartedVideoProc`, `StartedVideoEnc` (`start` [+ `BUFINFO`/`mmap`] / Drop: `stop` [+ `munmap`])
 
 use core::ffi::c_void;
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use nvt_hdal_sys::{
     HD_COMMON_INIT_PRIMARY, HD_COMMON_MEM_COMMON_POOL, HD_COMMON_MEM_DDR_ID_0,
     HD_COMMON_MEM_USER_DEFINIED_POOL, HD_COMMON_MEM_WIRE_MAX_POOLS, HD_ERR_NOT_START,
-    HD_VIDEOCAP_PARAM_CTRL, HD_VIDEOCAP_PARAM_DRV_CONFIG, HD_VIDEOCAP_PARAM_FUNC_CONFIG,
-    HD_VIDEOCAP_PARAM_IN, HD_VIDEOCAP_PARAM_IN_CROP, HD_VIDEOCAP_PARAM_OUT, HD_VIDEOENC_BS_SIGN,
+    HD_RC_MODE_CBR, HD_RC_MODE_FIXQP, HD_RC_MODE_VBR, HD_VIDEOCAP_PARAM_CTRL,
+    HD_VIDEOCAP_PARAM_DRV_CONFIG, HD_VIDEOCAP_PARAM_FUNC_CONFIG, HD_VIDEOCAP_PARAM_IN,
+    HD_VIDEOCAP_PARAM_IN_CROP, HD_VIDEOCAP_PARAM_OUT, HD_VIDEOENC_BS_SIGN,
     HD_VIDEOENC_PARAM_BUFINFO, HD_VIDEOENC_PARAM_FUNC_CONFIG, HD_VIDEOENC_PARAM_IN,
-    HD_VIDEOENC_PARAM_OUT_ENC_PARAM, HD_VIDEOENC_PARAM_OUT_RATE_CONTROL,
+    HD_VIDEOENC_PARAM_IN_FRC, HD_VIDEOENC_PARAM_OUT_ENC_PARAM, HD_VIDEOENC_PARAM_OUT_RATE_CONTROL,
     HD_VIDEOENC_PARAM_OUT_REQUEST_IFRAME, HD_VIDEOENC_PARAM_OUT_TRIG_SNAPSHOT,
-    HD_VIDEOENC_PARAM_PATH_CONFIG, HD_VIDEOPROC_PARAM_CTRL, HD_VIDEOPROC_PARAM_DEV_CONFIG,
-    HD_VIDEOPROC_PARAM_FUNC_CONFIG, HD_VIDEOPROC_PARAM_IN, HD_VIDEOPROC_PARAM_OUT,
+    HD_VIDEOENC_PARAM_PATH_CONFIG, HD_VIDEOPROC_MAX_HW_MASKS, HD_VIDEOPROC_PARAM_CTRL,
+    HD_VIDEOPROC_PARAM_DEV_CONFIG, HD_VIDEOPROC_PARAM_FUNC_CONFIG, HD_VIDEOPROC_PARAM_IN,
+    HD_VIDEOPROC_PARAM_IN_MASK_ATTR, HD_VIDEOPROC_PARAM_OUT, HD_VIDEOPROC_PARAM_OUT_FRC,
     HDAL_MEDIA_BUDGET_BYTES, HdCommonMemInitConfig, HdCommonMemPoolInfo, HdCommonMemVbBlk,
     HdH26xEncRcCbr, HdH26xEncRcFixQp, HdH26xEncRcVbr, HdH26xEncRequestIframe,
-    HdH26xEncTrigSnapshot, HdPathId, HdVideocapCrop, HdVideocapCtrl, HdVideocapDrvConfig,
-    HdVideocapFuncConfig, HdVideocapIn, HdVideocapOut, HdVideoencBs, HdVideoencBufInfo,
-    HdVideoencFuncConfig, HdVideoencIn, HdVideoencOutH26x, HdVideoencOutJpeg, HdVideoencPathConfig,
-    HdVideoprocCtrl, HdVideoprocDevConfig, HdVideoprocFuncConfigCtrl, HdVideoprocFuncConfigPath,
-    HdVideoprocIn, HdVideoprocOut, POOL_BLK_AUDIO_SMALL, POOL_BLK_RAW12_4K, POOL_BLK_YUV420_4K,
-    POOL_BLK_YUV420_640X360, hd_videoenc_min_snapshot_buf_size, is_invalid_vb_blk,
+    HdH26xEncTrigSnapshot, HdOsgMaskAttr, HdPathId, HdVideoFrc, HdVideocapCrop, HdVideocapCtrl,
+    HdVideocapDrvConfig, HdVideocapFuncConfig, HdVideocapIn, HdVideocapOut, HdVideoencBs,
+    HdVideoencBufInfo, HdVideoencFuncConfig, HdVideoencIn, HdVideoencOutH26x, HdVideoencOutJpeg,
+    HdVideoencPathConfig, HdVideoprocCtrl, HdVideoprocDevConfig, HdVideoprocFuncConfigCtrl,
+    HdVideoprocFuncConfigPath, HdVideoprocIn, HdVideoprocOut, POOL_BLK_AUDIO_SMALL,
+    POOL_BLK_RAW12_4K, POOL_BLK_YUV420_4K, POOL_BLK_YUV420_640X360,
+    hd_videoenc_min_snapshot_buf_size, hd_videoproc_in, hd_videoproc_in_mask, is_invalid_vb_blk,
 };
 
 use crate::backend::HdalBackend;
@@ -574,6 +578,242 @@ impl<B: HdalBackend> VideoProc<B> {
             out_id,
         })
     }
+
+    /// Creates a thread-safe, cloneable hardware privacy-mask controller for `VIDEOPROC_<dev_idx>`
+    /// (up to 8 concurrent IME hardware masks covering main, sub, and snapshot at 0% CPU cost;
+    /// `06` §4 `[V]`).
+    pub fn privacy_mask_controller(&self, dev_idx: u32) -> PrivacyMaskController<B> {
+        PrivacyMaskController::new(Arc::clone(&self.backend), dev_idx)
+    }
+}
+
+/// Axis-aligned rectangle specification for a hardware IME privacy mask (`06` §4.2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PrivacyMaskRect {
+    /// Left X coordinate in sensor/VIDEOPROC input pixels.
+    pub x: i32,
+    /// Top Y coordinate in sensor/VIDEOPROC input pixels.
+    pub y: i32,
+    /// Width in pixels (must be `> 0`).
+    pub width: u32,
+    /// Height in pixels (must be `> 0`).
+    pub height: u32,
+    /// Fill color as `0x00RRGGBB` (e.g. `0x0000_0000` for solid black).
+    pub color_rgb: u32,
+    /// Opacity `0..=255` (`255` = fully opaque).
+    pub alpha: u32,
+}
+
+impl PrivacyMaskRect {
+    #[inline]
+    pub const fn into_attr(self) -> HdOsgMaskAttr {
+        HdOsgMaskAttr::solid_rect(
+            self.x,
+            self.y,
+            self.width,
+            self.height,
+            self.color_rgb,
+            self.alpha,
+        )
+    }
+}
+
+struct ActivePrivacyMask {
+    path_id: HdPathId,
+    attr: HdOsgMaskAttr,
+}
+
+struct PrivacyMaskInner<B: HdalBackend> {
+    backend: Arc<B>,
+    dev_idx: u32,
+    regions: Mutex<BTreeMap<u32, ActivePrivacyMask>>,
+}
+
+impl<B: HdalBackend> Drop for PrivacyMaskInner<B> {
+    fn drop(&mut self) {
+        let mut map = self.regions.lock().unwrap_or_else(|e| e.into_inner());
+        for slot in map.values() {
+            let _ = self.backend.videoproc_stop(slot.path_id);
+            let _ = self.backend.videoproc_close(slot.path_id);
+        }
+        map.clear();
+    }
+}
+
+/// Thread-safe, `'static`, cloneable controller for up to 8 hardware IME privacy masks
+/// (`rgn = 0..7`) on `VIDEOPROC_<dev_idx>` (`06` §4 `[V]`).
+///
+/// Works identically across `LibHdalBackend`, `DirectIoctlBackend` (`/proc/nvt_videosprite`),
+/// and `MockBackend`. Automatically stops and closes any remaining active regions when the last
+/// clone drops.
+pub struct PrivacyMaskController<B: HdalBackend> {
+    inner: Arc<PrivacyMaskInner<B>>,
+}
+
+impl<B: HdalBackend> Clone for PrivacyMaskController<B> {
+    fn clone(&self) -> Self {
+        Self {
+            inner: Arc::clone(&self.inner),
+        }
+    }
+}
+
+impl<B: HdalBackend> PrivacyMaskController<B> {
+    /// Maximum concurrent hardware IME privacy mask slots (`0..8`).
+    pub const MAX_REGIONS: usize = HD_VIDEOPROC_MAX_HW_MASKS as usize;
+
+    fn new(backend: Arc<B>, dev_idx: u32) -> Self {
+        Self {
+            inner: Arc::new(PrivacyMaskInner {
+                backend,
+                dev_idx,
+                regions: Mutex::new(BTreeMap::new()),
+            }),
+        }
+    }
+
+    /// Enables or live-updates a solid rectangular privacy mask in slot `rgn` (`0..8`).
+    pub fn set_rect(&self, rgn: u32, rect: PrivacyMaskRect) -> Result<()> {
+        if rect.width == 0 || rect.height == 0 {
+            return Err(HdalError::InvalidConfig(
+                "PrivacyMaskRect width and height must be > 0",
+            ));
+        }
+        self.set_mask(rgn, rect.into_attr())
+    }
+
+    /// Enables or live-updates an arbitrary convex quad `HdOsgMaskAttr` in slot `rgn` (`0..8`).
+    pub fn set_mask(&self, rgn: u32, attr: HdOsgMaskAttr) -> Result<()> {
+        if rgn >= HD_VIDEOPROC_MAX_HW_MASKS {
+            return Err(HdalError::InvalidConfig(
+                "privacy mask region index out of range 0..8",
+            ));
+        }
+        let mut map = self.inner.regions.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(existing) = map.get_mut(&rgn) {
+            let rc = unsafe {
+                self.inner.backend.videoproc_set(
+                    existing.path_id,
+                    HD_VIDEOPROC_PARAM_IN_MASK_ATTR,
+                    (&raw const attr).cast::<c_void>(),
+                )
+            };
+            check("hd_videoproc_set(IN_MASK_ATTR)", rc)?;
+            check(
+                "hd_videoproc_start(mask update)",
+                self.inner.backend.videoproc_start(existing.path_id),
+            )?;
+            existing.attr = attr;
+            return Ok(());
+        }
+
+        let in_id = hd_videoproc_in(self.inner.dev_idx, 0);
+        let mask_port = hd_videoproc_in_mask(self.inner.dev_idx, rgn);
+        let mut path_id = 0;
+        check(
+            "hd_videoproc_open(mask)",
+            self.inner
+                .backend
+                .videoproc_open(in_id, mask_port, &mut path_id),
+        )?;
+        let set_rc = unsafe {
+            self.inner.backend.videoproc_set(
+                path_id,
+                HD_VIDEOPROC_PARAM_IN_MASK_ATTR,
+                (&raw const attr).cast::<c_void>(),
+            )
+        };
+        if let Err(e) = check("hd_videoproc_set(IN_MASK_ATTR)", set_rc) {
+            let _ = self.inner.backend.videoproc_close(path_id);
+            return Err(e);
+        }
+        if let Err(e) = check(
+            "hd_videoproc_start(mask)",
+            self.inner.backend.videoproc_start(path_id),
+        ) {
+            let _ = self.inner.backend.videoproc_close(path_id);
+            return Err(e);
+        }
+        map.insert(rgn, ActivePrivacyMask { path_id, attr });
+        Ok(())
+    }
+
+    /// Disables and closes privacy mask slot `rgn` (`0..8`). Idempotent if already cleared.
+    pub fn clear(&self, rgn: u32) -> Result<()> {
+        if rgn >= HD_VIDEOPROC_MAX_HW_MASKS {
+            return Err(HdalError::InvalidConfig(
+                "privacy mask region index out of range 0..8",
+            ));
+        }
+        let mut map = self.inner.regions.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(slot) = map.remove(&rgn) else {
+            return Ok(());
+        };
+        let stop_res = check(
+            "hd_videoproc_stop(mask)",
+            self.inner.backend.videoproc_stop(slot.path_id),
+        );
+        let close_res = check(
+            "hd_videoproc_close(mask)",
+            self.inner.backend.videoproc_close(slot.path_id),
+        );
+        stop_res.and(close_res)
+    }
+
+    /// Disables and closes all active privacy mask slots.
+    pub fn clear_all(&self) -> Result<()> {
+        let mut map = self.inner.regions.lock().unwrap_or_else(|e| e.into_inner());
+        let mut first_err: Option<HdalError> = None;
+        let drained: Vec<ActivePrivacyMask> = map
+            .values()
+            .map(|s| ActivePrivacyMask {
+                path_id: s.path_id,
+                attr: s.attr,
+            })
+            .collect();
+        map.clear();
+        for slot in drained {
+            if let Err(e) = check(
+                "hd_videoproc_stop(mask)",
+                self.inner.backend.videoproc_stop(slot.path_id),
+            ) && first_err.is_none()
+            {
+                first_err = Some(e);
+            }
+            if let Err(e) = check(
+                "hd_videoproc_close(mask)",
+                self.inner.backend.videoproc_close(slot.path_id),
+            ) && first_err.is_none()
+            {
+                first_err = Some(e);
+            }
+        }
+        match first_err {
+            Some(e) => Err(e),
+            None => Ok(()),
+        }
+    }
+
+    /// Returns the currently configured mask attributes for `rgn`, if active.
+    pub fn get(&self, rgn: u32) -> Option<HdOsgMaskAttr> {
+        self.inner
+            .regions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&rgn)
+            .map(|s| s.attr)
+    }
+
+    /// Lists all active `(rgn, attr)` privacy masks sorted by region index.
+    pub fn active_regions(&self) -> Vec<(u32, HdOsgMaskAttr)> {
+        self.inner
+            .regions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .map(|(&rgn, s)| (rgn, s.attr))
+            .collect()
+    }
 }
 
 impl<B: HdalBackend> Drop for VideoProc<B> {
@@ -675,12 +915,28 @@ impl<B: HdalBackend> VideoProcPath<B> {
         check("hd_videoproc_set(FUNC_CONFIG path)", rc)
     }
 
+    /// Sets output frame-rate control (`HD_VIDEOPROC_PARAM_OUT_FRC`, id 10; `05` §4 `[V]`).
+    pub fn set_out_frc(&self, frc: HdVideoFrc) -> Result<()> {
+        let rc = unsafe {
+            self.backend.videoproc_set(
+                self.path_id,
+                HD_VIDEOPROC_PARAM_OUT_FRC,
+                (&raw const frc).cast::<c_void>(),
+            )
+        };
+        check("hd_videoproc_set(OUT_FRC)", rc)
+    }
+
     pub fn start(&self) -> Result<StartedVideoProc<'_, B>> {
         check(
             "hd_videoproc_start",
             self.backend.videoproc_start(self.path_id),
         )?;
-        Ok(StartedVideoProc { path: self })
+        Ok(StartedVideoProc {
+            path: self,
+            ctrl_lock: Arc::new(Mutex::new(())),
+            active: Arc::new(AtomicBool::new(true)),
+        })
     }
 }
 
@@ -701,12 +957,105 @@ impl<B: HdalBackend> Drop for VideoProcBind<B> {
     }
 }
 
+/// Thread-safe, `'static`, cloneable control handle for a running `VideoProc` output path.
+///
+/// Supports live output FPS decimation updates (`HD_VIDEOPROC_PARAM_OUT_FRC` + `start()` flush;
+/// `05` §4 `[V]`) serialized cleanly against `StartedVideoProc::Drop`.
+pub struct VideoProcControl<B: HdalBackend> {
+    backend: Arc<B>,
+    path_id: HdPathId,
+    ctrl_lock: Arc<Mutex<()>>,
+    active: Arc<AtomicBool>,
+}
+
+impl<B: HdalBackend> Clone for VideoProcControl<B> {
+    fn clone(&self) -> Self {
+        Self {
+            backend: Arc::clone(&self.backend),
+            path_id: self.path_id,
+            ctrl_lock: Arc::clone(&self.ctrl_lock),
+            active: Arc::clone(&self.active),
+        }
+    }
+}
+
+impl<B: HdalBackend> VideoProcControl<B> {
+    #[inline]
+    pub fn path_id(&self) -> HdPathId {
+        self.path_id
+    }
+
+    #[inline]
+    pub fn is_active(&self) -> bool {
+        self.active.load(Ordering::Acquire)
+    }
+
+    /// Updates output FPS decimation live (`HD_VIDEOPROC_PARAM_OUT_FRC` + `hd_videoproc_start`).
+    ///
+    /// Pass `dst_fps == 0 || src_fps == 0` for passthrough (`frc = 0`), or e.g. `(15, 25)` to
+    /// decimate a 25 fps sensor stream to 15 fps without stopping the pipeline (`05` §4 `[V]`).
+    pub fn update_out_frc(&self, dst_fps: u32, src_fps: u32) -> Result<()> {
+        let _guard = self.ctrl_lock.lock().unwrap_or_else(|e| e.into_inner());
+        if !self.active.load(Ordering::Acquire) {
+            return Err(HdalError::Api {
+                op: "update_out_frc",
+                code: HD_ERR_NOT_START,
+            });
+        }
+        let frc = if dst_fps == 0 || src_fps == 0 {
+            HdVideoFrc::passthrough()
+        } else {
+            HdVideoFrc::ratio(dst_fps, src_fps)
+        };
+        let rc = unsafe {
+            self.backend.videoproc_set(
+                self.path_id,
+                HD_VIDEOPROC_PARAM_OUT_FRC,
+                (&raw const frc).cast::<c_void>(),
+            )
+        };
+        check("hd_videoproc_set(OUT_FRC)", rc)?;
+        check(
+            "hd_videoproc_start(commit OUT_FRC)",
+            self.backend.videoproc_start(self.path_id),
+        )
+    }
+}
+
 pub struct StartedVideoProc<'a, B: HdalBackend> {
     path: &'a VideoProcPath<B>,
+    ctrl_lock: Arc<Mutex<()>>,
+    active: Arc<AtomicBool>,
+}
+
+impl<B: HdalBackend> StartedVideoProc<'_, B> {
+    #[inline]
+    pub fn path_id(&self) -> HdPathId {
+        self.path.path_id
+    }
+
+    /// Returns a cloneable, `'static` control handle for live `OUT_FRC` updates.
+    pub fn control_handle(&self) -> VideoProcControl<B> {
+        VideoProcControl {
+            backend: Arc::clone(&self.path.backend),
+            path_id: self.path.path_id,
+            ctrl_lock: Arc::clone(&self.ctrl_lock),
+            active: Arc::clone(&self.active),
+        }
+    }
+
+    /// Updates output FPS decimation live (`OUT_FRC` + `start()` flush; `05` §4 `[V]`).
+    pub fn update_out_frc(&self, dst_fps: u32, src_fps: u32) -> Result<()> {
+        self.control_handle().update_out_frc(dst_fps, src_fps)
+    }
 }
 
 impl<B: HdalBackend> Drop for StartedVideoProc<'_, B> {
     fn drop(&mut self) {
+        {
+            let _guard = self.ctrl_lock.lock().unwrap_or_else(|e| e.into_inner());
+            self.active.store(false, Ordering::Release);
+        }
         let _ = self.path.backend.videoproc_stop(self.path.path_id);
     }
 }
@@ -735,6 +1084,7 @@ impl<B: HdalBackend> VideoEnc<B> {
         Ok(VideoEncPath {
             backend: Arc::clone(&self.backend),
             path_id,
+            last_out_h26x: Arc::new(Mutex::new(None)),
         })
     }
 
@@ -759,6 +1109,7 @@ impl<B: HdalBackend> Drop for VideoEnc<B> {
 pub struct VideoEncPath<B: HdalBackend> {
     backend: Arc<B>,
     path_id: HdPathId,
+    last_out_h26x: Arc<Mutex<Option<HdVideoencOutH26x>>>,
 }
 
 impl<B: HdalBackend> VideoEncPath<B> {
@@ -796,7 +1147,21 @@ impl<B: HdalBackend> VideoEncPath<B> {
                 (cfg as *const HdVideoencOutH26x).cast::<c_void>(),
             )
         };
-        check("hd_videoenc_set(OUT_ENC_PARAM h26x)", rc)
+        check("hd_videoenc_set(OUT_ENC_PARAM h26x)", rc)?;
+        *self.last_out_h26x.lock().unwrap_or_else(|e| e.into_inner()) = Some(*cfg);
+        Ok(())
+    }
+
+    /// Sets encoder input frame-rate control (`HD_VIDEOENC_PARAM_IN_FRC`, id 24; `05` §4 `[V]`).
+    pub fn set_in_frc(&self, frc: HdVideoFrc) -> Result<()> {
+        let rc = unsafe {
+            self.backend.videoenc_set(
+                self.path_id,
+                HD_VIDEOENC_PARAM_IN_FRC,
+                (&raw const frc).cast::<c_void>(),
+            )
+        };
+        check("hd_videoenc_set(IN_FRC)", rc)
     }
 
     pub fn set_out_jpeg(&self, cfg: &HdVideoencOutJpeg) -> Result<()> {
@@ -915,6 +1280,7 @@ impl<B: HdalBackend> VideoEncPath<B> {
             ctrl_lock: Arc::new(Mutex::new(())),
             active: Arc::new(AtomicBool::new(true)),
             snap_slot: Arc::new(Mutex::new(None)),
+            last_out_h26x: Arc::clone(&self.last_out_h26x),
         })
     }
 }
@@ -968,19 +1334,100 @@ impl<B: HdalBackend> ReusableSnapshotSlot<B> {
     }
 }
 
+/// Rate-control configuration for live H.264/H.265 stream reconfiguration (`05` §4 `[V]`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LiveRateControl {
+    Cbr(HdH26xEncRcCbr),
+    Vbr(HdH26xEncRcVbr),
+    FixQp(HdH26xEncRcFixQp),
+}
+
+impl LiveRateControl {
+    /// Builds a CBR rate-control struct with balanced QP bounds for live reconfiguration.
+    pub const fn cbr(bitrate_bps: u32, fps: u32) -> Self {
+        Self::Cbr(HdH26xEncRcCbr {
+            rc_mode: HD_RC_MODE_CBR,
+            bitrate: bitrate_bps,
+            frame_rate_base: fps,
+            frame_rate_incr: 1,
+            init_i_qp: 26,
+            max_i_qp: 45,
+            min_i_qp: 10,
+            init_p_qp: 28,
+            max_p_qp: 45,
+            min_p_qp: 10,
+            pad: [0; 2],
+            static_time: 4,
+            ip_weight: 0,
+            key_p_period: 0,
+            kp_weight: 0,
+            p2_weight: 0,
+            p3_weight: 0,
+            lt_weight: 0,
+            motion_aq_str: 0,
+            max_frame_size: 0,
+            reserved: [0; 5],
+        })
+    }
+
+    /// Builds a VBR rate-control struct with balanced QP bounds for live reconfiguration.
+    pub const fn vbr(bitrate_bps: u32, fps: u32, change_pos: u32) -> Self {
+        Self::Vbr(HdH26xEncRcVbr {
+            rc_mode: HD_RC_MODE_VBR,
+            bitrate: bitrate_bps,
+            frame_rate_base: fps,
+            frame_rate_incr: 1,
+            init_i_qp: 26,
+            max_i_qp: 45,
+            min_i_qp: 10,
+            init_p_qp: 28,
+            max_p_qp: 45,
+            min_p_qp: 10,
+            pad: [0; 2],
+            static_time: 4,
+            ip_weight: 0,
+            change_pos: if change_pos > 100 { 100 } else { change_pos },
+            key_p_period: 0,
+            kp_weight: 0,
+            p2_weight: 0,
+            p3_weight: 0,
+            lt_weight: 0,
+            motion_aq_str: 0,
+            max_frame_size: 0,
+            reserved: [0; 4],
+        })
+    }
+
+    /// Builds a fixed-QP rate-control struct for live reconfiguration.
+    pub const fn fix_qp(fps: u32, fix_i_qp: u8, fix_p_qp: u8) -> Self {
+        Self::FixQp(HdH26xEncRcFixQp {
+            rc_mode: HD_RC_MODE_FIXQP,
+            frame_rate_base: fps,
+            frame_rate_incr: 1,
+            fix_i_qp: if fix_i_qp > 51 { 51 } else { fix_i_qp },
+            fix_p_qp: if fix_p_qp > 51 { 51 } else { fix_p_qp },
+            pad: [0; 2],
+            reserved: [0; 16],
+        })
+    }
+}
+
 /// Thread-safe, `'static` control handle for a started `VideoEnc` path.
 ///
-/// Can be cloned into RTSP `on_play` callbacks (`request_iframe`) and HTTP `/snapshot.jpg`
-/// handlers (`capture_snapshot`) safely. Serializes control calls with `StartedVideoEnc::Drop`
-/// so no control ioctl can race with or run after `hd_videoenc_stop`, and caches a single
-/// reusable DMA snapshot buffer (`04` §4: flushed via `hd_common_mem_flush_cache` before each
-/// CPU read, unmapped & released strictly before `videoenc_stop` on drop).
+/// Can be cloned into RTSP `on_play` callbacks (`request_iframe`), HTTP `/snapshot.jpg`
+/// handlers (`capture_snapshot`), and live stream control endpoints (`update_rate_control`,
+/// `update_gop`, `update_in_frc`, `reconfigure_stream`) safely. Serializes control calls with
+/// `StartedVideoEnc::Drop` so no control ioctl can race with or run after `hd_videoenc_stop`,
+/// and caches a single reusable DMA snapshot buffer (`04` §4: flushed via
+/// `hd_common_mem_flush_cache` before each CPU read, unmapped & released strictly before
+/// `videoenc_stop` on drop).
 pub struct VideoEncControl<B: HdalBackend> {
     backend: Arc<B>,
     path_id: HdPathId,
     ctrl_lock: Arc<Mutex<()>>,
     active: Arc<AtomicBool>,
     snap_slot: Arc<Mutex<Option<ReusableSnapshotSlot<B>>>>,
+    last_out_h26x: Arc<Mutex<Option<HdVideoencOutH26x>>>,
 }
 
 impl<B: HdalBackend> Clone for VideoEncControl<B> {
@@ -991,6 +1438,7 @@ impl<B: HdalBackend> Clone for VideoEncControl<B> {
             ctrl_lock: Arc::clone(&self.ctrl_lock),
             active: Arc::clone(&self.active),
             snap_slot: Arc::clone(&self.snap_slot),
+            last_out_h26x: Arc::clone(&self.last_out_h26x),
         }
     }
 }
@@ -1031,6 +1479,144 @@ impl<B: HdalBackend> VideoEncControl<B> {
         check("hd_videoenc_set(REQUEST_IFRAME)", rc)?;
         check(
             "hd_videoenc_start(commit REQUEST_IFRAME)",
+            self.backend.videoenc_start(self.path_id),
+        )
+    }
+
+    /// Updates encoder rate-control parameters (`CBR` / `VBR` / `FIXQP`) live without stopping
+    /// the stream (`05` §4 `[V]`: `hd_videoenc_set(OUT_RATE_CONTROL)` + `hd_videoenc_start()`).
+    pub fn update_rate_control(&self, rc: LiveRateControl) -> Result<()> {
+        self.reconfigure_stream(Some(rc), None, None)
+    }
+
+    /// Updates the encoder GOP interval live without stopping the stream (`05` §4, `11` §5.1 `[V]`).
+    ///
+    /// Requires `set_out_h26x` to have been configured on this path before starting.
+    pub fn update_gop(&self, gop_num: u32) -> Result<()> {
+        if gop_num == 0 || gop_num > 4096 {
+            return Err(HdalError::InvalidConfig(
+                "gop_num must be in range 1..=4096",
+            ));
+        }
+        self.reconfigure_stream(None, Some(gop_num), None)
+    }
+
+    /// Updates encoder input FPS decimation live (`HD_VIDEOENC_PARAM_IN_FRC`, id 24 + `start()`
+    /// flush; `05` §4 `[V]`). Pass `(0, 0)` for passthrough.
+    pub fn update_in_frc(&self, dst_fps: u32, src_fps: u32) -> Result<()> {
+        self.reconfigure_stream(None, None, Some((dst_fps, src_fps)))
+    }
+
+    /// Atomically applies any combination of live GOP, input FRC, and rate-control updates under
+    /// a single control lock and commits with one `hd_videoenc_start(path)` flush (`05` §4 `[V]`).
+    pub fn reconfigure_stream(
+        &self,
+        rc: Option<LiveRateControl>,
+        gop_num: Option<u32>,
+        in_frc: Option<(u32, u32)>,
+    ) -> Result<()> {
+        if let Some(g) = gop_num
+            && (g == 0 || g > 4096)
+        {
+            return Err(HdalError::InvalidConfig(
+                "gop_num must be in range 1..=4096",
+            ));
+        }
+        if let Some(LiveRateControl::Cbr(ref c)) = rc
+            && (c.bitrate == 0 || c.frame_rate_base == 0 || c.frame_rate_incr == 0)
+        {
+            return Err(HdalError::InvalidConfig(
+                "CBR requires non-zero bitrate, frame_rate_base, and frame_rate_incr",
+            ));
+        }
+        if let Some(LiveRateControl::Vbr(ref v)) = rc
+            && (v.bitrate == 0 || v.frame_rate_base == 0 || v.frame_rate_incr == 0)
+        {
+            return Err(HdalError::InvalidConfig(
+                "VBR requires non-zero bitrate, frame_rate_base, and frame_rate_incr",
+            ));
+        }
+        if let Some(LiveRateControl::FixQp(ref f)) = rc
+            && (f.frame_rate_base == 0 || f.frame_rate_incr == 0)
+        {
+            return Err(HdalError::InvalidConfig(
+                "FIXQP requires non-zero frame_rate_base and frame_rate_incr",
+            ));
+        }
+        if rc.is_none() && gop_num.is_none() && in_frc.is_none() {
+            return Ok(());
+        }
+
+        let _guard = self.ctrl_lock.lock().unwrap_or_else(|e| e.into_inner());
+        if !self.active.load(Ordering::Acquire) {
+            return Err(HdalError::Api {
+                op: "reconfigure_stream",
+                code: HD_ERR_NOT_START,
+            });
+        }
+
+        if let Some(new_gop) = gop_num {
+            let mut cached = self.last_out_h26x.lock().unwrap_or_else(|e| e.into_inner());
+            let mut out = cached.ok_or(HdalError::InvalidConfig(
+                "update_gop requires set_out_h26x before start",
+            ))?;
+            out.gop_num = new_gop;
+            let res = unsafe {
+                self.backend.videoenc_set(
+                    self.path_id,
+                    HD_VIDEOENC_PARAM_OUT_ENC_PARAM,
+                    (&raw const out).cast::<c_void>(),
+                )
+            };
+            check("hd_videoenc_set(OUT_ENC_PARAM gop)", res)?;
+            *cached = Some(out);
+        }
+
+        if let Some((dst_fps, src_fps)) = in_frc {
+            let frc = if dst_fps == 0 || src_fps == 0 {
+                HdVideoFrc::passthrough()
+            } else {
+                HdVideoFrc::ratio(dst_fps, src_fps)
+            };
+            let res = unsafe {
+                self.backend.videoenc_set(
+                    self.path_id,
+                    HD_VIDEOENC_PARAM_IN_FRC,
+                    (&raw const frc).cast::<c_void>(),
+                )
+            };
+            check("hd_videoenc_set(IN_FRC)", res)?;
+        }
+
+        if let Some(live_rc) = rc {
+            let res = match live_rc {
+                LiveRateControl::Cbr(cfg) => unsafe {
+                    self.backend.videoenc_set(
+                        self.path_id,
+                        HD_VIDEOENC_PARAM_OUT_RATE_CONTROL,
+                        (&raw const cfg).cast::<c_void>(),
+                    )
+                },
+                LiveRateControl::Vbr(cfg) => unsafe {
+                    self.backend.videoenc_set(
+                        self.path_id,
+                        HD_VIDEOENC_PARAM_OUT_RATE_CONTROL,
+                        (&raw const cfg).cast::<c_void>(),
+                    )
+                },
+                LiveRateControl::FixQp(cfg) => unsafe {
+                    self.backend.videoenc_set(
+                        self.path_id,
+                        HD_VIDEOENC_PARAM_OUT_RATE_CONTROL,
+                        (&raw const cfg).cast::<c_void>(),
+                    )
+                },
+            };
+            check("hd_videoenc_set(OUT_RATE_CONTROL)", res)?;
+        }
+
+        check(
+            "hd_videoenc_start(commit live reconfigure)",
             self.backend.videoenc_start(self.path_id),
         )
     }
@@ -1129,6 +1715,7 @@ pub struct StartedVideoEnc<'a, B: HdalBackend> {
     ctrl_lock: Arc<Mutex<()>>,
     active: Arc<AtomicBool>,
     snap_slot: Arc<Mutex<Option<ReusableSnapshotSlot<B>>>>,
+    last_out_h26x: Arc<Mutex<Option<HdVideoencOutH26x>>>,
 }
 
 impl<'a, B: HdalBackend> StartedVideoEnc<'a, B> {
@@ -1143,8 +1730,8 @@ impl<'a, B: HdalBackend> StartedVideoEnc<'a, B> {
         &self.ring
     }
 
-    /// Returns a cloneable, `'static`, `Send + Sync` control handle for RTSP `PLAY` IDR requests
-    /// and HTTP `/snapshot.jpg` triggers.
+    /// Returns a cloneable, `'static`, `Send + Sync` control handle for RTSP `PLAY` IDR requests,
+    /// HTTP `/snapshot.jpg` triggers, and live bitrate/GOP/FPS reconfiguration.
     pub fn control_handle(&self) -> VideoEncControl<B> {
         VideoEncControl {
             backend: Arc::clone(&self.path.backend),
@@ -1152,12 +1739,39 @@ impl<'a, B: HdalBackend> StartedVideoEnc<'a, B> {
             ctrl_lock: Arc::clone(&self.ctrl_lock),
             active: Arc::clone(&self.active),
             snap_slot: Arc::clone(&self.snap_slot),
+            last_out_h26x: Arc::clone(&self.last_out_h26x),
         }
     }
 
     /// Requests an immediate one-shot IDR frame (`set(15)` + `start()`, `05` §4 `[V]`).
     pub fn request_iframe(&self) -> Result<()> {
         self.control_handle().request_iframe()
+    }
+
+    /// Updates encoder rate control (`CBR`/`VBR`/`FIXQP`) live without stopping (`05` §4 `[V]`).
+    pub fn update_rate_control(&self, rc: LiveRateControl) -> Result<()> {
+        self.control_handle().update_rate_control(rc)
+    }
+
+    /// Updates encoder GOP interval live without stopping (`05` §4 `[V]`).
+    pub fn update_gop(&self, gop_num: u32) -> Result<()> {
+        self.control_handle().update_gop(gop_num)
+    }
+
+    /// Updates encoder input FPS decimation live (`HD_VIDEOENC_PARAM_IN_FRC`, `05` §4 `[V]`).
+    pub fn update_in_frc(&self, dst_fps: u32, src_fps: u32) -> Result<()> {
+        self.control_handle().update_in_frc(dst_fps, src_fps)
+    }
+
+    /// Atomically reconfigures rate control, GOP, and/or input FRC on a running encoder.
+    pub fn reconfigure_stream(
+        &self,
+        rc: Option<LiveRateControl>,
+        gop_num: Option<u32>,
+        in_frc: Option<(u32, u32)>,
+    ) -> Result<()> {
+        self.control_handle()
+            .reconfigure_stream(rc, gop_num, in_frc)
     }
 
     /// Captures a synchronous hardware JPEG snapshot via `TRIG_SNAPSHOT` (`id 16`, `05` §4 `[V]`).

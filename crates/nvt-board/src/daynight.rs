@@ -658,6 +658,18 @@ mod tests {
         fn poll_md_sta(&self, isp_id: u32) -> Result<crate::md::IsptMdSta> {
             Ok(crate::md::IsptMdSta::zeroed(isp_id))
         }
+
+        fn get_image_settings(&self, _isp_id: u32) -> Result<crate::isp::ImageSettings> {
+            Ok(crate::isp::ImageSettings::default())
+        }
+
+        fn apply_image_settings(
+            &self,
+            _isp_id: u32,
+            settings: &crate::isp::ImageSettings,
+        ) -> Result<()> {
+            settings.validate()
+        }
     }
 
     struct TraceIrCut {

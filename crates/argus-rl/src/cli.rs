@@ -19,6 +19,12 @@ pub const ENV_AUTH_USER: &str = "ARGUS_RL_USER";
 /// Environment variable providing the optional Basic auth password.
 pub const ENV_AUTH_PASS: &str = "ARGUS_RL_PASS";
 
+/// Environment variable toggling direct-ioctl backend (`0`/`false`/`no` -> `libhdal.so` rollback).
+pub const ENV_DIRECT_IOCTL: &str = "CAM_DIRECT_IOCTL";
+
+/// Environment variable providing an optional SNTP server (`host` or `host:port`, disabled when unset).
+pub const ENV_NTP_SERVER: &str = "CAM_NTP_SERVER";
+
 /// Default directory containing Novatek ISP `.cfg` profiles.
 pub const DEFAULT_ISP_CFG_DIR: &str = "/usr";
 
@@ -69,10 +75,12 @@ pub struct CliArgs {
     pub auth_user: String,
     /// Optional Basic auth password (`--auth-pass` or `ARGUS_RL_PASS`). Disabled when `None`.
     pub auth_pass: Option<String>,
-    /// Optional override path for `libhdal.so`.
+    /// Optional override path for `libhdal.so` (implies `--libhdal`).
     pub hdal_lib: Option<PathBuf>,
-    /// Use pure-Rust direct `/dev/isf_flow0` + `/dev/nvtmpp` ioctls instead of `libhdal.so`.
+    /// Use pure-Rust direct `/dev/isf_flow0` + `/dev/nvtmpp` ioctls (default: `true`; disable via `--libhdal` or `CAM_DIRECT_IOCTL=0`).
     pub direct_ioctl: bool,
+    /// Optional SNTP server (`--ntp-server` or `CAM_NTP_SERVER`; disabled when `None`).
+    pub ntp_server: Option<String>,
     /// Directory containing ISP `.cfg` profiles (default `/usr`).
     pub isp_cfg_dir: PathBuf,
     /// Initial IR day/night mode (default `auto`).
@@ -107,7 +115,8 @@ impl Default for CliArgs {
             auth_user: DEFAULT_AUTH_USER.to_owned(),
             auth_pass: None,
             hdal_lib: None,
-            direct_ioctl: false,
+            direct_ioctl: true,
+            ntp_server: None,
             isp_cfg_dir: PathBuf::from(DEFAULT_ISP_CFG_DIR),
             ir_mode: IrModeArg::Auto,
             ir_led_percent: DEFAULT_IR_LED_PERCENT,
@@ -124,6 +133,7 @@ impl Default for CliArgs {
 
 /// Outcome of CLI argument parsing.
 #[derive(Debug, PartialEq, Eq)]
+#[allow(clippy::large_enum_variant)]
 pub enum ParseOutcome {
     Run(CliArgs),
     Help,
@@ -141,8 +151,10 @@ Options:
   --http-bind <ADDR>       HTTP bind address (default: [::]:8080, IPv4 fallback)
   --auth-user <USER>       Basic auth username (or env ARGUS_RL_USER; default: admin)
   --auth-pass <PASS>       Basic auth password (or env ARGUS_RL_PASS; disabled if unset)
-  --hdal-lib <PATH>        Override libhdal.so path
-  --direct-ioctl           Use pure-Rust /dev/isf_flow0 + /dev/nvtmpp ioctls (no libhdal.so)
+  --hdal-lib <PATH>        Override libhdal.so path (implies --libhdal)
+  --direct-ioctl           Use pure-Rust /dev/isf_flow0 + /dev/nvtmpp ioctls (default)
+  --libhdal                Roll back to vendor libhdal.so backend (or env CAM_DIRECT_IOCTL=0)
+  --ntp-server <HOST[:P]>  Optional SNTP server for periodic clock sync (or env CAM_NTP_SERVER)
   --isp-cfg-dir <DIR>      Directory containing ISP .cfg files (default: /usr)
   --ir-mode <MODE>         IR mode: auto|day|night (default: auto)
   --ir-led-percent <0..100> IR LED brightness percent (default: 100)
@@ -156,7 +168,8 @@ Options:
   -h, --help               Print this help message
   -V, --version            Print version information";
 
-/// Parse CLI arguments from an iterator (excluding `argv[0]`), reading `ARGUS_RL_USER` and `ARGUS_RL_PASS` from env.
+/// Parse CLI arguments from an iterator (excluding `argv[0]`), reading `ARGUS_RL_USER`,
+/// `ARGUS_RL_PASS`, `CAM_DIRECT_IOCTL`, and `CAM_NTP_SERVER` from env.
 pub fn parse_args<I, T>(iter: I) -> Result<ParseOutcome, String>
 where
     I: IntoIterator<Item = T>,
@@ -164,14 +177,32 @@ where
 {
     let env_user = std::env::var(ENV_AUTH_USER).ok();
     let env_pass = std::env::var(ENV_AUTH_PASS).ok();
-    parse_args_with_env(iter, env_user, env_pass)
+    let env_direct = std::env::var(ENV_DIRECT_IOCTL).ok();
+    let env_ntp = std::env::var(ENV_NTP_SERVER).ok();
+    parse_args_with_env_all(iter, env_user, env_pass, env_direct, env_ntp)
 }
 
 /// Parse CLI arguments with explicit optional `ARGUS_RL_USER` and `ARGUS_RL_PASS` values (test-friendly).
+#[cfg(test)]
 pub fn parse_args_with_env<I, T>(
     iter: I,
     env_user: Option<String>,
     env_pass: Option<String>,
+) -> Result<ParseOutcome, String>
+where
+    I: IntoIterator<Item = T>,
+    T: Into<OsString>,
+{
+    parse_args_with_env_all(iter, env_user, env_pass, None, None)
+}
+
+/// Parse CLI arguments with explicit optional environment variables.
+pub fn parse_args_with_env_all<I, T>(
+    iter: I,
+    env_user: Option<String>,
+    env_pass: Option<String>,
+    env_direct_ioctl: Option<String>,
+    env_ntp_server: Option<String>,
 ) -> Result<ParseOutcome, String>
 where
     I: IntoIterator<Item = T>,
@@ -191,6 +222,29 @@ where
     {
         args.auth_pass = Some(p);
     }
+    if let Some(d) = env_direct_ioctl {
+        let trimmed = d.trim();
+        if !trimmed.is_empty() {
+            args.direct_ioctl = match trimmed.to_ascii_lowercase().as_str() {
+                "1" | "true" | "yes" => true,
+                "0" | "false" | "no" => false,
+                _ => {
+                    return Err(format!(
+                        "invalid {ENV_DIRECT_IOCTL} value {trimmed:?} (expected 0|1)"
+                    ));
+                }
+            };
+        }
+    }
+    if let Some(ntp) = env_ntp_server {
+        let trimmed = ntp.trim();
+        if !trimmed.is_empty() {
+            args.ntp_server = Some(trimmed.to_owned());
+        }
+    }
+
+    let mut explicit_direct_ioctl = false;
+    let mut explicit_libhdal = false;
 
     let mut it = iter.into_iter().map(Into::into);
     while let Some(raw) = it.next() {
@@ -210,6 +264,12 @@ where
         }
         if s == "--direct-ioctl" {
             args.direct_ioctl = true;
+            explicit_direct_ioctl = true;
+            continue;
+        }
+        if s == "--libhdal" {
+            args.direct_ioctl = false;
+            explicit_libhdal = true;
             continue;
         }
         if s == "--watchdog" {
@@ -240,7 +300,8 @@ where
 
         match s {
             "--rtsp-bind" | "--http-bind" | "--auth-user" | "--auth-pass" | "--hdal-lib"
-            | "--isp-cfg-dir" | "--ir-mode" | "--ir-led-percent" | "--ota-mtd9-device" => {
+            | "--ntp-server" | "--isp-cfg-dir" | "--ir-mode" | "--ir-led-percent"
+            | "--ota-mtd9-device" => {
                 let val = it.next().ok_or_else(|| format!("missing value for {s}"))?;
                 apply_value_flag(&mut args, s, val)?;
             }
@@ -253,11 +314,17 @@ where
     if args.dry_run_mock && args.ota_mtd9_device.is_some() {
         return Err("--ota-mtd9-device cannot be combined with --dry-run-mock".to_owned());
     }
-    if args.direct_ioctl && args.dry_run_mock {
+    if explicit_direct_ioctl && explicit_libhdal {
+        return Err("--direct-ioctl cannot be combined with --libhdal".to_owned());
+    }
+    if explicit_direct_ioctl && args.dry_run_mock {
         return Err("--direct-ioctl cannot be combined with --dry-run-mock".to_owned());
     }
-    if args.direct_ioctl && args.hdal_lib.is_some() {
+    if explicit_direct_ioctl && args.hdal_lib.is_some() {
         return Err("--direct-ioctl cannot be combined with --hdal-lib".to_owned());
+    }
+    if args.hdal_lib.is_some() {
+        args.direct_ioctl = false;
     }
 
     Ok(ParseOutcome::Run(args))
@@ -267,9 +334,8 @@ fn split_eq_arg(arg: &str) -> Option<(&str, &str)> {
     let (flag, val) = arg.split_once('=')?;
     match flag {
         "--rtsp-bind" | "--http-bind" | "--auth-user" | "--auth-pass" | "--hdal-lib"
-        | "--isp-cfg-dir" | "--ir-mode" | "--ir-led-percent" | "--ota-mtd9-device" => {
-            Some((flag, val))
-        }
+        | "--ntp-server" | "--isp-cfg-dir" | "--ir-mode" | "--ir-led-percent"
+        | "--ota-mtd9-device" => Some((flag, val)),
         _ => None,
     }
 }
@@ -315,6 +381,17 @@ fn apply_value_flag(args: &mut CliArgs, flag: &str, val: OsString) -> Result<(),
                 return Err("--hdal-lib must not be empty".to_owned());
             }
             args.hdal_lib = Some(PathBuf::from(val));
+        }
+        "--ntp-server" => {
+            let s = val
+                .to_str()
+                .ok_or_else(|| "--ntp-server value must be UTF-8".to_owned())?;
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                args.ntp_server = None;
+            } else {
+                args.ntp_server = Some(trimmed.to_owned());
+            }
         }
         "--isp-cfg-dir" => {
             if val.is_empty() {
@@ -394,6 +471,7 @@ mod tests {
                 "--auth-pass=cli-pass",
                 "--hdal-lib",
                 "/usr/lib/libhdal.so",
+                "--ntp-server=192.0.2.1",
                 "--isp-cfg-dir=/mnt/isp",
                 "--ir-mode=night",
                 "--ir-led-percent",
@@ -419,6 +497,7 @@ mod tests {
                 auth_pass: Some("cli-pass".to_owned()),
                 hdal_lib: Some(PathBuf::from("/usr/lib/libhdal.so")),
                 direct_ioctl: false,
+                ntp_server: Some("192.0.2.1".to_owned()),
                 isp_cfg_dir: PathBuf::from("/mnt/isp"),
                 ir_mode: IrModeArg::Night,
                 ir_led_percent: 75,
@@ -450,6 +529,33 @@ mod tests {
                 ..CliArgs::default()
             })
         );
+
+        // Default is direct_ioctl=true; `--libhdal` and `CAM_DIRECT_IOCTL=0` roll back cleanly.
+        assert!(CliArgs::default().direct_ioctl);
+        let libhdal_cli = parse_args_with_env(["--libhdal"], None, None).unwrap();
+        assert_eq!(
+            libhdal_cli,
+            ParseOutcome::Run(CliArgs {
+                direct_ioctl: false,
+                ..CliArgs::default()
+            })
+        );
+        let libhdal_env = parse_args_with_env_all(
+            Vec::<&str>::new(),
+            None,
+            None,
+            Some("0".to_owned()),
+            Some("pool.ntp.org".to_owned()),
+        )
+        .unwrap();
+        assert_eq!(
+            libhdal_env,
+            ParseOutcome::Run(CliArgs {
+                direct_ioctl: false,
+                ntp_server: Some("pool.ntp.org".to_owned()),
+                ..CliArgs::default()
+            })
+        );
     }
 
     #[test]
@@ -472,6 +578,7 @@ mod tests {
             .is_err()
         );
         assert!(parse_args_with_env(["--direct-ioctl", "--dry-run-mock"], None, None).is_err());
+        assert!(parse_args_with_env(["--direct-ioctl", "--libhdal"], None, None).is_err());
         assert!(
             parse_args_with_env(
                 ["--direct-ioctl", "--hdal-lib", "/usr/lib/libhdal.so"],

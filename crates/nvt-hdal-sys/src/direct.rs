@@ -16,23 +16,146 @@ use crate::audio::{
     HD_DAL_AUDIOCAP_BASE, HD_DAL_AUDIODEC_BASE, HD_DAL_AUDIOENC_BASE, HD_DAL_AUDIOOUT_BASE,
 };
 use crate::types::{
-    HD_CODEC_TYPE_H264, HD_CODEC_TYPE_H265, HD_CODEC_TYPE_JPEG, HD_DAL_VIDEOCAP_BASE,
-    HD_DAL_VIDEODEC_BASE, HD_DAL_VIDEOENC_BASE, HD_DAL_VIDEOOUT_BASE, HD_DAL_VIDEOPROC_BASE,
-    HD_FRAME_TYPE_B, HD_FRAME_TYPE_IDR, HD_FRAME_TYPE_KP, HD_FRAME_TYPE_P,
+    HD_CODEC_TYPE_H264, HD_CODEC_TYPE_H265, HD_CODEC_TYPE_JPEG, HD_COMMON_MEM_MAX_POOL_NUM,
+    HD_DAL_VIDEOCAP_BASE, HD_DAL_VIDEODEC_BASE, HD_DAL_VIDEOENC_BASE, HD_DAL_VIDEOOUT_BASE,
+    HD_DAL_VIDEOPROC_BASE, HD_FRAME_TYPE_B, HD_FRAME_TYPE_IDR, HD_FRAME_TYPE_KP, HD_FRAME_TYPE_P,
     HD_H264E_BASELINE_PROFILE, HD_H264E_CABAC_CODING, HD_H264E_CAVLC_CODING, HD_H264E_HIGH_PROFILE,
     HD_H264E_MAIN_PROFILE, HD_H265E_CABAC_CODING, HD_H265E_MAIN_PROFILE,
     HD_VIDEOPROC_CTRL_FUNC_3DNR, HD_VIDEOPROC_CTRL_FUNC_3DNR_STA, HD_VIDEOPROC_CTRL_FUNC_DEFOG,
     HD_VIDEOPROC_CTRL_FUNC_MOSAIC_YUV_SUBOUT, HD_VIDEOPROC_CTRL_FUNC_SHDR,
     HD_VIDEOPROC_CTRL_FUNC_VA_SUBOUT, HD_VIDEOPROC_CTRL_FUNC_WDR,
-    HD_VIDEOPROC_CTRL_FUNC_YUV_SUBOUT, HdPathId, HdVideocapDrvConfig,
+    HD_VIDEOPROC_CTRL_FUNC_YUV_SUBOUT, HdOsgMaskAttr, HdPathId, HdVideocapDrvConfig,
 };
 
 // ---------------------------------------------------------------------------
-// Kernel device paths (`03` §1, `04` §2, `11` §2.1) `[V]`
+// Kernel device paths (`03` §1, `04` §2, `06` §4.4, `11` §2.1) `[V]`
 // ---------------------------------------------------------------------------
 
 pub const ISF_FLOW0_DEV_PATH: &CStr = c"/dev/isf_flow0";
 pub const NVTMPP_DEV_PATH: &CStr = c"/dev/nvtmpp";
+pub const NVT_VIDEOSPRITE_DEV_PATH: &CStr = c"/proc/nvt_videosprite";
+
+// ---------------------------------------------------------------------------
+// `/proc/nvt_videosprite` OSG hardware privacy-mask protocol (`06` §4.4) `[V]`
+// ---------------------------------------------------------------------------
+
+/// Magic header word (`+0x00`) required by `vds_user_ioctl` (`06` §4.4). `[V]`
+pub const VDS_USER_MAGIC: u32 = 0x0133_ef57;
+
+pub const VDS_USER_CMD_START: u32 = 0x04;
+pub const VDS_USER_CMD_STOP: u32 = 0x05;
+pub const VDS_USER_CMD_GET_MASK_ATTR: u32 = 0x0c;
+pub const VDS_USER_CMD_SET_MASK_ATTR: u32 = 0x0d;
+pub const VDS_USER_CMD_GET_MOSAIC_ATTR: u32 = 0x0e;
+pub const VDS_USER_CMD_SET_MOSAIC_ATTR: u32 = 0x0f;
+pub const VDS_USER_CMD_CLOSE: u32 = 0x10;
+pub const VDS_USER_CMD_RESET: u32 = 0x11;
+pub const VDS_USER_CMD_CFG_MAX: u32 = 0x13;
+pub const VDS_USER_CMD_SET_ENC_MASK_ATTR: u32 = 0x17;
+pub const VDS_USER_CMD_OPEN: u32 = 0x19;
+
+/// Phase selector for hardware IME masks on `VIDEOPROC` (`06` §4.4). `[V]`
+pub const VDS_PHASE_IME_MASK: u32 = 2;
+/// Phase selector for encoder masks on `VIDEOENC` (`06` §4.4). `[V]`
+pub const VDS_PHASE_ENC_MASK: u32 = 1;
+
+/// Default 16-word `VDS_USER_CMD_CFG_MAX` (`0x13`) limits table (`06` §4.4). `[V]`
+///
+/// Words `[0..16]` = `[vdoprc_maxdev=2, vdoenc_maxpath=8, vdoout_maxdev=1, stamp_maximg=16,
+/// vdoprc_stamp_ext=4, vdoprc_stamp_hw=16, vdoprc_mask_hw=8, vdoprc_mask_ext=64,
+/// vdoenc_stamp_hw=32, vdoenc_stamp_ext=16, vdoenc_mask_hw=0, vdoenc_mask_ext=64,
+/// vdoout_stamp_hw=0, vdoout_stamp_ext=16, vdoout_mask_hw=0, vdoout_mask_ext=64]`.
+pub const VDS_CFG_MAX_DEFAULT: [u32; 16] = [2, 8, 1, 16, 4, 16, 8, 64, 32, 16, 0, 64, 0, 16, 0, 64];
+
+/// 84-byte (`0x54`, 21 × `u32`) `/proc/nvt_videosprite` ioctl wire buffer (`06` §4.4). `[V]`
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VdsUserIoctl {
+    pub magic: u32,
+    pub cmd: u32,
+    pub phase: u32,
+    pub rgn: u32,
+    pub vid: u32,
+    pub payload: [u32; 16],
+}
+
+impl VdsUserIoctl {
+    #[inline]
+    pub const fn new(cmd: u32, phase: u32, rgn: u32, vid: u32) -> Self {
+        Self {
+            magic: VDS_USER_MAGIC,
+            cmd,
+            phase,
+            rgn,
+            vid,
+            payload: [0; 16],
+        }
+    }
+
+    #[inline]
+    pub const fn reset() -> Self {
+        Self::new(VDS_USER_CMD_RESET, 0, 0, 0)
+    }
+
+    #[inline]
+    pub const fn cfg_max(limits: [u32; 16]) -> Self {
+        Self {
+            magic: VDS_USER_MAGIC,
+            cmd: VDS_USER_CMD_CFG_MAX,
+            phase: 0,
+            rgn: 0,
+            vid: 0,
+            payload: limits,
+        }
+    }
+
+    #[inline]
+    pub const fn open(phase: u32, rgn: u32, vid: u32) -> Self {
+        Self::new(VDS_USER_CMD_OPEN, phase, rgn, vid)
+    }
+
+    #[inline]
+    pub const fn start(phase: u32, rgn: u32, vid: u32) -> Self {
+        Self::new(VDS_USER_CMD_START, phase, rgn, vid)
+    }
+
+    #[inline]
+    pub const fn stop(phase: u32, rgn: u32, vid: u32) -> Self {
+        Self::new(VDS_USER_CMD_STOP, phase, rgn, vid)
+    }
+
+    #[inline]
+    pub const fn close(phase: u32, rgn: u32, vid: u32) -> Self {
+        Self::new(VDS_USER_CMD_CLOSE, phase, rgn, vid)
+    }
+
+    /// Encodes `HdOsgMaskAttr` (interleaved `x, y` pairs) into the `/proc/nvt_videosprite`
+    /// `SET_MASK_ATTR` (`0x0d`) **planar** wire format (`x[0..3]` at words `8..11`,
+    /// `y[0..3]` at words `12..15`, `thick` at word `16`; `06` §4.4 `[V]`).
+    #[inline]
+    pub const fn set_mask_attr(phase: u32, rgn: u32, vid: u32, attr: &HdOsgMaskAttr) -> Self {
+        let mut req = Self::new(VDS_USER_CMD_SET_MASK_ATTR, phase, rgn, vid);
+        req.payload[0] = attr.r#type;
+        req.payload[1] = attr.color;
+        req.payload[2] = attr.alpha;
+        req.payload[3] = attr.position[0].x as u32;
+        req.payload[4] = attr.position[1].x as u32;
+        req.payload[5] = attr.position[2].x as u32;
+        req.payload[6] = attr.position[3].x as u32;
+        req.payload[7] = attr.position[0].y as u32;
+        req.payload[8] = attr.position[1].y as u32;
+        req.payload[9] = attr.position[2].y as u32;
+        req.payload[10] = attr.position[3].y as u32;
+        req.payload[11] = attr.thick;
+        req
+    }
+}
+
+impl Default for VdsUserIoctl {
+    fn default() -> Self {
+        Self::new(0, 0, 0, 0)
+    }
+}
 
 // ---------------------------------------------------------------------------
 // `/dev/isf_flowN` ioctl commands (`'I'` = 0x49; `03` §2, `11` §2) `[V]`
@@ -52,6 +175,14 @@ pub const ISF_FLOW_IOC_GET_MAXPATH: u32 = 0xc078_4911;
 pub const ISF_FLOW_IOC_INIT: u32 = 0xc014_491f;
 pub const ISF_FLOW_IOC_EXIT: u32 = 0xc014_4920;
 pub const ISF_FLOW_IOC_CMD: u32 = 0xc014_4921;
+
+// AArch64 LP64 `/dev/isf_flow0` ioctl commands (`NS02302` / `IPC_NT18`; `[V-NT18-REF]`)
+pub const ISF_FLOW_IOC_SET_PARAM_64: u32 = 0xc020_4905;
+pub const ISF_FLOW_IOC_GET_PARAM_64: u32 = 0xc020_4906;
+pub const ISF_FLOW_IOC_RELEASE_DATA_64: u32 = 0xc020_490a;
+pub const ISF_FLOW_IOC_PUSH_DATA_64: u32 = 0xc020_490b;
+pub const ISF_FLOW_IOC_PULL_DATA_64: u32 = 0xc020_490c;
+pub const ISF_FLOW_IOC_POLL_LIST_64: u32 = 0xc0a4_4911;
 
 /// `ISF_FLOW_IOC_CMD` (`0xc014_4921`) command words (`11` §2.2). `[V]`
 pub const ISF_CMD_UNIT_UNINIT: u32 = 0;
@@ -91,6 +222,19 @@ pub const NVTMPP_IOC_VB_REL_BLOCK: u32 = 0xc008_5007;
 pub const NVTMPP_IOC_VB_BLK2PA: u32 = 0xc008_5008;
 pub const NVTMPP_IOC_VB_CACHE_SYNC: u32 = 0xc010_5009;
 pub const NVTMPP_IOC_VB_FREE: u32 = 0xc00c_500a;
+
+// AArch64 LP64 `/dev/nvtmpp` ioctl commands (`NS02302` / `IPC_NT18`; `[V-NT18-REF]`)
+pub const NVTMPP_IOC_VB_SET_CONF_64: u32 = 0xcc10_5000;
+pub const NVTMPP_IOC_VB_GET_CONF_64: u32 = 0xcc10_5001;
+pub const NVTMPP_IOC_VB_CREATE_POOL_64: u32 = 0xc030_5004;
+pub const NVTMPP_IOC_VB_GET_BLOCK_64: u32 = 0xc018_5006;
+pub const NVTMPP_IOC_VB_REL_BLOCK_64: u32 = 0xc010_5007;
+pub const NVTMPP_IOC_VB_BLK2PA_64: u32 = 0xc010_5008;
+pub const NVTMPP_IOC_VB_PA2VA_64: u32 = 0xc010_500b;
+/// Note: command number `0x0c` on 64-bit `NS02302` (vs `0x09` on 32-bit `NA51089`). `[V-NT18-REF]`
+pub const NVTMPP_IOC_VB_CACHE_SYNC_64: u32 = 0xc018_500c;
+pub const NVTMPP_IOC_VB_VA2PA_64: u32 = 0xc010_5011;
+pub const NVTMPP_IOC_VB_GET_COMM_POOL_RANGE_64: u32 = 0xc018_5012;
 
 /// Header constant written at word 0 of `NVTMPP_IOC_VB_CONF` (`04` §4). `[V]`
 pub const NVTMPP_WIRE_MAX_POOLS_HDR: u32 = 0x60;
@@ -281,6 +425,8 @@ pub const VDOPRC_PARAM_CTRL_FUNC: u32 = 0x8000_101d;
 pub const VDOPRC_PARAM_CTRL_MAX_FUNC: u32 = 0x8000_101f;
 pub const VDOPRC_PARAM_ISP_ID: u32 = 0x8000_1027;
 pub const VDOPRC_PARAM_REF_3DNR: u32 = 0x8000_1028;
+pub const VDOPRC_PARAM_OUT_FRC_IMM: u32 = 0x8000_1029;
+pub const VDOPRC_PARAM_IN_FRC_IMM: u32 = 0x8000_102a;
 pub const VDOPRC_PARAM_POLL_LIST: u32 = 0x8000_102b;
 pub const VDOPRC_PARAM_IN_FUNC: u32 = 0x8000_102c;
 pub const VDOPRC_PARAM_OUT_FUNC: u32 = 0x8000_102d;
@@ -312,6 +458,7 @@ pub const VDOENC_PARAM_AQ: u32 = 0xf01c;
 pub const VDOENC_PARAM_RESET_IFRAME: u32 = 0xf02b;
 pub const VDOENC_PARAM_ALLOC_SNAPSHOT_BUF: u32 = 0xf030;
 pub const VDOENC_PARAM_TRIG_SNAPSHOT: u32 = 0xf032;
+pub const VDOENC_PARAM_FPS_IMM: u32 = 0xf034;
 pub const VDOENC_PARAM_FUNC: u32 = 0xf035;
 pub const VDOENC_PARAM_BUFINFO_PHY_ADDR: u32 = 0xf037;
 pub const VDOENC_PARAM_BUFINFO_BUF_SIZE: u32 = 0xf038;
@@ -328,6 +475,7 @@ pub const VDOENC_PARAM_JPG_FRAMERATE: u32 = 0xf045;
 pub const VDOENC_PARAM_JPG_VBR_MODE: u32 = 0xf046;
 pub const VDOENC_PARAM_POLL_LIST: u32 = 0xf047;
 pub const VDOENC_PARAM_ROW_RC: u32 = 0xf048;
+pub const VDOENC_PARAM_GOP_ONSTART: u32 = 0xf04e;
 pub const VDOENC_PARAM_COLMV_EN: u32 = 0xf053;
 pub const VDOENC_PARAM_TIMER_TRIG_COMP: u32 = 0xf064;
 
@@ -543,6 +691,162 @@ pub struct NvtmppRelBlockIoctl {
 pub struct NvtmppBlk2PaIoctl {
     pub blk: u32,
     pub out_pa: u32,
+}
+
+// ---------------------------------------------------------------------------
+// AArch64 LP64 `/dev/nvtmpp` & `/dev/isf_flow0` wire structs (`NS02302` `[V-NT18-REF]`)
+// ---------------------------------------------------------------------------
+
+/// 24-byte LP64 pool entry inside `NVTMPP_IOC_VB_SET_CONF_64` (`0xcc10_5000`). `[V-NT18-REF]`
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct NvtmppWirePool64 {
+    pub pool_type: u32,
+    pub ddr_id: u32,
+    pub blk_size: u64,
+    pub blk_cnt: u32,
+    pub reserved: u32,
+}
+
+/// 3088-byte (`0xc10`) LP64 pool config record for `NVTMPP_IOC_VB_SET_CONF_64` (`0xcc10_5000`)
+/// and `VB_GET_CONF_64` (`0xcc10_5001`), with `status` at `+0xc08`. `[V-NT18-REF]`
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NvtmppWireInitConfig64 {
+    pub max_pools_hdr: u32,
+    pub pad0: u32,
+    pub pools: [NvtmppWirePool64; HD_COMMON_MEM_MAX_POOL_NUM],
+    pub status: i32,
+    pub pad1: u32,
+}
+
+impl NvtmppWireInitConfig64 {
+    pub const fn new() -> Self {
+        Self {
+            max_pools_hdr: NVTMPP_WIRE_MAX_POOLS_HDR,
+            pad0: 0,
+            pools: [NvtmppWirePool64 {
+                pool_type: 0,
+                ddr_id: 0,
+                blk_size: 0,
+                blk_cnt: 0,
+                reserved: 0,
+            }; HD_COMMON_MEM_MAX_POOL_NUM],
+            status: 0,
+            pad1: 0,
+        }
+    }
+}
+
+impl Default for NvtmppWireInitConfig64 {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// 48-byte (`0x30`) LP64 `VB_CREATE_POOL` record (`0xc030_5004`, `out_pool` at `+0x28`). `[V-NT18-REF]`
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct NvtmppCreatePoolIoctl64 {
+    pub pool_name: [u8; 24],
+    pub blk_size: u64,
+    pub blk_cnt: u32,
+    pub ddr_id: u32,
+    pub out_pool: u64,
+}
+
+/// 24-byte (`0x18`) LP64 `VB_GET_BLOCK` record (`0xc018_5006`). `[V-NT18-REF]`
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct NvtmppGetBlockIoctl64 {
+    pub pool: u64,
+    pub blk_size: u32,
+    pub ddr_id: u32,
+    pub out_blk: u64,
+}
+
+/// 16-byte (`0x10`) LP64 `VB_REL_BLOCK` record (`0xc010_5007`). `[V-NT18-REF]`
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct NvtmppRelBlockIoctl64 {
+    pub blk: u64,
+    pub out_status: i32,
+    pub pad: u32,
+}
+
+/// 16-byte (`0x10`) LP64 `VB_BLK2PA` / `PA2VA` / `VA2PA` record (`0xc010_5008`/`500b`/`5011`). `[V-NT18-REF]`
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct NvtmppBlk2PaIoctl64 {
+    pub blk: u64,
+    pub out_pa: u64,
+}
+
+/// 24-byte (`0x18`) LP64 `CACHE_SYNC` record (`0xc018_500c`). `[V-NT18-REF]`
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct NvtmppCacheSyncIoctl64 {
+    pub virt_addr: u64,
+    pub len: u64,
+    pub dma_dir: u32,
+    pub pad: u32,
+}
+
+/// 24-byte (`0x18`) LP64 `GET_COMM_POOL_RANGE` record (`0xc018_5012`). `[V-NT18-REF]`
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct NvtmppCommPoolRangeIoctl64 {
+    pub ddr_id: u32,
+    pub pad: u32,
+    pub start_pa: u64,
+    pub size: u64,
+}
+
+/// 32-byte (`0x20`) LP64 `SET_PARAM` (`0xc020_4905`) / `GET_PARAM` (`0xc020_4906`) record. `[V-NT18-REF]`
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct IsfFlowParamIoctl64 {
+    pub status: i32,
+    pub path_id: u32,
+    pub param_id: u32,
+    pub pad0: u32,
+    pub value: u64,
+    pub size: u32,
+    pub pad1: u32,
+}
+
+/// 32-byte (`0x20`) LP64 `RELEASE_DATA`/`PUSH_DATA`/`PULL_DATA` (`0xc020_490a..490c`) record. `[V-NT18-REF]`
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct IsfFlowDataIoctl64 {
+    pub status: i32,
+    pub path_id: u32,
+    pub data_ptr: u64,
+    pub wait_ms: i32,
+    pub pad: [u32; 3],
+}
+
+/// 296-byte (`0x128`) LP64 `ISF_DATA` blob (`NS02302` / `IPC_NT18`). `[V-NT18-REF]`
+///
+/// NOTE: Internal LP64 field offsets beyond the 296-byte total size are pending exact
+/// `IPC_NT18NA58MP` kernel verification (`[V-NT18-REF]`).
+#[repr(C, align(8))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IsfDataBlob64 {
+    pub raw: [u8; 296],
+}
+
+impl IsfDataBlob64 {
+    #[inline]
+    pub const fn zeroed() -> Self {
+        Self { raw: [0; 296] }
+    }
+}
+
+impl Default for IsfDataBlob64 {
+    fn default() -> Self {
+        Self::zeroed()
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1330,4 +1634,54 @@ const _: () = {
     assert!(size_of::<KflowVideoencTrigSnapshot>() == 0x18);
     assert!(offset_of!(KflowVideoencTrigSnapshot, timeout_or_reserved) == 0x0c);
     assert!(size_of::<KflowVideoencPollList>() == 8);
+
+    // `/proc/nvt_videosprite` 84-byte wire record (`06` §4.4 `[V]`)
+    assert!(size_of::<VdsUserIoctl>() == 0x54);
+    assert!(offset_of!(VdsUserIoctl, magic) == 0x00);
+    assert!(offset_of!(VdsUserIoctl, cmd) == 0x04);
+    assert!(offset_of!(VdsUserIoctl, phase) == 0x08);
+    assert!(offset_of!(VdsUserIoctl, rgn) == 0x0c);
+    assert!(offset_of!(VdsUserIoctl, vid) == 0x10);
+    assert!(offset_of!(VdsUserIoctl, payload) == 0x14);
+
+    // AArch64 LP64 wire structs (`NS02302` / `IPC_NT18` `[V-NT18-REF]`)
+    assert!(size_of::<NvtmppWirePool64>() == 24);
+    assert!(offset_of!(NvtmppWirePool64, pool_type) == 0x00);
+    assert!(offset_of!(NvtmppWirePool64, ddr_id) == 0x04);
+    assert!(offset_of!(NvtmppWirePool64, blk_size) == 0x08);
+    assert!(offset_of!(NvtmppWirePool64, blk_cnt) == 0x10);
+    assert!(size_of::<NvtmppWireInitConfig64>() == 0xc10);
+    assert!(offset_of!(NvtmppWireInitConfig64, max_pools_hdr) == 0x000);
+    assert!(offset_of!(NvtmppWireInitConfig64, pools) == 0x008);
+    assert!(offset_of!(NvtmppWireInitConfig64, status) == 0xc08);
+    assert!(size_of::<NvtmppCreatePoolIoctl64>() == 0x30);
+    assert!(offset_of!(NvtmppCreatePoolIoctl64, out_pool) == 0x28);
+    assert!(size_of::<NvtmppGetBlockIoctl64>() == 0x18);
+    assert!(offset_of!(NvtmppGetBlockIoctl64, pool) == 0x00);
+    assert!(offset_of!(NvtmppGetBlockIoctl64, blk_size) == 0x08);
+    assert!(offset_of!(NvtmppGetBlockIoctl64, ddr_id) == 0x0c);
+    assert!(offset_of!(NvtmppGetBlockIoctl64, out_blk) == 0x10);
+    assert!(size_of::<NvtmppRelBlockIoctl64>() == 0x10);
+    assert!(offset_of!(NvtmppRelBlockIoctl64, blk) == 0x00);
+    assert!(offset_of!(NvtmppRelBlockIoctl64, out_status) == 0x08);
+    assert!(size_of::<NvtmppBlk2PaIoctl64>() == 0x10);
+    assert!(offset_of!(NvtmppBlk2PaIoctl64, blk) == 0x00);
+    assert!(offset_of!(NvtmppBlk2PaIoctl64, out_pa) == 0x08);
+    assert!(size_of::<NvtmppCacheSyncIoctl64>() == 0x18);
+    assert!(offset_of!(NvtmppCacheSyncIoctl64, virt_addr) == 0x00);
+    assert!(offset_of!(NvtmppCacheSyncIoctl64, len) == 0x08);
+    assert!(offset_of!(NvtmppCacheSyncIoctl64, dma_dir) == 0x10);
+    assert!(size_of::<NvtmppCommPoolRangeIoctl64>() == 0x18);
+    assert!(size_of::<IsfFlowParamIoctl64>() == 0x20);
+    assert!(offset_of!(IsfFlowParamIoctl64, status) == 0x00);
+    assert!(offset_of!(IsfFlowParamIoctl64, path_id) == 0x04);
+    assert!(offset_of!(IsfFlowParamIoctl64, param_id) == 0x08);
+    assert!(offset_of!(IsfFlowParamIoctl64, value) == 0x10);
+    assert!(offset_of!(IsfFlowParamIoctl64, size) == 0x18);
+    assert!(size_of::<IsfFlowDataIoctl64>() == 0x20);
+    assert!(offset_of!(IsfFlowDataIoctl64, status) == 0x00);
+    assert!(offset_of!(IsfFlowDataIoctl64, path_id) == 0x04);
+    assert!(offset_of!(IsfFlowDataIoctl64, data_ptr) == 0x08);
+    assert!(offset_of!(IsfFlowDataIoctl64, wait_ms) == 0x10);
+    assert!(size_of::<IsfDataBlob64>() == 0x128);
 };

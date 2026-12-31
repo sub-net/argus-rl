@@ -16,7 +16,7 @@ use core::ptr;
 use core::slice;
 use std::collections::HashMap;
 use std::sync::Mutex;
-#[cfg(target_pointer_width = "32")]
+#[cfg(any(target_pointer_width = "32", target_pointer_width = "64"))]
 use std::sync::atomic::{AtomicI32, Ordering};
 
 use nvt_hdal_sys::{
@@ -35,7 +35,7 @@ use nvt_hdal_sys::{
     HD_AUDIOCAP_PARAM_OUT_AEC, HD_AUDIOCAP_PARAM_OUT_ANR, HD_AUDIOCAP_PARAM_VOLUME,
     HD_AUDIOENC_PARAM_BUFINFO, HD_AUDIOENC_PARAM_IN, HD_AUDIOENC_PARAM_OUT,
     HD_AUDIOENC_PARAM_PATH_CONFIG, HD_AUDIOENC_PARAM_PATH_CONFIG2, HD_CODEC_TYPE_H264,
-    HD_CODEC_TYPE_H265, HD_CODEC_TYPE_JPEG, HD_COMMON_MEM_COMMON_POOL,
+    HD_CODEC_TYPE_H265, HD_CODEC_TYPE_JPEG, HD_COMMON_MEM_COMMON_POOL, HD_COMMON_MEM_MAX_POOL_NUM,
     HD_COMMON_MEM_MEM_TYPE_CACHE, HD_COMMON_MEM_VB_INVALID_BLK, HD_COMMON_MEM_WIRE_MAX_POOLS,
     HD_ERR_EINVAL, HD_ERR_FAIL, HD_ERR_NOT_ALLOW, HD_ERR_NOT_OPEN, HD_ERR_NOT_START,
     HD_ERR_TIMEDOUT, HD_OK, HD_RC_MODE_CBR, HD_RC_MODE_FIXQP, HD_RC_MODE_VBR,
@@ -43,59 +43,64 @@ use nvt_hdal_sys::{
     HD_VIDEOCAP_PARAM_IN, HD_VIDEOCAP_PARAM_IN_CROP, HD_VIDEOCAP_PARAM_OUT,
     HD_VIDEOCAP_PARAM_SYSCAPS, HD_VIDEOCAP_PARAM_SYSINFO, HD_VIDEOENC_BS_SIGN,
     HD_VIDEOENC_PARAM_BUFINFO, HD_VIDEOENC_PARAM_FUNC_CONFIG, HD_VIDEOENC_PARAM_IN,
-    HD_VIDEOENC_PARAM_OUT_ENC_PARAM, HD_VIDEOENC_PARAM_OUT_ENC_PARAM2,
+    HD_VIDEOENC_PARAM_IN_FRC, HD_VIDEOENC_PARAM_OUT_ENC_PARAM, HD_VIDEOENC_PARAM_OUT_ENC_PARAM2,
     HD_VIDEOENC_PARAM_OUT_RATE_CONTROL, HD_VIDEOENC_PARAM_OUT_RATE_CONTROL2,
     HD_VIDEOENC_PARAM_OUT_REQUEST_IFRAME, HD_VIDEOENC_PARAM_OUT_TRIG_SNAPSHOT,
-    HD_VIDEOENC_PARAM_PATH_CONFIG, HD_VIDEOPROC_PARAM_CTRL, HD_VIDEOPROC_PARAM_DEV_CONFIG,
-    HD_VIDEOPROC_PARAM_FUNC_CONFIG, HD_VIDEOPROC_PARAM_IN, HD_VIDEOPROC_PARAM_OUT, HdAudioBs,
-    HdAudioFrame, HdAudiocapBufInfo, HdAudiocapDevConfig, HdAudiocapDrvConfig, HdAudiocapIn,
-    HdAudiocapOut, HdAudiocapOutAec, HdAudiocapOutAnr, HdAudiocapVolume, HdAudioencBufInfo,
-    HdAudioencIn, HdAudioencOut, HdAudioencPathConfig, HdAudioencPathConfig2,
-    HdCommonMemInitConfig, HdCommonMemVbBlk, HdDim, HdH26xEncRcCbr, HdH26xEncRcFixQp,
-    HdH26xEncRcVbr, HdH26xEncRequestIframe, HdH26xEncTrigSnapshot, HdPathId, HdResult,
-    HdVideocapCrop, HdVideocapCtrl, HdVideocapDrvConfig, HdVideocapFuncConfig, HdVideocapIn,
-    HdVideocapOut, HdVideoencBs, HdVideoencBufInfo, HdVideoencFuncConfig, HdVideoencIn,
-    HdVideoencOutH26x, HdVideoencOutJpeg, HdVideoencPack, HdVideoencPathConfig, HdVideoprocCtrl,
-    HdVideoprocDevConfig, HdVideoprocFuncConfigCtrl, HdVideoprocFuncConfigPath, HdVideoprocIn,
-    HdVideoprocOut, ISF_CMD_UNIT_INIT, ISF_CMD_UNIT_UNINIT, ISF_DATA_AUDENC_SIGN, ISF_DATA_SIGN,
-    ISF_DATA_VDOENC_SIGN, ISF_FLOW_IOC_CMD, ISF_FLOW_IOC_EXIT, ISF_FLOW_IOC_GET_MAXPATH,
-    ISF_FLOW_IOC_GET_PARAM, ISF_FLOW_IOC_INIT, ISF_FLOW_IOC_PULL_DATA, ISF_FLOW_IOC_RELEASE_DATA,
-    ISF_FLOW_IOC_SET_BIND, ISF_FLOW_IOC_SET_PARAM, ISF_FLOW_IOC_SET_STATE, ISF_PARAM_AUD_FPS,
-    ISF_PARAM_AUD_FRAME, ISF_PARAM_AUD_MAX_FRAME, ISF_PARAM_DDR_ID, ISF_PARAM_MULTI_BATCH,
-    ISF_PARAM_VDO_FPS, ISF_PARAM_VDO_INFO, ISF_PARAM_VDO_MAX, ISF_PARAM_VDO_WIN, ISF_PORT_CTRL,
-    ISF_PORT_IN_BASE, ISF_PORT_UNBIND, ISF_STATE_CMD_CLOSE, ISF_STATE_CMD_OPEN,
-    ISF_STATE_CMD_START, ISF_STATE_CMD_STOP, ISF_UNIT_AUDIOCAP_BASE, ISF_UNIT_AUDIOENC,
-    ISF_UNIT_VIDEOCAP_BASE, ISF_UNIT_VIDEOENC, ISF_UNIT_VIDEOPROC_BASE, IsfAudFps, IsfAudFrame,
-    IsfAudMaxFrame, IsfDataBlob, IsfFlowBindStateIoctl, IsfFlowCmdIoctl, IsfFlowInitIoctl,
-    IsfFlowMaxPathIoctl, IsfFlowParamIoctl32, IsfParamPair, IsfVdoFps, IsfVdoInfo, IsfVdoMax,
-    IsfVdoWin, KflowAudioencMaxMem, KflowVideocapDrvConfig, KflowVideoencLtr,
-    KflowVideoencPathConfig, KflowVideoencRcCbr, KflowVideoencRcFixQp, KflowVideoencRcVbr,
-    KflowVideoencTrigSnapshot, NVTMPP_CACHE_SYNC_BIDIR, NVTMPP_IOC_VB_BLK2PA, NVTMPP_IOC_VB_CONF,
-    NVTMPP_IOC_VB_EXIT, NVTMPP_IOC_VB_GET_BLOCK, NVTMPP_IOC_VB_INIT, NVTMPP_IOC_VB_REL_BLOCK,
-    NvtmppBlk2PaIoctl, NvtmppGetBlockIoctl, NvtmppRelBlockIoctl, NvtmppWireInitConfig,
-    NvtmppWirePool, VDOCAP_PARAM_CROP_ALIGN, VDOCAP_PARAM_CTRL_FUNC, VDOCAP_PARAM_DRV_CONFIG,
-    VDOCAP_PARAM_FLOW_MODE, VDOCAP_PARAM_IN_CONFIG, VDOCAP_PARAM_ONEBUF, VDOCAP_PARAM_OUT_DEPTH,
-    VDOCAP_PARAM_SHDR_MAP, VDOCAP_PARAM_SHDR_ROLE, VDOCAP_PARAM_SYSCAPS, VDOCAP_PARAM_SYSINFO,
-    VDOENC_PARAM_ALLOC_SNAPSHOT_BUF, VDOENC_PARAM_BUFINFO_BUF_SIZE, VDOENC_PARAM_BUFINFO_PHY_ADDR,
-    VDOENC_PARAM_CBR, VDOENC_PARAM_CODEC, VDOENC_PARAM_COLMV_EN, VDOENC_PARAM_ENC_BUF_MS,
-    VDOENC_PARAM_ENTROPY, VDOENC_PARAM_FIXQP, VDOENC_PARAM_FUNC, VDOENC_PARAM_GOP_NUM,
-    VDOENC_PARAM_GOP_TYPE, VDOENC_PARAM_GRAY_EN, VDOENC_PARAM_ISP_ID, VDOENC_PARAM_JPG_BITRATE,
-    VDOENC_PARAM_JPG_FRAMERATE, VDOENC_PARAM_JPG_QUALITY, VDOENC_PARAM_JPG_RESTART_INTERVAL,
-    VDOENC_PARAM_JPG_VBR_MODE, VDOENC_PARAM_LEVEL_IDC, VDOENC_PARAM_LTR, VDOENC_PARAM_MAX_MEM,
-    VDOENC_PARAM_MIN_I_RATIO, VDOENC_PARAM_MIN_P_RATIO, VDOENC_PARAM_MULTI_TEMP_LAYER,
-    VDOENC_PARAM_PROFILE, VDOENC_PARAM_REC_FORMAT, VDOENC_PARAM_RESET_IFRAME,
-    VDOENC_PARAM_SVC_LAYER, VDOENC_PARAM_TIMER_TRIG_COMP, VDOENC_PARAM_TRIG_SNAPSHOT,
-    VDOENC_PARAM_VBR, VDOENC_REC_FORMAT_LIVEVIEW, VDOPRC_PARAM_CTRL_FUNC,
-    VDOPRC_PARAM_CTRL_MAX_FUNC, VDOPRC_PARAM_IN_FUNC, VDOPRC_PARAM_INIT_CAPS, VDOPRC_PARAM_ISP_ID,
-    VDOPRC_PARAM_OUT_FUNC, VDOPRC_PARAM_OUT_ORDER, VDOPRC_PARAM_PIPE, VDOPRC_PARAM_REF_3DNR,
-    audioenc_hdata_to_blk, hd_videoenc_min_snapshot_buf_size, hdal_path_to_wire_ctrl,
-    hdal_path_to_wire_in, hdal_path_to_wire_out, is_hdal_ctrl_path, isf_wire_path,
-    videoenc_codec_hdal2unit, videoenc_codec_unit2hdal, videoenc_entropy_hdal2unit,
-    videoenc_frametype_unit2hdal, videoenc_profile_hdal2unit, videoenc_svc_hdal2unit,
-    videoproc_func_hdal2unit,
+    HD_VIDEOENC_PARAM_PATH_CONFIG, HD_VIDEOPROC_MAX_HW_MASKS, HD_VIDEOPROC_PARAM_CTRL,
+    HD_VIDEOPROC_PARAM_DEV_CONFIG, HD_VIDEOPROC_PARAM_FUNC_CONFIG, HD_VIDEOPROC_PARAM_IN,
+    HD_VIDEOPROC_PARAM_IN_FRC, HD_VIDEOPROC_PARAM_IN_MASK_ATTR, HD_VIDEOPROC_PARAM_OUT,
+    HD_VIDEOPROC_PARAM_OUT_FRC, HdAudioBs, HdAudioFrame, HdAudiocapBufInfo, HdAudiocapDevConfig,
+    HdAudiocapDrvConfig, HdAudiocapIn, HdAudiocapOut, HdAudiocapOutAec, HdAudiocapOutAnr,
+    HdAudiocapVolume, HdAudioencBufInfo, HdAudioencIn, HdAudioencOut, HdAudioencPathConfig,
+    HdAudioencPathConfig2, HdCommonMemInitConfig, HdCommonMemVbBlk, HdDim, HdH26xEncRcCbr,
+    HdH26xEncRcFixQp, HdH26xEncRcVbr, HdH26xEncRequestIframe, HdH26xEncTrigSnapshot, HdOsgMaskAttr,
+    HdPathId, HdResult, HdVideoFrc, HdVideocapCrop, HdVideocapCtrl, HdVideocapDrvConfig,
+    HdVideocapFuncConfig, HdVideocapIn, HdVideocapOut, HdVideoencBs, HdVideoencBufInfo,
+    HdVideoencFuncConfig, HdVideoencIn, HdVideoencOutH26x, HdVideoencOutJpeg, HdVideoencPack,
+    HdVideoencPathConfig, HdVideoprocCtrl, HdVideoprocDevConfig, HdVideoprocFuncConfigCtrl,
+    HdVideoprocFuncConfigPath, HdVideoprocIn, HdVideoprocOut, ISF_CMD_UNIT_INIT,
+    ISF_CMD_UNIT_UNINIT, ISF_DATA_AUDENC_SIGN, ISF_DATA_SIGN, ISF_DATA_VDOENC_SIGN,
+    ISF_FLOW_IOC_CMD, ISF_FLOW_IOC_EXIT, ISF_FLOW_IOC_GET_MAXPATH, ISF_FLOW_IOC_GET_PARAM,
+    ISF_FLOW_IOC_INIT, ISF_FLOW_IOC_PULL_DATA, ISF_FLOW_IOC_RELEASE_DATA, ISF_FLOW_IOC_SET_BIND,
+    ISF_FLOW_IOC_SET_PARAM, ISF_FLOW_IOC_SET_STATE, ISF_PARAM_AUD_FPS, ISF_PARAM_AUD_FRAME,
+    ISF_PARAM_AUD_MAX_FRAME, ISF_PARAM_DDR_ID, ISF_PARAM_MULTI_BATCH, ISF_PARAM_VDO_FPS,
+    ISF_PARAM_VDO_INFO, ISF_PARAM_VDO_MAX, ISF_PARAM_VDO_WIN, ISF_PORT_CTRL, ISF_PORT_IN_BASE,
+    ISF_PORT_UNBIND, ISF_STATE_CMD_CLOSE, ISF_STATE_CMD_OPEN, ISF_STATE_CMD_START,
+    ISF_STATE_CMD_STOP, ISF_UNIT_AUDIOCAP_BASE, ISF_UNIT_AUDIOENC, ISF_UNIT_VIDEOCAP_BASE,
+    ISF_UNIT_VIDEOENC, ISF_UNIT_VIDEOPROC_BASE, IsfAudFps, IsfAudFrame, IsfAudMaxFrame,
+    IsfDataBlob, IsfFlowBindStateIoctl, IsfFlowCmdIoctl, IsfFlowInitIoctl, IsfFlowMaxPathIoctl,
+    IsfFlowParamIoctl32, IsfParamPair, IsfVdoFps, IsfVdoInfo, IsfVdoMax, IsfVdoWin,
+    KflowAudioencMaxMem, KflowVideocapDrvConfig, KflowVideoencLtr, KflowVideoencPathConfig,
+    KflowVideoencRcCbr, KflowVideoencRcFixQp, KflowVideoencRcVbr, KflowVideoencTrigSnapshot,
+    NVTMPP_CACHE_SYNC_BIDIR, NVTMPP_IOC_VB_BLK2PA, NVTMPP_IOC_VB_CONF, NVTMPP_IOC_VB_EXIT,
+    NVTMPP_IOC_VB_GET_BLOCK, NVTMPP_IOC_VB_INIT, NVTMPP_IOC_VB_REL_BLOCK, NvtmppBlk2PaIoctl,
+    NvtmppGetBlockIoctl, NvtmppRelBlockIoctl, NvtmppWireInitConfig, NvtmppWireInitConfig64,
+    NvtmppWirePool, NvtmppWirePool64, VDOCAP_PARAM_CROP_ALIGN, VDOCAP_PARAM_CTRL_FUNC,
+    VDOCAP_PARAM_DRV_CONFIG, VDOCAP_PARAM_FLOW_MODE, VDOCAP_PARAM_IN_CONFIG, VDOCAP_PARAM_ONEBUF,
+    VDOCAP_PARAM_OUT_DEPTH, VDOCAP_PARAM_SHDR_MAP, VDOCAP_PARAM_SHDR_ROLE, VDOCAP_PARAM_SYSCAPS,
+    VDOCAP_PARAM_SYSINFO, VDOENC_PARAM_ALLOC_SNAPSHOT_BUF, VDOENC_PARAM_BUFINFO_BUF_SIZE,
+    VDOENC_PARAM_BUFINFO_PHY_ADDR, VDOENC_PARAM_CBR, VDOENC_PARAM_CODEC, VDOENC_PARAM_COLMV_EN,
+    VDOENC_PARAM_ENC_BUF_MS, VDOENC_PARAM_ENTROPY, VDOENC_PARAM_FIXQP, VDOENC_PARAM_FUNC,
+    VDOENC_PARAM_GOP_NUM, VDOENC_PARAM_GOP_ONSTART, VDOENC_PARAM_GOP_TYPE, VDOENC_PARAM_GRAY_EN,
+    VDOENC_PARAM_ISP_ID, VDOENC_PARAM_JPG_BITRATE, VDOENC_PARAM_JPG_FRAMERATE,
+    VDOENC_PARAM_JPG_QUALITY, VDOENC_PARAM_JPG_RESTART_INTERVAL, VDOENC_PARAM_JPG_VBR_MODE,
+    VDOENC_PARAM_LEVEL_IDC, VDOENC_PARAM_LTR, VDOENC_PARAM_MAX_MEM, VDOENC_PARAM_MIN_I_RATIO,
+    VDOENC_PARAM_MIN_P_RATIO, VDOENC_PARAM_MULTI_TEMP_LAYER, VDOENC_PARAM_PROFILE,
+    VDOENC_PARAM_REC_FORMAT, VDOENC_PARAM_RESET_IFRAME, VDOENC_PARAM_SVC_LAYER,
+    VDOENC_PARAM_TIMER_TRIG_COMP, VDOENC_PARAM_TRIG_SNAPSHOT, VDOENC_PARAM_VBR,
+    VDOENC_REC_FORMAT_LIVEVIEW, VDOPRC_PARAM_CTRL_FUNC, VDOPRC_PARAM_CTRL_MAX_FUNC,
+    VDOPRC_PARAM_IN_FUNC, VDOPRC_PARAM_INIT_CAPS, VDOPRC_PARAM_ISP_ID, VDOPRC_PARAM_OUT_FUNC,
+    VDOPRC_PARAM_OUT_ORDER, VDOPRC_PARAM_PIPE, VDOPRC_PARAM_REF_3DNR, VDS_CFG_MAX_DEFAULT,
+    VDS_PHASE_IME_MASK, VDS_USER_CMD_CFG_MAX, VDS_USER_CMD_CLOSE, VDS_USER_CMD_OPEN,
+    VDS_USER_CMD_RESET, VDS_USER_CMD_SET_MASK_ATTR, VDS_USER_CMD_START, VDS_USER_CMD_STOP,
+    VDS_USER_MAGIC, VdsUserIoctl, audioenc_hdata_to_blk, hd_videoenc_min_snapshot_buf_size,
+    hd_videoproc_mask_vid_rgn, hdal_path_to_wire_ctrl, hdal_path_to_wire_in, hdal_path_to_wire_out,
+    is_hd_videoproc_mask_port, is_hdal_ctrl_path, isf_wire_path, videoenc_codec_hdal2unit,
+    videoenc_codec_unit2hdal, videoenc_entropy_hdal2unit, videoenc_frametype_unit2hdal,
+    videoenc_profile_hdal2unit, videoenc_svc_hdal2unit, videoproc_func_hdal2unit,
 };
 
-#[cfg(target_pointer_width = "32")]
+#[cfg(any(target_pointer_width = "32", target_pointer_width = "64"))]
 use nvt_hdal_sys::{HD_ERR_SYS, ISF_FLOW_MAX_STRUCT_SIZE};
 
 use crate::backend::HdalBackend;
@@ -153,30 +158,45 @@ pub trait KernelIoctlTransport: Send + Sync + 'static {
     /// # Safety
     /// `vir_addr` must be a live mapping returned by `nvtmpp_mmap` with length `size`.
     unsafe fn nvtmpp_munmap(&self, vir_addr: *mut c_void, size: usize) -> HdResult;
+
+    /// Opens `/proc/nvt_videosprite` for OSG hardware privacy-mask ioctls (`06` §4.4).
+    fn open_videosprite(&self) -> HdResult;
+    /// Closes `/proc/nvt_videosprite`.
+    fn close_videosprite(&self) -> HdResult;
+    /// Issues an 84-byte `VdsUserIoctl` command to `/proc/nvt_videosprite`.
+    fn videosprite_ioctl(&self, req: &mut VdsUserIoctl) -> HdResult;
 }
 
 // ---------------------------------------------------------------------------
-// Live Linux kernel transport (ARMv7 ILP32 live; 64-bit LP64 gated pending Side A)
+// Live Linux kernel transport (32-bit ILP32 & 64-bit AArch64 LP64)
 // ---------------------------------------------------------------------------
 
-/// Live Linux `/dev/isf_flow0` + `/dev/nvtmpp` transport using raw `libc` syscalls.
+/// Live Linux `/dev/isf_flow0` + `/dev/nvtmpp` + `/proc/nvt_videosprite` transport using raw
+/// `libc` syscalls.
 ///
-/// Supports 32-bit ILP32 Novatek kernels (`IPC_56064M8MP` / `NA51089`). On 64-bit targets,
-/// returns `HD_ERR_FAIL` until 64-bit `LP64` ioctl layouts are verified for `IPC_NT18`.
+/// - On 32-bit `ILP32` targets (`NA51089` / `IPC_56064M8MP`), emits the verified 32-bit ioctl
+///   records directly.
+/// - On 64-bit `LP64` targets (`NS02302` / `IPC_NT18`), automatically translates pointer-bearing
+///   `/dev/isf_flow0` and `/dev/nvtmpp` wire ioctls to their LP64 command numbers and struct
+///   layouts (`IsfFlowParamIoctl64`, `IsfFlowDataIoctl64`, `NvtmppWireInitConfig64`, etc.).
 pub struct LinuxKernelTransport {
-    #[cfg(target_pointer_width = "32")]
+    #[cfg(any(target_pointer_width = "32", target_pointer_width = "64"))]
     flow_fd: AtomicI32,
-    #[cfg(target_pointer_width = "32")]
+    #[cfg(any(target_pointer_width = "32", target_pointer_width = "64"))]
     mem_fd: AtomicI32,
+    #[cfg(any(target_pointer_width = "32", target_pointer_width = "64"))]
+    vds_fd: AtomicI32,
 }
 
 impl LinuxKernelTransport {
     pub const fn new() -> Self {
         Self {
-            #[cfg(target_pointer_width = "32")]
+            #[cfg(any(target_pointer_width = "32", target_pointer_width = "64"))]
             flow_fd: AtomicI32::new(-1),
-            #[cfg(target_pointer_width = "32")]
+            #[cfg(any(target_pointer_width = "32", target_pointer_width = "64"))]
             mem_fd: AtomicI32::new(-1),
+            #[cfg(any(target_pointer_width = "32", target_pointer_width = "64"))]
+            vds_fd: AtomicI32::new(-1),
         }
     }
 }
@@ -187,15 +207,53 @@ impl Default for LinuxKernelTransport {
     }
 }
 
-#[cfg(target_pointer_width = "32")]
+#[cfg(any(target_pointer_width = "32", target_pointer_width = "64"))]
 impl Drop for LinuxKernelTransport {
     fn drop(&mut self) {
+        let _ = self.close_videosprite();
         let _ = self.close_nvtmpp();
         let _ = self.close_flow();
     }
 }
 
-#[cfg(target_pointer_width = "32")]
+#[cfg(any(target_pointer_width = "32", target_pointer_width = "64"))]
+impl LinuxKernelTransport {
+    fn flow_ioctl_direct(&self, cmd: u32, payload: &mut [u8]) -> HdResult {
+        let fd = self.flow_fd.load(Ordering::Acquire);
+        if fd < 0 {
+            return nvt_hdal_sys::HD_ERR_NOT_INIT;
+        }
+        let rc = unsafe { libc::ioctl(fd, cmd as libc::Ioctl, payload.as_mut_ptr()) };
+        if rc == 0 {
+            return HD_OK;
+        }
+        // `03` §3.3 & `11` §2.5 [V]: whenever a unit handler returns non-zero (including normal
+        // `PULL_DATA` timeout `-15`), the kernel writes the unit `HD_RESULT` to `record.status`
+        // (`+0x00`), copies the record back, and returns `-EFAULT` (`-14`) from `ioctl()`.
+        if payload.len() >= 4
+            && cmd != ISF_FLOW_IOC_GET_MAXPATH
+            && cmd != nvt_hdal_sys::ISF_FLOW_IOC_GET_TIMESTAMP
+            && cmd != nvt_hdal_sys::ISF_FLOW_IOC_POLL_LIST_64
+        {
+            let status = i32::from_le_bytes([payload[0], payload[1], payload[2], payload[3]]);
+            if status != 0 {
+                return status;
+            }
+        }
+        HD_ERR_SYS
+    }
+
+    fn nvtmpp_ioctl_direct(&self, cmd: u32, payload: &mut [u8]) -> HdResult {
+        let fd = self.mem_fd.load(Ordering::Acquire);
+        if fd < 0 {
+            return nvt_hdal_sys::HD_ERR_NOT_INIT;
+        }
+        let rc = unsafe { libc::ioctl(fd, cmd as libc::Ioctl, payload.as_mut_ptr()) };
+        if rc == 0 { HD_OK } else { HD_ERR_SYS }
+    }
+}
+
+#[cfg(any(target_pointer_width = "32", target_pointer_width = "64"))]
 impl KernelIoctlTransport for LinuxKernelTransport {
     fn open_flow(&self) -> HdResult {
         if self.flow_fd.load(Ordering::Acquire) >= 0 {
@@ -252,28 +310,80 @@ impl KernelIoctlTransport for LinuxKernelTransport {
         HD_OK
     }
 
-    fn flow_ioctl_raw(&self, cmd: u32, payload: &mut [u8]) -> HdResult {
-        let fd = self.flow_fd.load(Ordering::Acquire);
+    fn open_videosprite(&self) -> HdResult {
+        if self.vds_fd.load(Ordering::Acquire) >= 0 {
+            return HD_OK;
+        }
+        let fd = unsafe {
+            libc::open(
+                nvt_hdal_sys::NVT_VIDEOSPRITE_DEV_PATH.as_ptr(),
+                libc::O_RDWR | libc::O_CLOEXEC,
+            )
+        };
+        if fd < 0 {
+            return HD_ERR_SYS;
+        }
+        self.vds_fd.store(fd, Ordering::Release);
+        HD_OK
+    }
+
+    fn close_videosprite(&self) -> HdResult {
+        let fd = self.vds_fd.swap(-1, Ordering::AcqRel);
+        if fd >= 0 {
+            unsafe {
+                libc::close(fd);
+            }
+        }
+        HD_OK
+    }
+
+    fn videosprite_ioctl(&self, req: &mut VdsUserIoctl) -> HdResult {
+        let fd = self.vds_fd.load(Ordering::Acquire);
         if fd < 0 {
             return nvt_hdal_sys::HD_ERR_NOT_INIT;
         }
-        let rc = unsafe { libc::ioctl(fd, cmd as libc::Ioctl, payload.as_mut_ptr()) };
-        if rc == 0 {
-            return HD_OK;
-        }
-        // `03` §3.3 & `11` §2.5 [V]: whenever a unit handler returns non-zero (including normal
-        // `PULL_DATA` timeout `-15`), the kernel writes the unit `HD_RESULT` to `record.status`
-        // (`+0x00`), copies the record back, and returns `-EFAULT` (`-14`) from `ioctl()`.
-        if payload.len() >= 4
-            && cmd != ISF_FLOW_IOC_GET_MAXPATH
-            && cmd != nvt_hdal_sys::ISF_FLOW_IOC_GET_TIMESTAMP
+        let rc = unsafe {
+            libc::ioctl(
+                fd,
+                req.cmd as libc::Ioctl,
+                (req as *mut VdsUserIoctl).cast::<c_void>(),
+            )
+        };
+        if rc == 0 { HD_OK } else { HD_ERR_SYS }
+    }
+
+    fn flow_ioctl_raw(&self, cmd: u32, payload: &mut [u8]) -> HdResult {
+        #[cfg(target_pointer_width = "32")]
         {
-            let status = i32::from_le_bytes([payload[0], payload[1], payload[2], payload[3]]);
-            if status != 0 {
-                return status;
-            }
+            self.flow_ioctl_direct(cmd, payload)
         }
-        HD_ERR_SYS
+        #[cfg(target_pointer_width = "64")]
+        {
+            // Translate ILP32 scalar SET_PARAM/GET_PARAM records to 32-byte LP64 wire records.
+            if (cmd == ISF_FLOW_IOC_SET_PARAM || cmd == ISF_FLOW_IOC_GET_PARAM)
+                && payload.len() == core::mem::size_of::<IsfFlowParamIoctl32>()
+            {
+                let mut rec64 = nvt_hdal_sys::IsfFlowParamIoctl64 {
+                    status: i32::from_le_bytes(payload[0..4].try_into().unwrap()),
+                    path_id: u32::from_le_bytes(payload[4..8].try_into().unwrap()),
+                    param_id: u32::from_le_bytes(payload[8..12].try_into().unwrap()),
+                    pad0: 0,
+                    value: u64::from(u32::from_le_bytes(payload[12..16].try_into().unwrap())),
+                    size: u32::from_le_bytes(payload[16..20].try_into().unwrap()),
+                    pad1: 0,
+                };
+                let cmd64 = if cmd == ISF_FLOW_IOC_GET_PARAM {
+                    nvt_hdal_sys::ISF_FLOW_IOC_GET_PARAM_64
+                } else {
+                    nvt_hdal_sys::ISF_FLOW_IOC_SET_PARAM_64
+                };
+                let rc = self.flow_ioctl_direct(cmd64, unsafe { pod_as_bytes_mut(&mut rec64) });
+                payload[0..4].copy_from_slice(&rec64.status.to_le_bytes());
+                payload[12..16].copy_from_slice(&(rec64.value as u32).to_le_bytes());
+                return rc;
+            }
+            self.flow_ioctl_direct(cmd, payload)
+        }
     }
 
     fn flow_param_struct(
@@ -286,23 +396,48 @@ impl KernelIoctlTransport for LinuxKernelTransport {
         if buf.is_empty() || buf.len() > ISF_FLOW_MAX_STRUCT_SIZE {
             return HD_ERR_EINVAL;
         }
-        let mut rec = IsfFlowParamIoctl32 {
-            status: 0,
-            path_id,
-            param_id,
-            value: buf.as_mut_ptr() as usize as u32,
-            size: buf.len() as u32,
-        };
-        let cmd = if is_get {
-            ISF_FLOW_IOC_GET_PARAM
-        } else {
-            ISF_FLOW_IOC_SET_PARAM
-        };
-        let rc = self.flow_ioctl_raw(cmd, unsafe { pod_as_bytes_mut(&mut rec) });
-        if rc != HD_OK {
-            return rc;
+        #[cfg(target_pointer_width = "32")]
+        {
+            let mut rec = IsfFlowParamIoctl32 {
+                status: 0,
+                path_id,
+                param_id,
+                value: buf.as_mut_ptr() as usize as u32,
+                size: buf.len() as u32,
+            };
+            let cmd = if is_get {
+                ISF_FLOW_IOC_GET_PARAM
+            } else {
+                ISF_FLOW_IOC_SET_PARAM
+            };
+            let rc = self.flow_ioctl_direct(cmd, unsafe { pod_as_bytes_mut(&mut rec) });
+            if rc != HD_OK {
+                return rc;
+            }
+            rec.status
         }
-        rec.status
+        #[cfg(target_pointer_width = "64")]
+        {
+            let mut rec = nvt_hdal_sys::IsfFlowParamIoctl64 {
+                status: 0,
+                path_id,
+                param_id,
+                pad0: 0,
+                value: buf.as_mut_ptr() as usize as u64,
+                size: buf.len() as u32,
+                pad1: 0,
+            };
+            let cmd = if is_get {
+                nvt_hdal_sys::ISF_FLOW_IOC_GET_PARAM_64
+            } else {
+                nvt_hdal_sys::ISF_FLOW_IOC_SET_PARAM_64
+            };
+            let rc = self.flow_ioctl_direct(cmd, unsafe { pod_as_bytes_mut(&mut rec) });
+            if rc != HD_OK {
+                return rc;
+            }
+            rec.status
+        }
     }
 
     fn flow_data_ioctl(
@@ -312,40 +447,171 @@ impl KernelIoctlTransport for LinuxKernelTransport {
         data: &mut IsfDataBlob,
         flags: u32,
     ) -> HdResult {
-        let mut rec = nvt_hdal_sys::IsfFlowDataIoctl32 {
-            status: 0,
-            path_id,
-            data_ptr: (data as *mut IsfDataBlob) as usize as u32,
-            flags,
-            reserved_a: 0,
-            reserved_b: 0,
-        };
-        let rc = self.flow_ioctl_raw(cmd, unsafe { pod_as_bytes_mut(&mut rec) });
-        if rc != HD_OK {
-            return rc;
+        #[cfg(target_pointer_width = "32")]
+        {
+            let mut rec = nvt_hdal_sys::IsfFlowDataIoctl32 {
+                status: 0,
+                path_id,
+                data_ptr: (data as *mut IsfDataBlob) as usize as u32,
+                flags,
+                reserved_a: 0,
+                reserved_b: 0,
+            };
+            let rc = self.flow_ioctl_direct(cmd, unsafe { pod_as_bytes_mut(&mut rec) });
+            if rc != HD_OK {
+                return rc;
+            }
+            rec.status
         }
-        rec.status
+        #[cfg(target_pointer_width = "64")]
+        {
+            let cmd64 = match cmd {
+                ISF_FLOW_IOC_RELEASE_DATA => nvt_hdal_sys::ISF_FLOW_IOC_RELEASE_DATA_64,
+                nvt_hdal_sys::ISF_FLOW_IOC_PUSH_DATA => nvt_hdal_sys::ISF_FLOW_IOC_PUSH_DATA_64,
+                ISF_FLOW_IOC_PULL_DATA => nvt_hdal_sys::ISF_FLOW_IOC_PULL_DATA_64,
+                other => other,
+            };
+            // Pack/unpack the 296-byte LP64 `ISF_DATA` blob (`[V-NT18-REF]`).
+            let mut blob64 = nvt_hdal_sys::IsfDataBlob64::zeroed();
+            let blob32_bytes = unsafe { pod_as_bytes_mut(data) };
+            blob64.raw[..blob32_bytes.len()].copy_from_slice(blob32_bytes);
+            let mut rec = nvt_hdal_sys::IsfFlowDataIoctl64 {
+                status: 0,
+                path_id,
+                data_ptr: (&raw mut blob64) as usize as u64,
+                wait_ms: flags as i32,
+                pad: [0; 3],
+            };
+            let rc = self.flow_ioctl_direct(cmd64, unsafe { pod_as_bytes_mut(&mut rec) });
+            if rc != HD_OK {
+                return rc;
+            }
+            blob32_bytes.copy_from_slice(&blob64.raw[..blob32_bytes.len()]);
+            rec.status
+        }
     }
 
     fn nvtmpp_ioctl_raw(&self, cmd: u32, payload: &mut [u8]) -> HdResult {
-        let fd = self.mem_fd.load(Ordering::Acquire);
-        if fd < 0 {
-            return nvt_hdal_sys::HD_ERR_NOT_INIT;
+        #[cfg(target_pointer_width = "32")]
+        {
+            self.nvtmpp_ioctl_direct(cmd, payload)
         }
-        let rc = unsafe { libc::ioctl(fd, cmd as libc::Ioctl, payload.as_mut_ptr()) };
-        if rc == 0 { HD_OK } else { HD_ERR_SYS }
+        #[cfg(target_pointer_width = "64")]
+        {
+            match cmd {
+                NVTMPP_IOC_VB_CONF
+                    if payload.len() == core::mem::size_of::<NvtmppWireInitConfig>() =>
+                {
+                    let mut wire64 = NvtmppWireInitConfig64::new();
+                    wire64.max_pools_hdr = u32::from_le_bytes(payload[0..4].try_into().unwrap());
+                    for (i, pool) in wire64
+                        .pools
+                        .iter_mut()
+                        .enumerate()
+                        .take(HD_COMMON_MEM_WIRE_MAX_POOLS)
+                    {
+                        let base = 4 + i * 20;
+                        *pool = NvtmppWirePool64 {
+                            pool_type: u32::from_le_bytes(
+                                payload[base..base + 4].try_into().unwrap(),
+                            ),
+                            ddr_id: u32::from_le_bytes(
+                                payload[base + 4..base + 8].try_into().unwrap(),
+                            ),
+                            blk_size: u64::from(u32::from_le_bytes(
+                                payload[base + 8..base + 12].try_into().unwrap(),
+                            )),
+                            blk_cnt: u32::from_le_bytes(
+                                payload[base + 12..base + 16].try_into().unwrap(),
+                            ),
+                            reserved: u32::from_le_bytes(
+                                payload[base + 16..base + 20].try_into().unwrap(),
+                            ),
+                        };
+                    }
+                    let rc = self
+                        .nvtmpp_ioctl_direct(nvt_hdal_sys::NVTMPP_IOC_VB_SET_CONF_64, unsafe {
+                            pod_as_bytes_mut(&mut wire64)
+                        });
+                    payload[0x284..0x288].copy_from_slice(&wire64.status.to_le_bytes());
+                    rc
+                }
+                NVTMPP_IOC_VB_GET_BLOCK
+                    if payload.len() == core::mem::size_of::<NvtmppGetBlockIoctl>() =>
+                {
+                    let pool_i32 = i32::from_le_bytes(payload[0..4].try_into().unwrap());
+                    let mut rec64 = nvt_hdal_sys::NvtmppGetBlockIoctl64 {
+                        pool: i64::from(pool_i32) as u64,
+                        blk_size: u32::from_le_bytes(payload[4..8].try_into().unwrap()),
+                        ddr_id: u32::from_le_bytes(payload[8..12].try_into().unwrap()),
+                        out_blk: 0,
+                    };
+                    let rc = self
+                        .nvtmpp_ioctl_direct(nvt_hdal_sys::NVTMPP_IOC_VB_GET_BLOCK_64, unsafe {
+                            pod_as_bytes_mut(&mut rec64)
+                        });
+                    payload[12..16].copy_from_slice(&(rec64.out_blk as u32).to_le_bytes());
+                    rc
+                }
+                NVTMPP_IOC_VB_REL_BLOCK
+                    if payload.len() == core::mem::size_of::<NvtmppRelBlockIoctl>() =>
+                {
+                    let mut rec64 = nvt_hdal_sys::NvtmppRelBlockIoctl64 {
+                        blk: u64::from(u32::from_le_bytes(payload[0..4].try_into().unwrap())),
+                        out_status: 0,
+                        pad: 0,
+                    };
+                    let rc = self
+                        .nvtmpp_ioctl_direct(nvt_hdal_sys::NVTMPP_IOC_VB_REL_BLOCK_64, unsafe {
+                            pod_as_bytes_mut(&mut rec64)
+                        });
+                    payload[4..8].copy_from_slice(&rec64.out_status.to_le_bytes());
+                    rc
+                }
+                NVTMPP_IOC_VB_BLK2PA
+                    if payload.len() == core::mem::size_of::<NvtmppBlk2PaIoctl>() =>
+                {
+                    let mut rec64 = nvt_hdal_sys::NvtmppBlk2PaIoctl64 {
+                        blk: u64::from(u32::from_le_bytes(payload[0..4].try_into().unwrap())),
+                        out_pa: 0,
+                    };
+                    let rc = self
+                        .nvtmpp_ioctl_direct(nvt_hdal_sys::NVTMPP_IOC_VB_BLK2PA_64, unsafe {
+                            pod_as_bytes_mut(&mut rec64)
+                        });
+                    payload[4..8].copy_from_slice(&(rec64.out_pa as u32).to_le_bytes());
+                    rc
+                }
+                _ => self.nvtmpp_ioctl_direct(cmd, payload),
+            }
+        }
     }
 
     unsafe fn nvtmpp_cache_sync(&self, vir_addr: *mut c_void, size: u32, dir: u32) -> HdResult {
-        let mut rec = nvt_hdal_sys::NvtmppCacheSyncIoctl32 {
-            virt_addr: (vir_addr as usize) as u32,
-            size,
-            dir,
-            reserved: 0,
-        };
-        self.nvtmpp_ioctl_raw(nvt_hdal_sys::NVTMPP_IOC_VB_CACHE_SYNC, unsafe {
-            pod_as_bytes_mut(&mut rec)
-        })
+        #[cfg(target_pointer_width = "32")]
+        {
+            let mut rec = nvt_hdal_sys::NvtmppCacheSyncIoctl32 {
+                virt_addr: (vir_addr as usize) as u32,
+                size,
+                dir,
+                reserved: 0,
+            };
+            self.nvtmpp_ioctl_direct(nvt_hdal_sys::NVTMPP_IOC_VB_CACHE_SYNC, unsafe {
+                pod_as_bytes_mut(&mut rec)
+            })
+        }
+        #[cfg(target_pointer_width = "64")]
+        {
+            let mut rec = nvt_hdal_sys::NvtmppCacheSyncIoctl64 {
+                virt_addr: (vir_addr as usize) as u64,
+                len: u64::from(size),
+                dma_dir: dir,
+                pad: 0,
+            };
+            self.nvtmpp_ioctl_direct(nvt_hdal_sys::NVTMPP_IOC_VB_CACHE_SYNC_64, unsafe {
+                pod_as_bytes_mut(&mut rec)
+            })
+        }
     }
 
     fn nvtmpp_mmap(&self, phy_addr: u32, size: usize) -> *mut c_void {
@@ -383,7 +649,7 @@ impl KernelIoctlTransport for LinuxKernelTransport {
     }
 }
 
-#[cfg(not(target_pointer_width = "32"))]
+#[cfg(not(any(target_pointer_width = "32", target_pointer_width = "64")))]
 impl KernelIoctlTransport for LinuxKernelTransport {
     fn open_flow(&self) -> HdResult {
         HD_ERR_FAIL
@@ -396,6 +662,15 @@ impl KernelIoctlTransport for LinuxKernelTransport {
     }
     fn close_nvtmpp(&self) -> HdResult {
         HD_OK
+    }
+    fn open_videosprite(&self) -> HdResult {
+        HD_ERR_FAIL
+    }
+    fn close_videosprite(&self) -> HdResult {
+        HD_OK
+    }
+    fn videosprite_ioctl(&self, _req: &mut VdsUserIoctl) -> HdResult {
+        HD_ERR_FAIL
     }
     fn flow_ioctl_raw(&self, _cmd: u32, _payload: &mut [u8]) -> HdResult {
         HD_ERR_FAIL
@@ -455,6 +730,32 @@ pub fn translate_mem_init_config(
             pool_type: entry.pool_type,
             ddr_id: entry.ddr_id,
             blk_size: entry.blk_size,
+            blk_cnt: entry.blk_cnt,
+            reserved: 0,
+        };
+        out_idx += 1;
+    }
+    Ok(wire)
+}
+
+/// Translates userspace `HdCommonMemInitConfig` (128 × 24 B) into the 3088-byte (`0xc10`)
+/// AArch64 LP64 `NvtmppWireInitConfig64` (`NVTMPP_IOC_VB_SET_CONF_64`, `0xcc10_5000`; `[V-NT18-REF]`).
+pub fn translate_mem_init_config_64(
+    cfg: &HdCommonMemInitConfig,
+) -> std::result::Result<NvtmppWireInitConfig64, HdResult> {
+    let mut wire = NvtmppWireInitConfig64::new();
+    let mut out_idx = 0usize;
+    for entry in &cfg.pool_info {
+        if entry.blk_size == 0 {
+            continue;
+        }
+        if out_idx >= HD_COMMON_MEM_MAX_POOL_NUM {
+            return Err(HD_ERR_EINVAL);
+        }
+        wire.pools[out_idx] = NvtmppWirePool64 {
+            pool_type: entry.pool_type,
+            ddr_id: entry.ddr_id,
+            blk_size: u64::from(entry.blk_size),
             blk_cnt: entry.blk_cnt,
             reserved: 0,
         };
@@ -617,6 +918,8 @@ struct DirectState {
     vdoenc_maxpath: u32,
     adocap_maxpath: u32,
     adoenc_maxpath: u32,
+    vds_initialized: bool,
+    vds_cfg_max: [u32; 16],
     vdoenc_ch: HashMap<u32, VideoEncChannelState>,
     adoenc_ch: HashMap<u32, AudioEncChannelState>,
 }
@@ -629,6 +932,8 @@ impl Default for DirectState {
             vdoenc_maxpath: 8,
             adocap_maxpath: 2,
             adoenc_maxpath: 4,
+            vds_initialized: false,
+            vds_cfg_max: VDS_CFG_MAX_DEFAULT,
             vdoenc_ch: HashMap::new(),
             adoenc_ch: HashMap::new(),
         }
@@ -766,6 +1071,39 @@ impl<T: KernelIoctlTransport> DirectIoctlBackend<T> {
             .flow_ioctl_raw(ISF_FLOW_IOC_CMD, unsafe { pod_as_bytes_mut(&mut rec) });
         if rc != HD_OK { rc } else { rec.status }
     }
+
+    /// Lazily opens `/proc/nvt_videosprite` and executes the cold-boot `RESET(0x11)` +
+    /// `CFG_MAX(0x13)` sequence (`06` §4.4 `[V]`) once per session before the first mask `OPEN`.
+    fn ensure_videosprite_ready(&self) -> HdResult {
+        let limits = {
+            let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if st.vds_initialized {
+                return HD_OK;
+            }
+            st.vds_cfg_max
+        };
+        let rc = self.transport.open_videosprite();
+        if rc != HD_OK {
+            return rc;
+        }
+        let mut reset_req = VdsUserIoctl::reset();
+        let rc = self.transport.videosprite_ioctl(&mut reset_req);
+        if rc != HD_OK {
+            let _ = self.transport.close_videosprite();
+            return rc;
+        }
+        let mut cfg_req = VdsUserIoctl::cfg_max(limits);
+        let rc = self.transport.videosprite_ioctl(&mut cfg_req);
+        if rc != HD_OK {
+            let _ = self.transport.close_videosprite();
+            return rc;
+        }
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .vds_initialized = true;
+        HD_OK
+    }
 }
 
 impl<T: KernelIoctlTransport> HdalBackend for DirectIoctlBackend<T> {
@@ -814,15 +1152,31 @@ impl<T: KernelIoctlTransport> HdalBackend for DirectIoctlBackend<T> {
             }
             if maxpath.vdoprc_maxdevice != 0 {
                 st.vdoprc_maxdevice = maxpath.vdoprc_maxdevice.clamp(1, 2);
+                st.vds_cfg_max[0] = maxpath.vdoprc_maxdevice;
             }
             if maxpath.vdoenc_maxpath != 0 {
                 st.vdoenc_maxpath = maxpath.vdoenc_maxpath.clamp(1, 8);
+                st.vds_cfg_max[1] = maxpath.vdoenc_maxpath;
+            }
+            if maxpath.vdoout_maxdevice != 0 {
+                st.vds_cfg_max[2] = maxpath.vdoout_maxdevice;
+            }
+            if maxpath.stamp_maximg != 0 {
+                st.vds_cfg_max[3] = maxpath.stamp_maximg;
+            }
+            if maxpath.vdoprc_maxmask != 0 {
+                st.vds_cfg_max[6] = maxpath.vdoprc_maxmask;
             }
         }
         HD_OK
     }
 
     fn common_uninit(&self) -> HdResult {
+        {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.vds_initialized = false;
+        }
+        let _ = self.transport.close_videosprite();
         let mut exit_rec = IsfFlowInitIoctl::default();
         let rc = self.transport.flow_ioctl_raw(ISF_FLOW_IOC_EXIT, unsafe {
             pod_as_bytes_mut(&mut exit_rec)
@@ -1207,6 +1561,24 @@ impl<T: KernelIoctlTransport> HdalBackend for DirectIoctlBackend<T> {
             *path_id = out_id;
             return HD_OK;
         }
+        if is_hd_videoproc_mask_port(out_id) {
+            let Some((vid, rgn)) = hd_videoproc_mask_vid_rgn(out_id) else {
+                return HD_ERR_EINVAL;
+            };
+            if rgn >= HD_VIDEOPROC_MAX_HW_MASKS {
+                return HD_ERR_EINVAL;
+            }
+            let rc = self.ensure_videosprite_ready();
+            if rc != HD_OK {
+                return rc;
+            }
+            let mut req = VdsUserIoctl::open(VDS_PHASE_IME_MASK, rgn, vid);
+            let rc = self.transport.videosprite_ioctl(&mut req);
+            if rc == HD_OK {
+                *path_id = combine_open_id(in_id, out_id);
+            }
+            return rc;
+        }
         let combined = combine_open_id(in_id, out_id);
         let Some(wire_out) = hdal_path_to_wire_out(combined) else {
             return HD_ERR_EINVAL;
@@ -1221,6 +1593,16 @@ impl<T: KernelIoctlTransport> HdalBackend for DirectIoctlBackend<T> {
     fn videoproc_close(&self, path_id: HdPathId) -> HdResult {
         if is_hdal_ctrl_path(path_id) {
             return HD_OK;
+        }
+        if is_hd_videoproc_mask_port(path_id) {
+            let Some((vid, rgn)) = hd_videoproc_mask_vid_rgn(path_id) else {
+                return HD_ERR_EINVAL;
+            };
+            if rgn >= HD_VIDEOPROC_MAX_HW_MASKS {
+                return HD_ERR_EINVAL;
+            }
+            let mut req = VdsUserIoctl::close(VDS_PHASE_IME_MASK, rgn, vid);
+            return self.transport.videosprite_ioctl(&mut req);
         }
         let Some(wire_out) = hdal_path_to_wire_out(path_id) else {
             return HD_ERR_EINVAL;
@@ -1375,6 +1757,30 @@ impl<T: KernelIoctlTransport> HdalBackend for DirectIoctlBackend<T> {
                 let mut fps = IsfVdoFps { frc: cfg.frc };
                 self.set_param_struct(wire_out, ISF_PARAM_VDO_FPS, &mut fps)
             }
+            HD_VIDEOPROC_PARAM_IN_FRC => {
+                let cfg = unsafe { &*val.cast::<HdVideoFrc>() };
+                let mut fps = IsfVdoFps { frc: cfg.frc };
+                self.set_param_struct(wire_in0, ISF_PARAM_VDO_FPS, &mut fps)
+            }
+            HD_VIDEOPROC_PARAM_OUT_FRC => {
+                let Some(wire_out) = hdal_path_to_wire_out(path_id) else {
+                    return HD_ERR_EINVAL;
+                };
+                let cfg = unsafe { &*val.cast::<HdVideoFrc>() };
+                let mut fps = IsfVdoFps { frc: cfg.frc };
+                self.set_param_struct(wire_out, ISF_PARAM_VDO_FPS, &mut fps)
+            }
+            HD_VIDEOPROC_PARAM_IN_MASK_ATTR => {
+                let Some((vid, rgn)) = hd_videoproc_mask_vid_rgn(path_id) else {
+                    return HD_ERR_EINVAL;
+                };
+                if rgn >= HD_VIDEOPROC_MAX_HW_MASKS {
+                    return HD_ERR_EINVAL;
+                }
+                let attr = unsafe { &*val.cast::<HdOsgMaskAttr>() };
+                let mut req = VdsUserIoctl::set_mask_attr(VDS_PHASE_IME_MASK, rgn, vid, attr);
+                self.transport.videosprite_ioctl(&mut req)
+            }
             _ => -34,
         }
     }
@@ -1406,6 +1812,16 @@ impl<T: KernelIoctlTransport> HdalBackend for DirectIoctlBackend<T> {
     }
 
     fn videoproc_start(&self, path_id: HdPathId) -> HdResult {
+        if is_hd_videoproc_mask_port(path_id) {
+            let Some((vid, rgn)) = hd_videoproc_mask_vid_rgn(path_id) else {
+                return HD_ERR_EINVAL;
+            };
+            if rgn >= HD_VIDEOPROC_MAX_HW_MASKS {
+                return HD_ERR_EINVAL;
+            }
+            let mut req = VdsUserIoctl::start(VDS_PHASE_IME_MASK, rgn, vid);
+            return self.transport.videosprite_ioctl(&mut req);
+        }
         let Some(wire_out) = hdal_path_to_wire_out(path_id) else {
             return HD_ERR_EINVAL;
         };
@@ -1413,6 +1829,16 @@ impl<T: KernelIoctlTransport> HdalBackend for DirectIoctlBackend<T> {
     }
 
     fn videoproc_stop(&self, path_id: HdPathId) -> HdResult {
+        if is_hd_videoproc_mask_port(path_id) {
+            let Some((vid, rgn)) = hd_videoproc_mask_vid_rgn(path_id) else {
+                return HD_ERR_EINVAL;
+            };
+            if rgn >= HD_VIDEOPROC_MAX_HW_MASKS {
+                return HD_ERR_EINVAL;
+            }
+            let mut req = VdsUserIoctl::stop(VDS_PHASE_IME_MASK, rgn, vid);
+            return self.transport.videosprite_ioctl(&mut req);
+        }
         let Some(wire_out) = hdal_path_to_wire_out(path_id) else {
             return HD_ERR_EINVAL;
         };
@@ -1600,11 +2026,37 @@ impl<T: KernelIoctlTransport> HdalBackend for DirectIoctlBackend<T> {
                 }
                 rc
             }
+            HD_VIDEOENC_PARAM_IN_FRC => {
+                let cfg = unsafe { &*val.cast::<HdVideoFrc>() };
+                let mut fps = IsfVdoFps { frc: cfg.frc };
+                self.set_param_struct(wire_in, ISF_PARAM_VDO_FPS, &mut fps)
+            }
             HD_VIDEOENC_PARAM_OUT_ENC_PARAM | HD_VIDEOENC_PARAM_OUT_ENC_PARAM2 => {
                 let codec_type = unsafe { *val.cast::<u32>() };
                 match codec_type {
                     HD_CODEC_TYPE_H264 | HD_CODEC_TYPE_H265 => {
                         let cfg = unsafe { &*val.cast::<HdVideoencOutH26x>() };
+                        let already_started = self
+                            .state
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .vdoenc_ch
+                            .get(&wire_out)
+                            .is_some_and(|ch| ch.started);
+                        if already_started {
+                            // Live GOP update on a running encoder (`11` §5.1 `[V]`: `0xf04e`).
+                            let rc = self.set_param_scalar(
+                                wire_out,
+                                VDOENC_PARAM_GOP_ONSTART,
+                                cfg.gop_num,
+                            );
+                            if rc == HD_OK {
+                                let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                                let ch = st.vdoenc_ch.entry(wire_out).or_default();
+                                ch.gop_num = cfg.gop_num;
+                            }
+                            return rc;
+                        }
                         let unit_codec = videoenc_codec_hdal2unit(cfg.codec_type);
                         let unit_profile = videoenc_profile_hdal2unit(cfg.profile);
                         let unit_entropy = videoenc_entropy_hdal2unit(cfg.entropy_mode);
@@ -2672,6 +3124,7 @@ impl<T: KernelIoctlTransport> HdalBackend for DirectIoctlBackend<T> {
 pub enum KernelDev {
     IsfFlow,
     Nvtmpp,
+    VideoSprite,
 }
 
 /// Recorded raw wire ioctl captured by [`MockKernelTransport`].
@@ -2694,6 +3147,9 @@ struct MockRingBacking {
 struct MockKernelState {
     flow_open: bool,
     nvtmpp_open: bool,
+    vds_open: bool,
+    vds_cfg_max_done: bool,
+    vds_masks: HashMap<(u32, u32), (VdsUserIoctl, bool)>,
     records: Vec<KernelIoctlRecord>,
     port_states: HashMap<u32, u32>,
     binds: HashMap<u32, u32>,
@@ -2713,6 +3169,9 @@ impl MockKernelState {
         Self {
             flow_open: false,
             nvtmpp_open: false,
+            vds_open: false,
+            vds_cfg_max_done: false,
+            vds_masks: HashMap::new(),
             records: Vec::new(),
             port_states: HashMap::new(),
             binds: HashMap::new(),
@@ -2897,6 +3356,78 @@ impl KernelIoctlTransport for MockKernelTransport {
 
     fn close_nvtmpp(&self) -> HdResult {
         self.state.lock().unwrap().nvtmpp_open = false;
+        HD_OK
+    }
+
+    fn open_videosprite(&self) -> HdResult {
+        self.state.lock().unwrap().vds_open = true;
+        HD_OK
+    }
+
+    fn close_videosprite(&self) -> HdResult {
+        let mut st = self.state.lock().unwrap();
+        st.vds_open = false;
+        st.vds_cfg_max_done = false;
+        st.vds_masks.clear();
+        HD_OK
+    }
+
+    fn videosprite_ioctl(&self, req: &mut VdsUserIoctl) -> HdResult {
+        let mut st = self.state.lock().unwrap();
+        if !st.vds_open {
+            return nvt_hdal_sys::HD_ERR_NOT_INIT;
+        }
+        if req.magic != VDS_USER_MAGIC {
+            return HD_ERR_EINVAL;
+        }
+        match req.cmd {
+            VDS_USER_CMD_RESET => {
+                st.vds_masks.clear();
+                st.vds_cfg_max_done = false;
+            }
+            VDS_USER_CMD_CFG_MAX => {
+                st.vds_cfg_max_done = true;
+            }
+            VDS_USER_CMD_OPEN => {
+                if !st.vds_cfg_max_done {
+                    return HD_ERR_NOT_ALLOW;
+                }
+                st.vds_masks
+                    .entry((req.vid, req.rgn))
+                    .or_insert((*req, false));
+            }
+            VDS_USER_CMD_SET_MASK_ATTR => {
+                let Some(entry) = st.vds_masks.get_mut(&(req.vid, req.rgn)) else {
+                    return HD_ERR_NOT_OPEN;
+                };
+                entry.0 = *req;
+            }
+            VDS_USER_CMD_START => {
+                let Some(entry) = st.vds_masks.get_mut(&(req.vid, req.rgn)) else {
+                    return HD_ERR_NOT_OPEN;
+                };
+                entry.1 = true;
+            }
+            VDS_USER_CMD_STOP => {
+                let Some(entry) = st.vds_masks.get_mut(&(req.vid, req.rgn)) else {
+                    return HD_ERR_NOT_OPEN;
+                };
+                entry.1 = false;
+            }
+            VDS_USER_CMD_CLOSE => {
+                if st.vds_masks.remove(&(req.vid, req.rgn)).is_none() {
+                    return HD_ERR_NOT_OPEN;
+                }
+            }
+            _ => return HD_ERR_EINVAL,
+        }
+        st.records.push(KernelIoctlRecord {
+            dev: KernelDev::VideoSprite,
+            cmd: req.cmd,
+            path_id: (req.vid << 16) | req.rgn,
+            param_id: req.phase,
+            payload: unsafe { pod_as_bytes_mut(req) }.to_vec(),
+        });
         HD_OK
     }
 
@@ -3825,5 +4356,272 @@ mod tests {
                 && u32::from_le_bytes(r.payload[0x18..0x1c].try_into().unwrap())
                     == ISF_DATA_AUDENC_SIGN
         }));
+    }
+
+    #[test]
+    fn direct_privacy_mask_cold_boot_planar_packing_and_cleanup() {
+        use crate::pipeline::{HdalContext, PrivacyMaskRect, VideoProc};
+        use std::sync::Arc;
+
+        let transport = MockKernelTransport::new();
+        let backend = Arc::new(DirectIoctlBackend::new(transport.clone()));
+        {
+            let ctx = HdalContext::init(Arc::clone(&backend)).unwrap();
+            let proc = VideoProc::init(&ctx).unwrap();
+            let masks = proc.privacy_mask_controller(0);
+
+            // Reject invalid slot >= 8 and zero-area rect.
+            assert!(
+                masks
+                    .set_rect(
+                        8,
+                        PrivacyMaskRect {
+                            x: 0,
+                            y: 0,
+                            width: 100,
+                            height: 100,
+                            color_rgb: 0,
+                            alpha: 255,
+                        },
+                    )
+                    .is_err()
+            );
+            assert!(
+                masks
+                    .set_rect(
+                        0,
+                        PrivacyMaskRect {
+                            x: 0,
+                            y: 0,
+                            width: 0,
+                            height: 100,
+                            color_rgb: 0,
+                            alpha: 255,
+                        },
+                    )
+                    .is_err()
+            );
+
+            // Slot 2: 400x300 black box at (100, 200) -> corners (100,200), (500,200), (500,500), (100,500).
+            masks
+                .set_rect(
+                    2,
+                    PrivacyMaskRect {
+                        x: 100,
+                        y: 200,
+                        width: 400,
+                        height: 300,
+                        color_rgb: 0x0011_2233,
+                        alpha: 200,
+                    },
+                )
+                .unwrap();
+
+            // Live coordinate update on slot 2 must not re-run RESET/CFG_MAX/OPEN.
+            masks
+                .set_rect(
+                    2,
+                    PrivacyMaskRect {
+                        x: 10,
+                        y: 20,
+                        width: 50,
+                        height: 60,
+                        color_rgb: 0x0000_0000,
+                        alpha: 255,
+                    },
+                )
+                .unwrap();
+            assert_eq!(masks.active_regions().len(), 1);
+            masks.clear(2).unwrap();
+            assert!(masks.active_regions().is_empty());
+        }
+
+        let vds_recs: Vec<_> = transport
+            .records()
+            .into_iter()
+            .filter(|r| r.dev == KernelDev::VideoSprite)
+            .collect();
+        let cmds: Vec<u32> = vds_recs.iter().map(|r| r.cmd).collect();
+        assert_eq!(
+            cmds,
+            vec![
+                VDS_USER_CMD_RESET,
+                VDS_USER_CMD_CFG_MAX,
+                VDS_USER_CMD_OPEN,
+                VDS_USER_CMD_SET_MASK_ATTR,
+                VDS_USER_CMD_START,
+                VDS_USER_CMD_SET_MASK_ATTR,
+                VDS_USER_CMD_START,
+                VDS_USER_CMD_STOP,
+                VDS_USER_CMD_CLOSE,
+            ]
+        );
+
+        // Verify planar X/Y packing on first SET_MASK_ATTR (`0x0d`, 84 B):
+        // word 5=type(1), word 6=color, word 7=alpha, words 8..11=x[0..3], words 12..15=y[0..3], word 16=thick(0).
+        let set0 = &vds_recs[3];
+        assert_eq!(set0.payload.len(), 0x54);
+        assert_eq!(set0.param_id, VDS_PHASE_IME_MASK);
+        let word = |idx: usize| -> u32 {
+            u32::from_le_bytes(set0.payload[idx * 4..(idx + 1) * 4].try_into().unwrap())
+        };
+        assert_eq!(word(0), VDS_USER_MAGIC);
+        assert_eq!(word(1), VDS_USER_CMD_SET_MASK_ATTR);
+        assert_eq!(word(2), VDS_PHASE_IME_MASK);
+        assert_eq!(word(3), 2); // rgn
+        assert_eq!(word(4), 0); // vid
+        assert_eq!(word(5), nvt_hdal_sys::HD_OSG_MASK_TYPE_SOLID);
+        assert_eq!(word(6), 0x0011_2233);
+        assert_eq!(word(7), 200);
+        // Planar X: [100, 500, 500, 100]
+        assert_eq!([word(8), word(9), word(10), word(11)], [100, 500, 500, 100]);
+        // Planar Y: [200, 200, 500, 500]
+        assert_eq!(
+            [word(12), word(13), word(14), word(15)],
+            [200, 200, 500, 500]
+        );
+        assert_eq!(word(16), 0); // thick
+    }
+
+    #[test]
+    fn direct_live_reconfigure_rc_gop_and_frc() {
+        use crate::pipeline::{HdalContext, LiveRateControl, VideoEnc, VideoProc};
+        use nvt_hdal_sys::{
+            HD_CODEC_TYPE_H265, HD_H265E_CABAC_CODING, HD_H265E_LEVEL_5_0, HD_H265E_MAIN_PROFILE,
+            HD_VIDEO_PXLFMT_YUV420, HD_VIDEOENC_0_IN_0, HD_VIDEOENC_0_OUT_0, HD_VIDEOPROC_0_IN_0,
+            HD_VIDEOPROC_0_OUT_4, HdVideoencOutH26x, hd_video_frc_ratio,
+        };
+        use std::sync::Arc;
+
+        let transport = MockKernelTransport::new();
+        let backend = Arc::new(DirectIoctlBackend::new(transport.clone()));
+        {
+            let ctx = HdalContext::init(Arc::clone(&backend)).unwrap();
+            let proc = VideoProc::init(&ctx).unwrap();
+            let enc = VideoEnc::init(&ctx).unwrap();
+
+            let proc_main = proc
+                .open_path(HD_VIDEOPROC_0_IN_0, HD_VIDEOPROC_0_OUT_4)
+                .unwrap();
+            let r_proc = proc_main.start().unwrap();
+            let proc_ctrl = r_proc.control_handle();
+
+            let enc_main = enc
+                .open_path(HD_VIDEOENC_0_IN_0, HD_VIDEOENC_0_OUT_0)
+                .unwrap();
+            enc_main
+                .set_path_config(&HdVideoencPathConfig {
+                    codec_type: HD_CODEC_TYPE_H265,
+                    max_dim: HdDim { w: 3840, h: 2160 },
+                    max_bitrate: 8_000_000,
+                    enc_buf_ms: 3000,
+                    isp_id: nvt_hdal_sys::HD_VIDEOENC_ISP_ID_IGNORE,
+                    ..Default::default()
+                })
+                .unwrap();
+            enc_main
+                .set_in(&HdVideoencIn {
+                    dim: HdDim { w: 3840, h: 2160 },
+                    pxl_fmt: HD_VIDEO_PXLFMT_YUV420,
+                    dir: 0,
+                    frc: 0,
+                })
+                .unwrap();
+            enc_main
+                .set_out_h26x(&HdVideoencOutH26x {
+                    codec_type: HD_CODEC_TYPE_H265,
+                    gop_num: 50,
+                    profile: HD_H265E_MAIN_PROFILE,
+                    level_idc: HD_H265E_LEVEL_5_0,
+                    entropy_mode: HD_H265E_CABAC_CODING,
+                    ..Default::default()
+                })
+                .unwrap();
+            let r_enc = enc_main.start_and_mmap().unwrap();
+            let enc_ctrl = r_enc.control_handle();
+
+            // Live output FPS decimation on videoproc OUT_4 (`0x008b_0004`): 15/25 fps.
+            proc_ctrl.update_out_frc(15, 25).unwrap();
+            // Live atomic GOP=30 + IN_FRC(15/25) + CBR(4 Mbps @ 15 fps) on videoenc OUT_0.
+            enc_ctrl
+                .reconfigure_stream(
+                    Some(LiveRateControl::cbr(4_000_000, 15)),
+                    Some(30),
+                    Some((15, 25)),
+                )
+                .unwrap();
+        }
+
+        let recs = transport.records();
+        // Verify videoproc OUT_4 received `0x1013` with `(15 << 16) | 25`.
+        let expected_frc = hd_video_frc_ratio(15, 25);
+        assert!(recs.iter().any(|r| {
+            r.path_id == 0x008b_0004
+                && r.param_id == ISF_PARAM_VDO_FPS
+                && r.payload.len() == 4
+                && u32::from_le_bytes(r.payload[0..4].try_into().unwrap()) == expected_frc
+        }));
+        // Verify live GOP update issued `VDOENC_PARAM_GOP_ONSTART` (`0xf04e`) = 30.
+        assert!(recs.iter().any(|r| {
+            r.cmd == ISF_FLOW_IOC_SET_PARAM
+                && r.path_id == 0x010b_0000
+                && r.param_id == VDOENC_PARAM_GOP_ONSTART
+                && u32::from_le_bytes(r.payload[12..16].try_into().unwrap()) == 30
+        }));
+        // Verify `HD_VIDEOENC_PARAM_IN_FRC` issued `0x1013` on `0x010b_0080`.
+        assert!(recs.iter().any(|r| {
+            r.path_id == 0x010b_0080
+                && r.param_id == ISF_PARAM_VDO_FPS
+                && r.payload.len() == 4
+                && u32::from_le_bytes(r.payload[0..4].try_into().unwrap()) == expected_frc
+        }));
+        // Verify `VDOENC_PARAM_CBR` (`0xf018`, 80 B) picked up new byte_rate (500_000), frame_rate (15_000), gop (30).
+        let cbr = recs
+            .iter()
+            .rev()
+            .find(|r| r.path_id == 0x010b_0000 && r.param_id == VDOENC_PARAM_CBR)
+            .expect("CBR struct recorded");
+        assert_eq!(cbr.payload.len(), 0x50);
+        assert_eq!(
+            u32::from_le_bytes(cbr.payload[0x08..0x0c].try_into().unwrap()),
+            500_000
+        );
+        assert_eq!(
+            u32::from_le_bytes(cbr.payload[0x0c..0x10].try_into().unwrap()),
+            15_000
+        );
+        assert_eq!(
+            u32::from_le_bytes(cbr.payload[0x10..0x14].try_into().unwrap()),
+            30
+        );
+    }
+
+    #[test]
+    fn lp64_mem_init_config_translation_and_wire_constants() {
+        let cfg = crate::pipeline::default_dual_stream_pools();
+        let wire64 = translate_mem_init_config_64(&cfg).unwrap();
+        assert_eq!(core::mem::size_of_val(&wire64), 0xc10);
+        assert_eq!(
+            wire64.max_pools_hdr,
+            nvt_hdal_sys::NVTMPP_WIRE_MAX_POOLS_HDR
+        );
+        assert_eq!(wire64.pools[0].pool_type, HD_COMMON_MEM_COMMON_POOL);
+        assert_eq!(wire64.pools[0].ddr_id, 0);
+        assert_eq!(
+            wire64.pools[0].blk_size,
+            u64::from(nvt_hdal_sys::POOL_BLK_RAW12_4K)
+        );
+        assert_eq!(wire64.pools[0].blk_cnt, 3);
+
+        // Verify verified NS02302 LP64 ioctl numbers (`[V-NT18-REF]`).
+        assert_eq!(nvt_hdal_sys::ISF_FLOW_IOC_SET_PARAM_64, 0xc020_4905);
+        assert_eq!(nvt_hdal_sys::ISF_FLOW_IOC_GET_PARAM_64, 0xc020_4906);
+        assert_eq!(nvt_hdal_sys::ISF_FLOW_IOC_RELEASE_DATA_64, 0xc020_490a);
+        assert_eq!(nvt_hdal_sys::ISF_FLOW_IOC_PULL_DATA_64, 0xc020_490c);
+        assert_eq!(nvt_hdal_sys::NVTMPP_IOC_VB_SET_CONF_64, 0xcc10_5000);
+        assert_eq!(nvt_hdal_sys::NVTMPP_IOC_VB_GET_BLOCK_64, 0xc018_5006);
+        assert_eq!(nvt_hdal_sys::NVTMPP_IOC_VB_REL_BLOCK_64, 0xc010_5007);
+        assert_eq!(nvt_hdal_sys::NVTMPP_IOC_VB_BLK2PA_64, 0xc010_5008);
+        assert_eq!(nvt_hdal_sys::NVTMPP_IOC_VB_CACHE_SYNC_64, 0xc018_500c);
     }
 }

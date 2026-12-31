@@ -9,11 +9,15 @@ use nvt_hdal_sys::{
     H265_NALU_PPS, H265_NALU_SPS, H265_NALU_TRAIL_R, H265_NALU_VPS, HD_AUDIO_BS_SIGN,
     HD_AUDIO_CODEC_AAC, HD_AUDIOENC_PARAM_BUFINFO, HD_CODEC_TYPE_H264, HD_CODEC_TYPE_H265,
     HD_DAL_AUDIOENC_BASE, HD_DAL_VIDEOENC_BASE, HD_ERR_EINVAL, HD_ERR_INV_PARAM, HD_ERR_NOT_START,
-    HD_ERR_NULL_PTR, HD_ERR_TIMEDOUT, HD_FRAME_TYPE_IDR, HD_FRAME_TYPE_P, HD_OK,
-    HD_VIDEOENC_BS_SIGN, HD_VIDEOENC_PARAM_BUFINFO, HD_VIDEOENC_PARAM_OUT_REQUEST_IFRAME,
-    HD_VIDEOENC_PARAM_OUT_TRIG_SNAPSHOT, HdAudioBs, HdAudioFrame, HdAudioencBufInfo,
-    HdCommonMemInitConfig, HdCommonMemVbBlk, HdH26xEncRequestIframe, HdH26xEncTrigSnapshot,
-    HdPathId, HdResult, HdVideoencBs, HdVideoencBufInfo, HdVideoencPack, hd_path_id,
+    HD_ERR_NULL_PTR, HD_ERR_TIMEDOUT, HD_FRAME_TYPE_IDR, HD_FRAME_TYPE_P, HD_OK, HD_RC_MODE_CBR,
+    HD_VIDEOENC_BS_SIGN, HD_VIDEOENC_PARAM_BUFINFO, HD_VIDEOENC_PARAM_IN_FRC,
+    HD_VIDEOENC_PARAM_OUT_ENC_PARAM, HD_VIDEOENC_PARAM_OUT_RATE_CONTROL,
+    HD_VIDEOENC_PARAM_OUT_REQUEST_IFRAME, HD_VIDEOENC_PARAM_OUT_TRIG_SNAPSHOT,
+    HD_VIDEOPROC_PARAM_IN_MASK_ATTR, HD_VIDEOPROC_PARAM_OUT_FRC, HdAudioBs, HdAudioFrame,
+    HdAudioencBufInfo, HdCommonMemInitConfig, HdCommonMemVbBlk, HdH26xEncRcCbr,
+    HdH26xEncRequestIframe, HdH26xEncTrigSnapshot, HdOsgMaskAttr, HdPathId, HdResult, HdVideoFrc,
+    HdVideoencBs, HdVideoencBufInfo, HdVideoencOutH26x, HdVideoencPack, hd_path_id,
+    is_hd_videoproc_mask_port,
 };
 
 /// Minimal valid raw AAC-LC mono silence frame payload (no ADTS header).
@@ -332,6 +336,11 @@ struct MockState {
     audio_rings: BTreeMap<HdPathId, MockAudioRing>,
     user_blocks: BTreeMap<HdCommonMemVbBlk, MockUserBlock>,
     in_flight_blks: BTreeMap<u32, HdPathId>,
+    privacy_masks: BTreeMap<HdPathId, (HdOsgMaskAttr, bool)>,
+    last_rc_cbr: BTreeMap<HdPathId, HdH26xEncRcCbr>,
+    last_gop: BTreeMap<HdPathId, u32>,
+    last_in_frc: BTreeMap<HdPathId, HdVideoFrc>,
+    last_out_frc: BTreeMap<HdPathId, HdVideoFrc>,
     next_blk: u32,
     next_phy_base: u32,
     snapshot_jpeg: Vec<u8>,
@@ -345,6 +354,11 @@ impl MockState {
             audio_rings: BTreeMap::new(),
             user_blocks: BTreeMap::new(),
             in_flight_blks: BTreeMap::new(),
+            privacy_masks: BTreeMap::new(),
+            last_rc_cbr: BTreeMap::new(),
+            last_gop: BTreeMap::new(),
+            last_in_frc: BTreeMap::new(),
+            last_out_frc: BTreeMap::new(),
             next_blk: 1,
             next_phy_base: 0x0500_0000,
             snapshot_jpeg: MOCK_JPEG_BYTES.to_vec(),
@@ -534,6 +548,56 @@ impl MockBackend {
     /// Returns a snapshot of all recorded operations.
     pub fn ops(&self) -> Vec<MockOp> {
         self.state.lock().unwrap().ops.clone()
+    }
+
+    pub fn privacy_mask(&self, path_id: HdPathId) -> Option<(HdOsgMaskAttr, bool)> {
+        self.state
+            .lock()
+            .unwrap()
+            .privacy_masks
+            .get(&path_id)
+            .copied()
+    }
+
+    pub fn active_privacy_mask_count(&self) -> usize {
+        self.state
+            .lock()
+            .unwrap()
+            .privacy_masks
+            .values()
+            .filter(|(_, active)| *active)
+            .count()
+    }
+
+    pub fn last_rate_control_cbr(&self, path_id: HdPathId) -> Option<HdH26xEncRcCbr> {
+        self.state
+            .lock()
+            .unwrap()
+            .last_rc_cbr
+            .get(&path_id)
+            .copied()
+    }
+
+    pub fn last_gop(&self, path_id: HdPathId) -> Option<u32> {
+        self.state.lock().unwrap().last_gop.get(&path_id).copied()
+    }
+
+    pub fn last_in_frc(&self, path_id: HdPathId) -> Option<HdVideoFrc> {
+        self.state
+            .lock()
+            .unwrap()
+            .last_in_frc
+            .get(&path_id)
+            .copied()
+    }
+
+    pub fn last_out_frc(&self, path_id: HdPathId) -> Option<HdVideoFrc> {
+        self.state
+            .lock()
+            .unwrap()
+            .last_out_frc
+            .get(&path_id)
+            .copied()
     }
 
     /// Returns the count of unreleased bitstream + user snapshot blocks.
@@ -786,32 +850,40 @@ impl HdalBackend for MockBackend {
         path_id: &mut HdPathId,
     ) -> HdResult {
         *path_id = combine_open_id(in_id, out_id);
-        self.state
-            .lock()
-            .unwrap()
-            .ops
-            .push(MockOp::VideoprocOpen(*path_id));
+        let mut st = self.state.lock().unwrap();
+        st.ops.push(MockOp::VideoprocOpen(*path_id));
+        if is_hd_videoproc_mask_port(*path_id) {
+            st.privacy_masks
+                .entry(*path_id)
+                .or_insert((HdOsgMaskAttr::default(), false));
+        }
         HD_OK
     }
     fn videoproc_close(&self, path_id: HdPathId) -> HdResult {
-        self.state
-            .lock()
-            .unwrap()
-            .ops
-            .push(MockOp::VideoprocClose(path_id));
+        let mut st = self.state.lock().unwrap();
+        st.ops.push(MockOp::VideoprocClose(path_id));
+        st.privacy_masks.remove(&path_id);
         HD_OK
     }
     unsafe fn videoproc_set(
         &self,
         path_id: HdPathId,
         param_id: u32,
-        _val: *const c_void,
+        val: *const c_void,
     ) -> HdResult {
-        self.state
-            .lock()
-            .unwrap()
-            .ops
-            .push(MockOp::VideoprocSet(path_id, param_id));
+        let mut st = self.state.lock().unwrap();
+        st.ops.push(MockOp::VideoprocSet(path_id, param_id));
+        if param_id == HD_VIDEOPROC_PARAM_IN_MASK_ATTR && !val.is_null() {
+            let attr = unsafe { *val.cast::<HdOsgMaskAttr>() };
+            let entry = st
+                .privacy_masks
+                .entry(path_id)
+                .or_insert((HdOsgMaskAttr::default(), false));
+            entry.0 = attr;
+        } else if param_id == HD_VIDEOPROC_PARAM_OUT_FRC && !val.is_null() {
+            let frc = unsafe { *val.cast::<HdVideoFrc>() };
+            st.last_out_frc.insert(path_id, frc);
+        }
         HD_OK
     }
     unsafe fn videoproc_get(
@@ -839,19 +911,19 @@ impl HdalBackend for MockBackend {
         HD_OK
     }
     fn videoproc_start(&self, path_id: HdPathId) -> HdResult {
-        self.state
-            .lock()
-            .unwrap()
-            .ops
-            .push(MockOp::VideoprocStart(path_id));
+        let mut st = self.state.lock().unwrap();
+        st.ops.push(MockOp::VideoprocStart(path_id));
+        if let Some(entry) = st.privacy_masks.get_mut(&path_id) {
+            entry.1 = true;
+        }
         HD_OK
     }
     fn videoproc_stop(&self, path_id: HdPathId) -> HdResult {
-        self.state
-            .lock()
-            .unwrap()
-            .ops
-            .push(MockOp::VideoprocStop(path_id));
+        let mut st = self.state.lock().unwrap();
+        st.ops.push(MockOp::VideoprocStop(path_id));
+        if let Some(entry) = st.privacy_masks.get_mut(&path_id) {
+            entry.1 = false;
+        }
         HD_OK
     }
 
@@ -895,6 +967,21 @@ impl HdalBackend for MockBackend {
             if req.enable != 0 {
                 st.ring_mut(path_id).pending_iframe_dirty = true;
             }
+        } else if param_id == HD_VIDEOENC_PARAM_OUT_RATE_CONTROL && !val.is_null() {
+            let mode = unsafe { *val.cast::<u32>() };
+            if mode == HD_RC_MODE_CBR {
+                let rc = unsafe { *val.cast::<HdH26xEncRcCbr>() };
+                st.last_rc_cbr.insert(path_id, rc);
+            }
+        } else if param_id == HD_VIDEOENC_PARAM_OUT_ENC_PARAM && !val.is_null() {
+            let codec = unsafe { *val.cast::<u32>() };
+            if codec == HD_CODEC_TYPE_H264 || codec == HD_CODEC_TYPE_H265 {
+                let cfg = unsafe { *val.cast::<HdVideoencOutH26x>() };
+                st.last_gop.insert(path_id, cfg.gop_num);
+            }
+        } else if param_id == HD_VIDEOENC_PARAM_IN_FRC && !val.is_null() {
+            let frc = unsafe { *val.cast::<HdVideoFrc>() };
+            st.last_in_frc.insert(path_id, frc);
         }
         HD_OK
     }

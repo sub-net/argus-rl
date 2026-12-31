@@ -21,6 +21,7 @@ LOG_MAX_BYTES=524288
 SD_MOUNT="/mnt/tmp/sd"
 PARA_ENV="/mnt/para/argus-rl.env"
 PARA_AUTH_ENV="/mnt/para/auth.env"
+PARA_CONF="/mnt/para/argus-rl.conf"
 
 # Universal fleet defaults: restore factory MAC from mtd7, run DHCP first via udhcpc,
 # and fall back to generic static CAM_IP (192.168.0.3) only if DHCP fails (never bricks).
@@ -37,7 +38,8 @@ CAM_WATCHDOG="0"
 CAM_IR_MODE="auto"
 CAM_IR_LED_PERCENT="100"
 CAM_USE_SD_BIN="0"
-CAM_DIRECT_IOCTL="0"
+CAM_DIRECT_IOCTL="1"
+CAM_NTP_SERVER=""
 
 is_valid_mac() {
     case "$1" in
@@ -223,7 +225,7 @@ load_env_file() {
         key="${line%%=*}"
         raw_val="${line#*=}"
         case "$key" in
-            CAM_IP|CAM_NETMASK|CAM_GW|CAM_MAC|CAM_DHCP|CAM_AUTH_USER|ARGUS_RL_USER|ARGUS_RL_PASS|CAM_NO_AUDIO|CAM_WATCHDOG|CAM_IR_MODE|CAM_IR_LED_PERCENT|CAM_USE_SD_BIN|CAM_DIRECT_IOCTL)
+            CAM_IP|CAM_NETMASK|CAM_GW|CAM_MAC|CAM_DHCP|CAM_AUTH_USER|ARGUS_RL_USER|ARGUS_RL_PASS|CAM_NO_AUDIO|CAM_WATCHDOG|CAM_IR_MODE|CAM_IR_LED_PERCENT|CAM_USE_SD_BIN|CAM_DIRECT_IOCTL|CAM_NTP_SERVER)
                 unquote_env_value "$raw_val"
                 case "$key" in
                     CAM_IP)             CAM_IP="$UNQUOTED_VAL" ;;
@@ -240,6 +242,7 @@ load_env_file() {
                     CAM_IR_LED_PERCENT) CAM_IR_LED_PERCENT="$UNQUOTED_VAL" ;;
                     CAM_USE_SD_BIN)     CAM_USE_SD_BIN="$UNQUOTED_VAL" ;;
                     CAM_DIRECT_IOCTL)   CAM_DIRECT_IOCTL="$UNQUOTED_VAL" ;;
+                    CAM_NTP_SERVER)     CAM_NTP_SERVER="$UNQUOTED_VAL" ;;
                 esac
                 ;;
             *)
@@ -324,6 +327,15 @@ for env_file in /mnt/app/auth.env "$PARA_ENV" "$PARA_AUTH_ENV" "$SD_MOUNT/argus-
     load_env_file "$env_file"
 done
 
+# Ensure persisted runtime config (/mnt/para/argus-rl.conf) has restrictive
+# permissions and remove any interrupted atomic-write temp file left after power loss.
+if [ -e "${PARA_CONF}.tmp" ]; then
+    rm -f "${PARA_CONF}.tmp" 2>/dev/null || true
+fi
+if [ -f "$PARA_CONF" ]; then
+    chmod 600 "$PARA_CONF" 2>/dev/null || true
+fi
+
 # 4. Apply optional explicit MAC override before DHCP/static network configuration.
 if [ -n "$CAM_MAC" ] && [ "$CAM_MAC" != "$FACTORY_MAC" ]; then
     apply_mac_if_valid "$CAM_MAC"
@@ -363,6 +375,7 @@ fi
 (
     trap - EXIT
     export ARGUS_RL_PASS
+    export CAM_NTP_SERVER
     while true; do
         rotate_log_if_needed
 
@@ -389,7 +402,9 @@ fi
         if [ "$CAM_WATCHDOG" = "1" ]; then
             set -- "$@" --watchdog
         fi
-        if [ "$CAM_DIRECT_IOCTL" = "1" ]; then
+        if [ "$CAM_DIRECT_IOCTL" = "0" ]; then
+            set -- "$@" --libhdal
+        else
             set -- "$@" --direct-ioctl
         fi
 

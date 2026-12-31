@@ -1,8 +1,8 @@
 # argus-rl
 
-Cleanroom Rust IP camera daemon and Novatek HDAL/board crates targeting ARMv7 hard-float Linux (`armv7-unknown-linux-gnueabihf`, glibc 2.30, Cortex-A9).
+Cleanroom Rust IP camera daemon and Novatek HDAL/board crates targeting ARMv7 hard-float Linux (`armv7-unknown-linux-gnueabihf`, glibc 2.30, Cortex-A9) with preliminary AArch64 LP64 cross-build support (`aarch64-unknown-linux-gnu`, glibc 2.35).
 
-Zero bloated dependencies: `rtsp-server` and `nvt-pak` use pure Rust `std`, and all hardware/daemon crates depend only on `libc` and workspace crates.
+Zero bloated dependencies: `rtsp-server` and `nvt-pak` use pure Rust `std`, and all hardware/daemon crates depend only on `libc` and workspace crates. Since `v0.5.0`, the default backend is pure-Rust **`DirectIoctlBackend`** (`/dev/isf_flow0`, `/dev/nvtmpp`, `/proc/nvt_videosprite`) with **zero `libhdal.so` dependency** (optional rollback to `LibHdalBackend` via `--libhdal` / `CAM_DIRECT_IOCTL="0"`).
 
 - **Canonical repository:** <https://git.exil.es/Sub-Net-Public/argus-rl>
 - **GitHub mirror:** <https://github.com/sub-net/argus-rl> · **All Sub-Net OSS:** <https://github.com/sub-net>
@@ -10,32 +10,37 @@ Zero bloated dependencies: `rtsp-server` and `nvt-pak` use pure Rust `std`, and 
 > **Hardware Compatibility & Brick/Recovery Warning**
 >
 > - **Tested ONLY on Reolink RLC-820A board revision `IPC_56064M8MP` (Novatek NT98566 / NA51089).**
-> - **NO WARRANTY:** Provided under the MIT License as-is. You flash your hardware at your own risk.
+> - **NO WARRANTY:** Provided under the MITNC-1.1 License (`LicenseRef-MITNC-1.1`) as-is. You flash your hardware at your own risk.
 > - **Brick & UART recovery risk:** Flashing an incompatible board revision, an invalid `mtd5` UBI/SquashFS image, or losing PoE power while U-Boot writes `mtd5` can leave the camera unreachable over Ethernet. Recovery then requires opening the camera for UART (`/dev/ttyS0`, `115200 8N1`, `Ctrl+C` in U-Boot) and reflashing a valid stock image.
-> - **On-device prerequisites:** This project replaces only the `/mnt/app` (`mtd5`) application partition. You supply your own on-device rootfs (`mtd4`), kernel modules, ISP `.cfg` files, and `/usr/lib/libhdal.so` (loaded at runtime via `dlopen`).
+> - **On-device prerequisites:** This project replaces only the `/mnt/app` (`mtd5`) application partition. You supply your own on-device rootfs (`mtd4`), kernel modules, and ISP `.cfg` files. `/usr/lib/libhdal.so` is only needed if you opt into `--libhdal` (`CAM_DIRECT_IOCTL="0"`).
 > - **Cleanroom provenance:** Written strictly from cleanroom hardware ABI specifications with zero vendor source or binaries redistributed.
 
 ## Architecture & Features
 
-- **Memory footprint:** `~2.5–3.1 MiB` steady-state RSS on 128 MiB Linux RAM + 128 MiB HDAL media RAM.
-- **Dual-stream video + audio:**
+- **Memory footprint:** `~2.3–2.7 MiB` steady-state RSS under default `DirectIoctlBackend` on 128 MiB Linux RAM + 128 MiB HDAL media RAM.
+- **Dual-stream video + audio with RTCP sync:**
   - RTSP `/main`: `3840×2160` @ `25 fps` H.265 + `16 kHz` mono AAC-LC (RFC 7798 + RFC 3640, RTSP-over-TCP).
   - RTSP `/sub`: `640×360` @ `7 fps` H.264 video-only (RFC 6184, RTSP-over-TCP).
+  - RFC 3550 **RTCP Sender Reports** (interleaved odd channels on IDR keyframes and every `5 s`) and synchronized RFC 2326 **`PLAY` `RTP-Info`** headers.
 - **Pre-H.265 native 4K hardware JPEG:** `GET /snapshot.jpg?quality=1..100` (`TRIG_SNAPSHOT` via reusable pool-`0x64` DMA block, validated `FFD8..FFD9`).
-- **Board peripherals:** Auto sensor detection (`/proc/sen_det/sen_name`), `/dev/nvt_isp` 3DNR hardware motion detection, SAR-ADC + ISP-LV day/night `DayNightController`, IR-cut coil guard (`<= 300 ms`), IR LED PWM1, and optional `/dev/watchdog` magic-close (`'V'`).
-- **Unbrickable field OTA & recovery:** `--recovery-on-hdal-error` keeps HTTP diagnostics and OTA reachable even if HDAL init fails; `POST /api/v1/ota/pak` validates headers and whole-`.pak` + per-slot CRC32s in constant RAM, streams to `/dev/mtd9` (`MEMGETBADBLOCK`-aware), and writes the `"SPUB"` U-Boot trigger descriptor to PEB 0 last.
+- **Live video, ISP image & privacy mask control (persisted to `/mnt/para/argus-rl.conf`):**
+  - Live bitrate, GOP, rate-control mode (`cbr`/`vbr`/`fixqp`), and FPS cadence reconfiguration for `main` and `sub` without stopping streams.
+  - Up to **8 hardware IME privacy masks** (`region 0..=7`) via `/proc/nvt_videosprite` (0% CPU, no extra `nvtmpp` pools).
+  - `/dev/nvt_isp` image tuning (brightness, contrast, saturation, sharpness, 2D/3D NR, mirror/flip, 50/60 Hz anti-flicker, EV, WDR).
+- **Board peripherals & telemetry:** Auto sensor detection (`/proc/sen_det/sen_name`), `/dev/nvt_isp` 3DNR hardware motion detection, SAR-ADC + ISP-LV day/night `DayNightController`, IR-cut coil guard (`<= 300 ms` + panic-hook & early-boot GPIO 34/35 de-energize), IR LED PWM1, read-only SoC die temperature (`/sys/class/thermal/thermal_zone0/temp`), **GPIO 49 hardware reset button** (`>= 5 s` continuous active-low hold wipes `/mnt/para/argus-rl.conf` + `/mnt/para/auth.env` and reboots), optional `/dev/watchdog` magic-close (`'V'`), and optional pure-Rust RFC 4330 SNTPv4 clock sync (`CAM_NTP_SERVER`).
+- **Unbrickable field OTA & recovery:** `--recovery-on-hdal-error` keeps HTTP diagnostics and OTA reachable on init or runtime HDAL errors; `POST /api/v1/ota/pak` validates headers, partition table, and whole-`.pak` + per-slot CRC32s in constant RAM, streams to `/dev/mtd9` (`MEMGETBADBLOCK`-aware), and writes the `"SPUB"` U-Boot trigger descriptor to PEB 0 last.
 
 ### Workspace Crates
 
 | Crate | Purpose | External Deps |
 |---|---|---|
-| `crates/nvt-hdal-sys` | Cleanroom Novatek HDAL FFI types, compile-time layout assertions, runtime `dlopen("/usr/lib/libhdal.so")` loader | `libc` |
-| `crates/nvt-hdal` | Safe RAII HDAL wrappers, `HdalBackend` (`Live` + host `MockBackend`), dual-stream video, 16 kHz AAC audio, HW JPEG `TRIG_SNAPSHOT` | `libc` |
-| `crates/nvt-board` | `IPC_56064M8MP` peripherals: sensor detect, `/dev/nvt_isp` tuning/AE/3DNR motion, day/night IR-cut/PWM, `/dev/watchdog` | `libc` |
-| `crates/nvt-pak` | Cleanroom v1 `.pak` firmware container builder and verifier (`build` / `verify`) | none (`std`) |
-| `crates/rtsp-server` | Pure-Rust RFC 2326 RTSP-over-TCP server with H.265/H.264/AAC RTP packetizers, SDP builder, constant-time Basic auth | none (`std`) |
-| `crates/hdal-smoke` | Standalone dual-stream HDAL smoke-test binary (Annex-B VPS/SPS/PPS/IDR check + clean reverse teardown) | `libc` |
-| `crates/argus-rl` | Production camera daemon (RTSP, HTTP snapshots/API/metrics, IR/motion, degraded recovery, streaming `mtd9` OTA) | `libc` |
+| `crates/nvt-hdal-sys` | Cleanroom Novatek HDAL FFI + direct `/dev/isf_flow0`, `/dev/nvtmpp`, `/proc/nvt_videosprite` wire structs (ILP32 + AArch64 LP64), compile-time layout assertions, optional `libhdal.so` loader | `libc` |
+| `crates/nvt-hdal` | Safe RAII HDAL wrappers, `HdalBackend` (`DirectIoctlBackend`, `LibHdalBackend`, host `MockBackend`), dual-stream video, 16 kHz AAC audio, HW JPEG, live RC/FPS, HW privacy masks | `libc` |
+| `crates/nvt-board` | Novatek peripherals: sensor detect, `/dev/nvt_isp` image/AE/WDR/3DNR motion, day/night IR-cut/PWM, GPIO 49 reset button, SoC thermal reader, `/dev/watchdog`, optional PTZ/AF/spotlight drivers | `libc` |
+| `crates/nvt-pak` | Cleanroom v1 `.pak` and v2 `.paks` firmware container builder and verifier (`build` / `build-paks` / `verify`) | none (`std`) |
+| `crates/rtsp-server` | Pure-Rust RFC 2326 RTSP-over-TCP server with H.265/H.264/AAC RTP packetizers, RFC 3550 RTCP SR, synchronized `PLAY` `RTP-Info`, SDP builder, constant-time Basic auth | none (`std`) |
+| `crates/hdal-smoke` | Standalone dual-stream HDAL smoke-test binary (`--direct-ioctl` or `libhdal.so`, Annex-B VPS/SPS/PPS/IDR check + clean reverse teardown) | `libc` |
+| `crates/argus-rl` | Production camera daemon (RTSP, HTTP snapshots/API/metrics, persistence, SNTP, IR/motion/image/video/masks, GPIO 49 reset, degraded recovery, streaming `mtd9` OTA) | `libc` |
 
 ## Build & Cross-Compile
 
@@ -58,7 +63,17 @@ CARGO_TARGET_ARMV7_UNKNOWN_LINUX_GNUEABIHF_RUSTFLAGS="-C target-cpu=cortex-a9" \
   --bin argus-rl
 ```
 
-> Avoid host cross-compilers linked against glibc `>= 2.34` or 64-bit `time_t` (`_time64`), which fail to load on glibc 2.30 camera rootfs.
+AArch64 LP64 cross-build targeting **glibc 2.35** (verified in CI with `readelf`: `ELF64 AArch64`, `/lib/ld-linux-aarch64.so.1`, `GLIBC <= 2.35`, zero `libhdal.so`):
+
+```bash
+rustup target add aarch64-unknown-linux-gnu
+cargo zigbuild --locked --release \
+  --target aarch64-unknown-linux-gnu.2.35 \
+  --bin hdal-smoke \
+  --bin argus-rl
+```
+
+> Avoid host cross-compilers linked against newer glibc symbols or ARMv7 64-bit `time_t` (`_time64`), which fail to load on camera rootfs.
 
 ## Building an `mtd5`-Only `.pak` Image
 
@@ -75,14 +90,30 @@ chmod 600 /tmp/auth.env
 ./scripts/build-mtd5-pak.sh \
   --bin-dir target/armv7-unknown-linux-gnueabihf/release \
   --nvt-pak target/release/nvt-pak \
-  --version v0.4.1 \
+  --version v0.5.0 \
   --auth-env /tmp/auth.env \
   --out-dir target/pak
 
 rm -f /tmp/auth.env
 ```
 
-`scripts/build-mtd5-pak.sh` intentionally omits stock `dvr.xml` and `watchdog_monitor_start`, checks SquashFS and UBI PEB bounds, and verifies the resulting `.pak` with `nvt-pak verify`.
+`scripts/build-mtd5-pak.sh` intentionally omits stock `dvr.xml` and `watchdog_monitor_start`, checks SquashFS and UBI PEB bounds, and verifies the resulting `.pak` with `nvt-pak verify`. Public CI releases always publish unauthenticated `.pak` images.
+
+## Runtime Configuration & Boot Environment (`deploy/mtd5/vg_boot.sh`)
+
+`vg_boot.sh` parses optional env files with a strict allowlist `KEY=VALUE` parser (no shell sourcing or `eval`) in order:
+
+1. `/mnt/app/auth.env` (optional baked defaults)
+2. `/mnt/para/argus-rl.env` (persistent network/runtime overrides — see `deploy/mtd5/net.env.example`)
+3. `/mnt/para/auth.env` (`0600` persistent credentials, separate from `argus-rl.env`)
+4. `/mnt/tmp/sd/argus-rl/net.env` and `/mnt/tmp/sd/argus-rl/auth.env` (optional microSD overrides; SD `auth.env` is atomically persisted to `/mnt/para/auth.env`)
+
+Key `v0.5.0` runtime environment variables:
+
+- `CAM_DIRECT_IOCTL="1"` *(default)* — runs `argus-rl --direct-ioctl` (zero `libhdal.so`). Set `CAM_DIRECT_IOCTL="0"` in `/mnt/para/argus-rl.env` or SD `net.env` to roll back to `--libhdal`.
+- `CAM_NTP_SERVER=""` *(default empty/disabled)* — optional SNTPv4 server IP or hostname (`UDP :123`, 1 h resync with backoff).
+- `/mnt/para/argus-rl.conf` (`0600`) — atomically persisted runtime settings (image controls, video RC/FPS, privacy masks, motion config, IR mode).
+- **Hardware factory reset:** hold the camera reset button (**GPIO 49**, active-low) continuously for **`>= 5 s`** to wipe `/mnt/para/argus-rl.conf` and `/mnt/para/auth.env` and reboot.
 
 ## Flashing, OTA Updates, and Emergency Revert
 
@@ -90,7 +121,7 @@ rm -f /tmp/auth.env
 
 1. Confirm your camera reports hardware version **`IPC_56064M8MP`** before flashing.
 2. Keep a verified copy of the official stock `.pak` for your camera on hand as an emergency revert image.
-3. Configure a static DHCP lease for the camera's factory MAC address on your camera VLAN (boot defaults to factory MAC from `/dev/mtd7` + DHCP-first with `192.168.0.3` static fallback; see `deploy/mtd5/net.env.example`).
+3. Configure a static DHCP lease for the camera's factory MAC address on your camera VLAN (boot restores factory MAC from `/dev/mtd7` and runs DHCP-first with `192.168.0.3` static fallback; see `deploy/mtd5/net.env.example`).
 4. Upload `target/pak/IPC_56064M8MP.argus_rl_<ver>.pak` through the stock firmware upgrade UI with **`Reset Configuration` unchecked (`restoreCfg=0`)**.
 5. Do not disconnect PoE power for 60–90 s while U-Boot writes `mtd5` and reboots.
 6. Confirm the daemon came up: `curl -fsS http://<camera-ip>:8080/healthz`.
@@ -121,19 +152,27 @@ To test `hdal-smoke` without touching flash, stage `hdal-smoke` and `scripts/ram
 
 ## HTTP, RTSP & Metrics API
 
+> **Fail-closed admin security:** When no password (`ARGUS_RL_PASS`) is configured, all mutating `POST`/`DELETE` endpoints and `GET /api/v1/diag` return **`403 Forbidden`** unless `--allow-unauthenticated-admin` is explicitly passed. Read-only `/healthz`, `/metrics`, `/snapshot.jpg`, and status `GET` endpoints stay accessible when auth is unset, or require HTTP Basic auth (`401`) when configured.
+
 | Protocol / Endpoint | Auth | Description |
 |---|---|---|
-| `rtsp://<camera-ip>:554/main` | Basic (if configured) | `3840×2160` H.265 + `16 kHz` mono AAC-LC (TCP interleaved) |
-| `rtsp://<camera-ip>:554/sub` | Basic (if configured) | `640×360` @ `7 fps` H.264 video-only (TCP interleaved) |
-| `GET /healthz` | None | JSON health status (`"ok"` or `"degraded"` + `hdal_error`), sensor, counters, IR/motion state |
-| `GET /metrics` | None | Prometheus exposition (`text/plain; version=0.0.4`): video/audio frames & bytes, RSS, IR, motion |
-| `GET /snapshot.jpg[?quality=1..100]` | Basic (if configured) | Native 4K hardware JPEG snapshot (`image/jpeg`, default quality 90) |
-| `GET /api/v1/motion` | Basic (if configured) | ISP 3DNR hardware motion status JSON |
-| `GET / POST /api/v1/ir` | Basic (if configured) | Query or set day/night IR mode (`auto`/`day`/`night`) and IR LED PWM percent |
-| `GET /api/v1/diag` | Basic (if configured) | Bounded `dmesg`, `meminfo`, sensor, MAC/routing, and non-secret env presence (`present (<N> bytes)` / `absent`) |
-| `POST /api/v1/smoke` | Basic (if configured) | Run `hdal-smoke` in degraded recovery mode (`409 Conflict` when live) |
-| `POST /api/v1/ota/pak` | Basic (if configured) | Constant-RAM streaming `.pak` staging to `/dev/mtd9` (atomic PEB-0-last `"SPUB"`) |
-| `POST /api/v1/reboot` | Basic (if configured) | Graceful HDAL/IR teardown, `sync()`, and kernel reboot |
+| `rtsp://<camera-ip>:554/main` | Basic (if set) | `3840×2160` H.265 + `16 kHz` mono AAC-LC (TCP interleaved, RTCP SR + `RTP-Info`) |
+| `rtsp://<camera-ip>:554/sub` | Basic (if set) | `640×360` @ `7 fps` H.264 video-only (TCP interleaved, RTCP SR + `RTP-Info`) |
+| `GET /healthz` | None | JSON health (`"ok"` / `"degraded"`), sensor, `soc_temp_celsius`, `capabilities.{ptz,zoom,light}`, `stalled_streams`, counters, IR/motion state |
+| `GET /metrics` | None | Prometheus exposition (`text/plain; version=0.0.4`): video/audio frames & bytes, RSS, IR, motion, plus additive `argus_rl_soc_temp_celsius`, `argus_rl_rtcp_sr_sent_total`, `argus_rl_ntp_synced`, `argus_rl_ntp_offset_seconds` |
+| `GET /snapshot.jpg[?quality=1..100]` | Basic (if set) | Native 4K hardware JPEG snapshot (`image/jpeg`, default quality 90) |
+| `GET /api/v1/motion` | Basic (if set) | ISP 3DNR hardware motion status JSON |
+| `GET / POST /api/v1/motion/config` | Basic (`POST` fail-closed) | Query or update `{"block_threshold":1..=100,"min_active_blocks":1..=64,"cooldown_ms":0..=600000}` (persisted) |
+| `GET / POST /api/v1/ir` | Basic (`POST` fail-closed) | Query or set day/night IR mode (`auto`/`day`/`night`) and IR LED PWM percent (persisted) |
+| `GET / POST /api/v1/image` | Basic (`POST` fail-closed) | Query or update ISP image controls (`brightness`, `contrast`, `saturation`, `sharpness`, `nr_2d`, `nr_3d` `0..=200`; `mirror`, `flip`; `anti_flicker` `"50hz"\|"60hz"\|"off"`; `ev` `0..=32`; `wdr_enable`; `wdr_strength` `null\|0..=128`; persisted) |
+| `GET / POST /api/v1/video` | Basic (`POST` fail-closed) | Query or live-reconfigure `{"stream":"main"\|"sub","bitrate_bps":32000..=16000000,"gop":1..=4096,"fps":1..=25,"rc_mode":"cbr"\|"vbr"\|"fixqp"}` (`sub` max `4000000` bps; persisted) |
+| `GET / POST / DELETE /api/v1/mask` | Basic (`POST`/`DELETE` fail-closed) | Manage up to 8 HW privacy masks: `POST {"region":0..=7,"x":0..=3840,"y":0..=2160,"width":1..=3840,"height":1..=2160,"color_rgb":0..=16777215?,"alpha":0..=255?}`; `DELETE /api/v1/mask` (all) or `/api/v1/mask/<0..=7>` / `?region=<0..=7>` (persisted) |
+| `POST /api/v1/auth` | Basic (fail-closed) | Rotate credentials `{"user":"..."?,"pass":"..."}` — atomically writes `0600` `/mnt/para/auth.env` with read-back verification and swaps live HTTP auth immediately |
+| `GET / POST /api/v1/{ptz,zoom,light}` | Basic (`POST` fail-closed) | Capability-gated PTZ, optical zoom/AF, and spotlight controls (`501 Not Implemented` on fixed-lens cameras) |
+| `GET /api/v1/diag` | Basic (fail-closed) | Bounded `dmesg`, `meminfo`, sensor, MAC/routing, credential-redacted log tail, and non-secret env presence |
+| `POST /api/v1/smoke` | Basic (fail-closed) | Run `hdal-smoke` in degraded recovery mode (`409 Conflict` when live) |
+| `POST /api/v1/ota/pak` | Basic (fail-closed) | Constant-RAM streaming `.pak` staging to `/dev/mtd9` (atomic PEB-0-last `"SPUB"`) |
+| `POST /api/v1/reboot` | Basic (fail-closed) | Graceful HDAL/IR/spotlight teardown, `sync()`, and kernel reboot |
 
 ## Generic `go2rtc` Configuration Example
 
@@ -151,4 +190,4 @@ Using `http://...:<port>/snapshot.jpg` pulls native hardware JPEG frames directl
 
 ## License
 
-MIT — see [LICENSE](LICENSE).
+MITNC-1.1 (`LicenseRef-MITNC-1.1`) — see [LICENSE](LICENSE).

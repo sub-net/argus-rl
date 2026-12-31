@@ -18,12 +18,19 @@ use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::os::fd::AsRawFd;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+use nvt_board::ImageSettings;
 use rtsp_server::BasicAuth;
 
+use crate::api_json::{
+    AuthUpdate, ImageUpdate, MaskRegionView, MaskSetRequest, MotionConfigUpdate, MotionConfigView,
+    VideoConfigView, VideoUpdate, format_image_settings_json, format_masks_json,
+    format_motion_config_json, format_video_config_json, parse_auth_update, parse_image_update,
+    parse_mask_set, parse_motion_config_update, parse_video_update,
+};
 use crate::cli::IrModeArg;
 use crate::ir_json::{IrUpdate, format_ir_status_json, parse_ir_update};
 use crate::metrics::{DaemonMetrics, escape_json_str};
@@ -101,11 +108,67 @@ pub trait HttpHooks: Send + Sync + 'static {
     /// Return `(active_rtsp_clients, rtsp_dropped_frames_total)`.
     fn rtsp_stats(&self) -> (u64, u64);
 
+    /// Return total RTCP Sender Reports transmitted by `rtsp-server`.
+    fn rtcp_sr_sent(&self) -> u64 {
+        0
+    }
+
     /// Read current IR state.
     fn get_ir(&self) -> Result<IrStatusView, String>;
 
     /// Apply an IR mode and/or LED brightness update and return the updated state.
     fn set_ir(&self, update: IrUpdate) -> Result<IrStatusView, String>;
+
+    /// Read current ISP image controls (`GET /api/v1/image`).
+    fn get_image(&self) -> Result<ImageSettings, String> {
+        Err("image controls unavailable".to_owned())
+    }
+
+    /// Patch and persist ISP image controls (`POST /api/v1/image`).
+    fn set_image(&self, _update: ImageUpdate) -> Result<ImageSettings, String> {
+        Err("image controls unavailable".to_owned())
+    }
+
+    /// Read current main/sub video encoder configuration (`GET /api/v1/video`).
+    fn get_video(&self) -> Result<VideoConfigView, String> {
+        Err("video controls unavailable".to_owned())
+    }
+
+    /// Reconfigure live main/sub video bitrate, GOP, RC mode, or FPS (`POST /api/v1/video`).
+    fn set_video(&self, _update: VideoUpdate) -> Result<VideoConfigView, String> {
+        Err("video controls unavailable".to_owned())
+    }
+
+    /// List active hardware privacy masks (`GET /api/v1/mask`).
+    fn get_masks(&self) -> Result<Vec<MaskRegionView>, String> {
+        Err("privacy masks unavailable".to_owned())
+    }
+
+    /// Create/update a hardware privacy mask region `0..=7` (`POST /api/v1/mask`).
+    fn set_mask(&self, _req: MaskSetRequest) -> Result<Vec<MaskRegionView>, String> {
+        Err("privacy masks unavailable".to_owned())
+    }
+
+    /// Clear one privacy mask region (`Some(0..=7)`) or all regions (`None`) (`DELETE /api/v1/mask`).
+    fn clear_mask(&self, _region: Option<u32>) -> Result<Vec<MaskRegionView>, String> {
+        Err("privacy masks unavailable".to_owned())
+    }
+
+    /// Read current motion-detector configuration (`GET /api/v1/motion/config`).
+    fn get_motion_config(&self) -> Result<MotionConfigView, String> {
+        Err("motion config unavailable".to_owned())
+    }
+
+    /// Update motion-detector configuration live and persist (`POST /api/v1/motion/config`).
+    fn set_motion_config(&self, _update: MotionConfigUpdate) -> Result<MotionConfigView, String> {
+        Err("motion config unavailable".to_owned())
+    }
+
+    /// Rotate Basic auth credentials: persist `/mnt/para/auth.env` atomically (with read-back)
+    /// and return `(effective_user, new_BasicAuth)` for live in-memory swap.
+    fn rotate_auth(&self, _update: AuthUpdate) -> Result<(String, BasicAuth), String> {
+        Err("auth rotation unavailable".to_owned())
+    }
 
     /// Whether a Pan/Tilt PTZ driver is attached on this camera.
     fn has_ptz(&self) -> bool {
@@ -191,7 +254,7 @@ pub fn is_valid_jpeg(bytes: &[u8]) -> bool {
 
 struct ServerState<H: HttpHooks> {
     metrics: Arc<DaemonMetrics>,
-    auth: Option<BasicAuth>,
+    auth: RwLock<Option<BasicAuth>>,
     allow_unauthenticated_admin: bool,
     hooks: Arc<H>,
     ota_in_progress: AtomicBool,
@@ -276,7 +339,7 @@ impl HttpServerHandle {
 
         let state = Arc::new(ServerState {
             metrics,
-            auth,
+            auth: RwLock::new(auth),
             allow_unauthenticated_admin,
             hooks,
             ota_in_progress: AtomicBool::new(false),
@@ -619,15 +682,17 @@ fn find_crlf_crlf(buf: &[u8]) -> Option<usize> {
     buf.windows(4).position(|w| w == b"\r\n\r\n")
 }
 
-fn check_auth(head: &ParsedHead, auth: Option<&BasicAuth>) -> bool {
-    let Some(expected) = auth else {
+fn check_auth<H: HttpHooks>(head: &ParsedHead, state: &ServerState<H>) -> bool {
+    let guard = state.auth.read().unwrap_or_else(|e| e.into_inner());
+    let Some(expected) = guard.as_ref() else {
         return true;
     };
     expected.verify_header(head.authorization.as_deref())
 }
 
 /// Fail-closed gate for mutating/admin endpoints (`POST /api/v1/ota/pak`,
-/// `POST /api/v1/reboot`, `POST /api/v1/smoke`, `POST /api/v1/ir`, `GET /api/v1/diag`).
+/// `POST /api/v1/reboot`, `POST /api/v1/smoke`, `POST /api/v1/ir`, `GET /api/v1/diag`,
+/// `POST /api/v1/auth`, `POST /api/v1/motion/config`, `POST /api/v1/{ptz,zoom,light}`).
 ///
 /// - When Basic auth is configured: validates credentials (`401 Unauthorized` on failure).
 /// - When Basic auth is unset and `--allow-unauthenticated-admin` is false: rejects with
@@ -637,8 +702,9 @@ fn check_admin_auth<H: HttpHooks>(
     head: &ParsedHead,
     state: &ServerState<H>,
 ) -> bool {
-    if state.auth.is_some() {
-        if !check_auth(head, state.auth.as_ref()) {
+    let guard = state.auth.read().unwrap_or_else(|e| e.into_inner());
+    if let Some(expected) = guard.as_ref() {
+        if !expected.verify_header(head.authorization.as_deref()) {
             let _ = write_unauthorized(stream);
             return false;
         }
@@ -678,7 +744,10 @@ fn dispatch_request<H: HttpHooks>(
                 return false;
             }
             let (rtsp_clients, rtsp_dropped) = state.hooks.rtsp_stats();
-            let body = state.metrics.format_prometheus(rtsp_clients, rtsp_dropped);
+            let rtcp_sr = state.hooks.rtcp_sr_sent();
+            let body = state
+                .metrics
+                .format_prometheus(rtsp_clients, rtsp_dropped, rtcp_sr);
             let _ = write_response(
                 stream,
                 200,
@@ -693,7 +762,7 @@ fn dispatch_request<H: HttpHooks>(
                 let _ = write_method_not_allowed(stream);
                 return false;
             }
-            if !check_auth(&head, state.auth.as_ref()) {
+            if !check_auth(&head, state) {
                 let _ = write_unauthorized(stream);
                 return false;
             }
@@ -744,12 +813,107 @@ fn dispatch_request<H: HttpHooks>(
                 let _ = write_method_not_allowed(stream);
                 return false;
             }
-            if !check_auth(&head, state.auth.as_ref()) {
+            if !check_auth(&head, state) {
                 let _ = write_unauthorized(stream);
                 return false;
             }
             let body = state.metrics.format_motion_json();
             let _ = write_response(stream, 200, "OK", "application/json", None, body.as_bytes());
+        }
+        "/api/v1/motion/config" => {
+            if head.method != "GET" && head.method != "POST" {
+                let _ = write_method_not_allowed(stream);
+                return false;
+            }
+            if head.method == "GET" {
+                if !check_auth(&head, state) {
+                    let _ = write_unauthorized(stream);
+                    return false;
+                }
+                match state.hooks.get_motion_config() {
+                    Ok(view) => {
+                        let body = format_motion_config_json(view);
+                        let _ = write_response(
+                            stream,
+                            200,
+                            "OK",
+                            "application/json",
+                            None,
+                            body.as_bytes(),
+                        );
+                    }
+                    Err(err) => {
+                        let _ = write_json_error(stream, 503, "Service Unavailable", &err);
+                    }
+                }
+            } else {
+                if !check_admin_auth(stream, &head, state) {
+                    return false;
+                }
+                let Some(body) = read_json_body_or_respond(stream, &head) else {
+                    return false;
+                };
+                let update = match parse_motion_config_update(&body) {
+                    Ok(u) => u,
+                    Err(msg) => {
+                        let _ = write_json_error(stream, 400, "Bad Request", msg);
+                        return false;
+                    }
+                };
+                match state.hooks.set_motion_config(update) {
+                    Ok(view) => {
+                        let body = format_motion_config_json(view);
+                        let _ = write_response(
+                            stream,
+                            200,
+                            "OK",
+                            "application/json",
+                            None,
+                            body.as_bytes(),
+                        );
+                    }
+                    Err(err) => {
+                        let _ = write_json_error(stream, 503, "Service Unavailable", &err);
+                    }
+                }
+            }
+        }
+        "/api/v1/auth" => {
+            if head.method != "POST" {
+                let _ = write_method_not_allowed(stream);
+                return false;
+            }
+            if !check_admin_auth(stream, &head, state) {
+                return false;
+            }
+            let Some(body) = read_json_body_or_respond(stream, &head) else {
+                return false;
+            };
+            let update = match parse_auth_update(&body) {
+                Ok(u) => u,
+                Err(msg) => {
+                    let _ = write_json_error(stream, 400, "Bad Request", msg);
+                    return false;
+                }
+            };
+            match state.hooks.rotate_auth(update) {
+                Ok((user, new_auth)) => {
+                    *state.auth.write().unwrap_or_else(|e| e.into_inner()) = Some(new_auth);
+                    let escaped = escape_json_str(&user);
+                    let body = format!("{{\"status\":\"updated\",\"user\":\"{escaped}\"}}");
+                    let _ = write_response(
+                        stream,
+                        200,
+                        "OK",
+                        "application/json",
+                        None,
+                        body.as_bytes(),
+                    );
+                }
+                Err(err) => {
+                    let _ = write_json_error(stream, 500, "Internal Server Error", &err);
+                }
+            }
         }
         "/api/v1/ir" => {
             if head.method != "GET" && head.method != "POST" {
@@ -757,7 +921,7 @@ fn dispatch_request<H: HttpHooks>(
                 return false;
             }
             if head.method == "GET" {
-                if !check_auth(&head, state.auth.as_ref()) {
+                if !check_auth(&head, state) {
                     let _ = write_unauthorized(stream);
                     return false;
                 }
@@ -833,13 +997,215 @@ fn dispatch_request<H: HttpHooks>(
                 }
             }
         }
+        "/api/v1/image" => {
+            if head.method != "GET" && head.method != "POST" {
+                let _ = write_method_not_allowed(stream);
+                return false;
+            }
+            if head.method == "GET" {
+                if !check_auth(&head, state) {
+                    let _ = write_unauthorized(stream);
+                    return false;
+                }
+                match state.hooks.get_image() {
+                    Ok(st) => {
+                        let body = format_image_settings_json(&st);
+                        let _ = write_response(
+                            stream,
+                            200,
+                            "OK",
+                            "application/json",
+                            None,
+                            body.as_bytes(),
+                        );
+                    }
+                    Err(err) => {
+                        let _ = write_json_error(stream, 503, "Service Unavailable", &err);
+                    }
+                }
+            } else {
+                if !check_admin_auth(stream, &head, state) {
+                    return false;
+                }
+                let Some(body) = read_json_body_or_respond(stream, &head) else {
+                    return false;
+                };
+                let update = match parse_image_update(&body) {
+                    Ok(u) => u,
+                    Err(msg) => {
+                        let _ = write_json_error(stream, 400, "Bad Request", msg);
+                        return false;
+                    }
+                };
+                match state.hooks.set_image(update) {
+                    Ok(st) => {
+                        let body = format_image_settings_json(&st);
+                        let _ = write_response(
+                            stream,
+                            200,
+                            "OK",
+                            "application/json",
+                            None,
+                            body.as_bytes(),
+                        );
+                    }
+                    Err(err) => {
+                        let _ = write_json_error(stream, 503, "Service Unavailable", &err);
+                    }
+                }
+            }
+        }
+        "/api/v1/video" => {
+            if head.method != "GET" && head.method != "POST" {
+                let _ = write_method_not_allowed(stream);
+                return false;
+            }
+            if head.method == "GET" {
+                if !check_auth(&head, state) {
+                    let _ = write_unauthorized(stream);
+                    return false;
+                }
+                match state.hooks.get_video() {
+                    Ok(view) => {
+                        let body = format_video_config_json(view);
+                        let _ = write_response(
+                            stream,
+                            200,
+                            "OK",
+                            "application/json",
+                            None,
+                            body.as_bytes(),
+                        );
+                    }
+                    Err(err) => {
+                        let _ = write_json_error(stream, 503, "Service Unavailable", &err);
+                    }
+                }
+            } else {
+                if !check_admin_auth(stream, &head, state) {
+                    return false;
+                }
+                let Some(body) = read_json_body_or_respond(stream, &head) else {
+                    return false;
+                };
+                let update = match parse_video_update(&body) {
+                    Ok(u) => u,
+                    Err(msg) => {
+                        let _ = write_json_error(stream, 400, "Bad Request", msg);
+                        return false;
+                    }
+                };
+                match state.hooks.set_video(update) {
+                    Ok(view) => {
+                        let body = format_video_config_json(view);
+                        let _ = write_response(
+                            stream,
+                            200,
+                            "OK",
+                            "application/json",
+                            None,
+                            body.as_bytes(),
+                        );
+                    }
+                    Err(err) => {
+                        let _ = write_json_error(stream, 503, "Service Unavailable", &err);
+                    }
+                }
+            }
+        }
+        path if path == "/api/v1/mask" || path.starts_with("/api/v1/mask/") => {
+            let path_region = path.strip_prefix("/api/v1/mask/");
+            if head.method == "GET" && path_region.is_none() {
+                if !check_auth(&head, state) {
+                    let _ = write_unauthorized(stream);
+                    return false;
+                }
+                match state.hooks.get_masks() {
+                    Ok(masks) => {
+                        let body = format_masks_json(&masks);
+                        let _ = write_response(
+                            stream,
+                            200,
+                            "OK",
+                            "application/json",
+                            None,
+                            body.as_bytes(),
+                        );
+                    }
+                    Err(err) => {
+                        let _ = write_json_error(stream, 503, "Service Unavailable", &err);
+                    }
+                }
+            } else if head.method == "POST" && path_region.is_none() {
+                if !check_admin_auth(stream, &head, state) {
+                    return false;
+                }
+                let Some(body) = read_json_body_or_respond(stream, &head) else {
+                    return false;
+                };
+                let req = match parse_mask_set(&body) {
+                    Ok(r) => r,
+                    Err(msg) => {
+                        let _ = write_json_error(stream, 400, "Bad Request", msg);
+                        return false;
+                    }
+                };
+                match state.hooks.set_mask(req) {
+                    Ok(masks) => {
+                        let body = format_masks_json(&masks);
+                        let _ = write_response(
+                            stream,
+                            200,
+                            "OK",
+                            "application/json",
+                            None,
+                            body.as_bytes(),
+                        );
+                    }
+                    Err(err) => {
+                        let _ = write_json_error(stream, 503, "Service Unavailable", &err);
+                    }
+                }
+            } else if head.method == "DELETE" {
+                if !check_admin_auth(stream, &head, state) {
+                    return false;
+                }
+                let region_opt = match parse_mask_delete_region(path_region, head.query.as_deref())
+                {
+                    Ok(r) => r,
+                    Err(msg) => {
+                        let _ = write_json_error(stream, 400, "Bad Request", msg);
+                        return false;
+                    }
+                };
+                match state.hooks.clear_mask(region_opt) {
+                    Ok(masks) => {
+                        let body = format_masks_json(&masks);
+                        let _ = write_response(
+                            stream,
+                            200,
+                            "OK",
+                            "application/json",
+                            None,
+                            body.as_bytes(),
+                        );
+                    }
+                    Err(err) => {
+                        let _ = write_json_error(stream, 503, "Service Unavailable", &err);
+                    }
+                }
+            } else {
+                let _ = write_method_not_allowed(stream);
+                return false;
+            }
+        }
         "/api/v1/ptz" => {
             if head.method != "GET" && head.method != "POST" {
                 let _ = write_method_not_allowed(stream);
                 return false;
             }
             if head.method == "GET" {
-                if !check_auth(&head, state.auth.as_ref()) {
+                if !check_auth(&head, state) {
                     let _ = write_unauthorized(stream);
                     return false;
                 }
@@ -897,7 +1263,7 @@ fn dispatch_request<H: HttpHooks>(
                 return false;
             }
             if head.method == "GET" {
-                if !check_auth(&head, state.auth.as_ref()) {
+                if !check_auth(&head, state) {
                     let _ = write_unauthorized(stream);
                     return false;
                 }
@@ -955,7 +1321,7 @@ fn dispatch_request<H: HttpHooks>(
                 return false;
             }
             if head.method == "GET" {
-                if !check_auth(&head, state.auth.as_ref()) {
+                if !check_auth(&head, state) {
                     let _ = write_unauthorized(stream);
                     return false;
                 }
@@ -1193,6 +1559,40 @@ pub fn parse_snapshot_quality(query: Option<&str>) -> Result<u32, &'static str> 
         }
     }
     Ok(found.unwrap_or(DEFAULT_SNAPSHOT_QUALITY))
+}
+
+/// Parse optional region (`0..=7`) from `DELETE /api/v1/mask/<id>` or `DELETE /api/v1/mask?region=<id>`.
+fn parse_mask_delete_region(
+    path_suffix: Option<&str>,
+    query: Option<&str>,
+) -> Result<Option<u32>, &'static str> {
+    if let Some(raw) = path_suffix {
+        let r: u32 = raw
+            .parse()
+            .map_err(|_| "invalid mask region in path (expected 0..=7)")?;
+        if r > 7 {
+            return Err("mask region out of range (expected 0..=7)");
+        }
+        return Ok(Some(r));
+    }
+    if let Some(q) = query {
+        for pair in q.split('&') {
+            if pair.is_empty() {
+                continue;
+            }
+            let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+            if k == "region" {
+                let r: u32 = v
+                    .parse()
+                    .map_err(|_| "invalid region query parameter (expected 0..=7)")?;
+                if r > 7 {
+                    return Err("mask region out of range (expected 0..=7)");
+                }
+                return Ok(Some(r));
+            }
+        }
+    }
+    Ok(None)
 }
 
 fn read_json_body_or_respond(stream: &mut TcpStream, head: &ParsedHead) -> Option<Vec<u8>> {
@@ -1664,13 +2064,20 @@ mod tests {
             );
         }
 
-        // All 8 admin/mutating endpoints MUST fail closed with 403 Forbidden.
+        // All 14 admin/mutating endpoints MUST fail closed with 403 Forbidden.
         let admin_reqs = [
             "GET /api/v1/diag HTTP/1.1\r\nHost: localhost\r\n\r\n",
             "POST /api/v1/smoke HTTP/1.1\r\nHost: localhost\r\n\r\n",
             "POST /api/v1/ota/pak HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2048\r\n\r\n",
             "POST /api/v1/reboot HTTP/1.1\r\nHost: localhost\r\n\r\n",
             "POST /api/v1/ir HTTP/1.1\r\nHost: localhost\r\nContent-Length: 16\r\n\r\n{\"mode\":\"night\"}",
+            "POST /api/v1/auth HTTP/1.1\r\nHost: localhost\r\nContent-Length: 16\r\n\r\n{\"pass\":\"newpw\"}",
+            "POST /api/v1/motion/config HTTP/1.1\r\nHost: localhost\r\nContent-Length: 22\r\n\r\n{\"block_threshold\":25}",
+            "POST /api/v1/image HTTP/1.1\r\nHost: localhost\r\nContent-Length: 18\r\n\r\n{\"brightness\":110}",
+            "POST /api/v1/video HTTP/1.1\r\nHost: localhost\r\nContent-Length: 32\r\n\r\n{\"stream\":\"main\",\"gop\":50}",
+            "POST /api/v1/mask HTTP/1.1\r\nHost: localhost\r\nContent-Length: 52\r\n\r\n{\"region\":0,\"x\":0,\"y\":0,\"width\":10,\"height\":10}",
+            "DELETE /api/v1/mask HTTP/1.1\r\nHost: localhost\r\n\r\n",
+            "DELETE /api/v1/mask/0 HTTP/1.1\r\nHost: localhost\r\n\r\n",
             "POST /api/v1/ptz HTTP/1.1\r\nHost: localhost\r\nContent-Length: 17\r\n\r\n{\"action\":\"stop\"}",
             "POST /api/v1/zoom HTTP/1.1\r\nHost: localhost\r\nContent-Length: 17\r\n\r\n{\"action\":\"stop\"}",
             "POST /api/v1/light HTTP/1.1\r\nHost: localhost\r\nContent-Length: 14\r\n\r\n{\"percent\":50}",

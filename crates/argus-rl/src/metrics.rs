@@ -3,7 +3,9 @@
 
 use std::fmt::Write as _;
 use std::fs;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{
+    AtomicBool, AtomicI32, AtomicI64, AtomicU8, AtomicU32, AtomicU64, Ordering,
+};
 use std::time::Instant;
 
 use crate::cli::IrModeArg;
@@ -72,6 +74,10 @@ pub struct DaemonMetrics {
     motion_total_blocks: AtomicU32,
     motion_events_total: AtomicU64,
     motion_last_event_uptime_s: AtomicU64,
+    ntp_synced: AtomicBool,
+    ntp_offset_us: AtomicI64,
+    soc_temp_valid: AtomicBool,
+    soc_temp_mc: AtomicI32,
 }
 
 impl DaemonMetrics {
@@ -143,6 +149,10 @@ impl DaemonMetrics {
             motion_total_blocks: AtomicU32::new(0),
             motion_events_total: AtomicU64::new(0),
             motion_last_event_uptime_s: AtomicU64::new(NO_MOTION_EVENT_UPTIME),
+            ntp_synced: AtomicBool::new(false),
+            ntp_offset_us: AtomicI64::new(0),
+            soc_temp_valid: AtomicBool::new(false),
+            soc_temp_mc: AtomicI32::new(0),
         }
     }
 
@@ -154,6 +164,35 @@ impl DaemonMetrics {
     pub fn record_audio_frame(&self, bytes: u64) {
         self.audio_frames.fetch_add(1, Ordering::Relaxed);
         self.audio_bytes.fetch_add(bytes, Ordering::Relaxed);
+    }
+
+    pub fn set_ntp_sync(&self, offset_us: i64) {
+        self.ntp_offset_us.store(offset_us, Ordering::Relaxed);
+        self.ntp_synced.store(true, Ordering::Relaxed);
+    }
+
+    pub fn set_soc_temp_celsius(&self, temp: Option<f64>) {
+        match temp {
+            Some(c) if c.is_finite() => {
+                let mc = (c * 1000.0)
+                    .round()
+                    .clamp(f64::from(i32::MIN), f64::from(i32::MAX))
+                    as i32;
+                self.soc_temp_mc.store(mc, Ordering::Relaxed);
+                self.soc_temp_valid.store(true, Ordering::Relaxed);
+            }
+            _ => {
+                self.soc_temp_valid.store(false, Ordering::Relaxed);
+            }
+        }
+    }
+
+    pub fn soc_temp_celsius(&self) -> Option<f64> {
+        if self.soc_temp_valid.load(Ordering::Relaxed) {
+            Some(f64::from(self.soc_temp_mc.load(Ordering::Relaxed)) / 1000.0)
+        } else {
+            None
+        }
     }
 
     pub fn set_ir_snapshot(&self, mode: IrModeArg, is_night: bool, led_percent: u8, duty_ns: u32) {
@@ -225,14 +264,18 @@ impl DaemonMetrics {
 
     /// Render `GET /healthz` JSON body.
     pub fn format_healthz_json(&self, rtsp_clients: u64) -> String {
-        let mut out = String::with_capacity(384);
+        let mut out = String::with_capacity(416);
         let sensor = escape_json_str(&self.sensor_name);
         let caps = self.capabilities;
+        let temp_field = match self.soc_temp_celsius() {
+            Some(c) => format!("{c:.1}"),
+            None => "null".to_owned(),
+        };
         if let Some(ref err) = self.degraded_error {
             let escaped_err = escape_json_str(err);
             let _ = write!(
                 out,
-                "{{\"status\":\"degraded\",\"hdal_error\":\"{escaped_err}\",\"sensor\":\"{sensor}\",\"uptime_s\":{},\"main_frames\":{},\"sub_frames\":{},\"ir_mode\":\"{}\",\"ir_state\":\"{}\",\"motion_active\":{},\"rtsp_clients\":{},\"capabilities\":{{\"ptz\":{},\"zoom\":{},\"light\":{}}}}}",
+                "{{\"status\":\"degraded\",\"hdal_error\":\"{escaped_err}\",\"sensor\":\"{sensor}\",\"uptime_s\":{},\"main_frames\":{},\"sub_frames\":{},\"ir_mode\":\"{}\",\"ir_state\":\"{}\",\"motion_active\":{},\"rtsp_clients\":{},\"soc_temp_celsius\":{temp_field},\"capabilities\":{{\"ptz\":{},\"zoom\":{},\"light\":{}}}}}",
                 self.uptime_secs(),
                 self.main.frames.load(Ordering::Relaxed),
                 self.sub.frames.load(Ordering::Relaxed),
@@ -256,7 +299,7 @@ impl DaemonMetrics {
             if let Some(stalled) = stall_label {
                 let _ = write!(
                     out,
-                    "{{\"status\":\"degraded\",\"stalled_streams\":\"{stalled}\",\"sensor\":\"{sensor}\",\"uptime_s\":{},\"main_frames\":{},\"sub_frames\":{},\"ir_mode\":\"{}\",\"ir_state\":\"{}\",\"motion_active\":{},\"rtsp_clients\":{},\"capabilities\":{{\"ptz\":{},\"zoom\":{},\"light\":{}}}}}",
+                    "{{\"status\":\"degraded\",\"stalled_streams\":\"{stalled}\",\"sensor\":\"{sensor}\",\"uptime_s\":{},\"main_frames\":{},\"sub_frames\":{},\"ir_mode\":\"{}\",\"ir_state\":\"{}\",\"motion_active\":{},\"rtsp_clients\":{},\"soc_temp_celsius\":{temp_field},\"capabilities\":{{\"ptz\":{},\"zoom\":{},\"light\":{}}}}}",
                     self.uptime_secs(),
                     self.main.frames.load(Ordering::Relaxed),
                     self.sub.frames.load(Ordering::Relaxed),
@@ -271,7 +314,7 @@ impl DaemonMetrics {
             } else {
                 let _ = write!(
                     out,
-                    "{{\"status\":\"ok\",\"sensor\":\"{sensor}\",\"uptime_s\":{},\"main_frames\":{},\"sub_frames\":{},\"ir_mode\":\"{}\",\"ir_state\":\"{}\",\"motion_active\":{},\"rtsp_clients\":{},\"capabilities\":{{\"ptz\":{},\"zoom\":{},\"light\":{}}}}}",
+                    "{{\"status\":\"ok\",\"sensor\":\"{sensor}\",\"uptime_s\":{},\"main_frames\":{},\"sub_frames\":{},\"ir_mode\":\"{}\",\"ir_state\":\"{}\",\"motion_active\":{},\"rtsp_clients\":{},\"soc_temp_celsius\":{temp_field},\"capabilities\":{{\"ptz\":{},\"zoom\":{},\"light\":{}}}}}",
                     self.uptime_secs(),
                     self.main.frames.load(Ordering::Relaxed),
                     self.sub.frames.load(Ordering::Relaxed),
@@ -289,7 +332,12 @@ impl DaemonMetrics {
     }
 
     /// Render `GET /metrics` Prometheus exposition (`text/plain; version=0.0.4`).
-    pub fn format_prometheus(&self, rtsp_clients: u64, rtsp_dropped_frames: u64) -> String {
+    pub fn format_prometheus(
+        &self,
+        rtsp_clients: u64,
+        rtsp_dropped_frames: u64,
+        rtcp_sr_sent: u64,
+    ) -> String {
         let mut out = String::with_capacity(2048);
 
         let main_frames = self.main.frames.load(Ordering::Relaxed);
@@ -439,6 +487,38 @@ impl DaemonMetrics {
         let _ = writeln!(out, "# TYPE argus_rl_rss_bytes gauge");
         let _ = writeln!(out, "argus_rl_rss_bytes {rss_bytes}");
 
+        let ntp_synced = u8::from(self.ntp_synced.load(Ordering::Relaxed));
+        let ntp_offset_s = self.ntp_offset_us.load(Ordering::Relaxed) as f64 / 1_000_000.0;
+        let _ = writeln!(
+            out,
+            "# HELP argus_rl_ntp_synced Whether SNTP clock synchronization has succeeded (1 = synced, 0 = unsynced)."
+        );
+        let _ = writeln!(out, "# TYPE argus_rl_ntp_synced gauge");
+        let _ = writeln!(out, "argus_rl_ntp_synced {ntp_synced}");
+
+        let _ = writeln!(
+            out,
+            "# HELP argus_rl_ntp_offset_seconds Last measured SNTP clock offset in seconds."
+        );
+        let _ = writeln!(out, "# TYPE argus_rl_ntp_offset_seconds gauge");
+        let _ = writeln!(out, "argus_rl_ntp_offset_seconds {ntp_offset_s:.6}");
+
+        let _ = writeln!(
+            out,
+            "# HELP argus_rl_rtcp_sr_sent_total Total RTCP Sender Reports transmitted."
+        );
+        let _ = writeln!(out, "# TYPE argus_rl_rtcp_sr_sent_total counter");
+        let _ = writeln!(out, "argus_rl_rtcp_sr_sent_total {rtcp_sr_sent}");
+
+        if let Some(temp_c) = self.soc_temp_celsius() {
+            let _ = writeln!(
+                out,
+                "# HELP argus_rl_soc_temp_celsius SoC die temperature in degrees Celsius."
+            );
+            let _ = writeln!(out, "# TYPE argus_rl_soc_temp_celsius gauge");
+            let _ = writeln!(out, "argus_rl_soc_temp_celsius {temp_c:.1}");
+        }
+
         out
     }
 }
@@ -544,7 +624,7 @@ mod tests {
         assert!(health.contains("\"motion_active\":true"));
         assert!(health.contains("\"rtsp_clients\":2"));
 
-        let prom = m.format_prometheus(2, 5);
+        let prom = m.format_prometheus(2, 5, 7);
         assert!(prom.contains("argus_rl_frames_total{stream=\"main\"} 2\n"));
         assert!(prom.contains("argus_rl_frames_total{stream=\"sub\"} 1\n"));
         assert!(prom.contains("argus_rl_bytes_total{stream=\"main\"} 2000\n"));
@@ -555,6 +635,7 @@ mod tests {
         assert!(prom.contains("argus_rl_audio_bytes_total 128\n"));
         assert!(prom.contains("argus_rl_rtsp_clients 2\n"));
         assert!(prom.contains("argus_rl_rtsp_dropped_frames_total 5\n"));
+        assert!(prom.contains("argus_rl_rtcp_sr_sent_total 7\n"));
         assert!(prom.contains("argus_rl_snapshots_total 3\n"));
         assert!(prom.contains("argus_rl_ir_state 1\n"));
         assert!(prom.contains("argus_rl_ir_pwm_duty 7500\n"));
@@ -565,6 +646,17 @@ mod tests {
         assert!(prom.contains("argus_rl_rss_bytes "));
         assert!(prom.contains("argus_rl_stream_stalled{stream=\"main\"} 0\n"));
         assert!(prom.contains("argus_rl_stream_stalled{stream=\"sub\"} 0\n"));
+        assert!(!prom.contains("argus_rl_soc_temp_celsius"));
+
+        m.set_soc_temp_celsius(Some(48.5));
+        assert!(
+            m.format_prometheus(2, 5, 7)
+                .contains("argus_rl_soc_temp_celsius 48.5\n")
+        );
+        assert!(
+            m.format_healthz_json(2)
+                .contains("\"soc_temp_celsius\":48.5")
+        );
 
         // Stream stall degrades `/healthz`, and receiving a frame auto-recovers to `"ok"`.
         m.main.set_stalled(true);
@@ -572,7 +664,7 @@ mod tests {
         assert!(degraded.contains("\"status\":\"degraded\""));
         assert!(degraded.contains("\"stalled_streams\":\"main\""));
         assert!(
-            m.format_prometheus(2, 5)
+            m.format_prometheus(2, 5, 7)
                 .contains("argus_rl_stream_stalled{stream=\"main\"} 1\n")
         );
 

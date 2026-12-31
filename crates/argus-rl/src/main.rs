@@ -8,6 +8,7 @@
 //! `hdal-smoke` trigger (`/api/v1/smoke`), constant-RAM streaming OTA (`/api/v1/ota/pak`),
 //! and clean reboot (`/api/v1/reboot`).
 
+mod api_json;
 mod cli;
 mod daemon;
 mod diag;
@@ -16,9 +17,11 @@ mod ir_json;
 mod metrics;
 mod net;
 mod ota;
+mod persist;
 mod ptz_json;
 mod signal;
 mod smoke;
+mod sntp;
 
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -111,6 +114,8 @@ fn run_dry_run_mock(args: &cli::CliArgs, shutdown: Arc<AtomicBool>) -> Result<()
     let runtime = DaemonRuntime {
         board_paths: mock_board.board_paths().clone(),
         diag_paths: mock_board.diag_paths().clone(),
+        conf_path: mock_board.conf_path(),
+        auth_env_path: mock_board.auth_env_path(),
         capabilities: BoardCapabilities::mock_all(),
         fast_ir_delays: true,
         mock_ircut_pulse: Duration::from_millis(1),

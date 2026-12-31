@@ -181,6 +181,31 @@ pub const fn hd_videoproc_out(dev_idx: u32, out_idx: u32) -> HdPathId {
     hd_out_id(HD_DAL_VIDEOPROC_BASE, dev_idx, out_idx)
 }
 
+/// OSG hardware privacy-mask input port ID (`0x2400_00e1 + rgn` for `dev_idx = 0`, `rgn = 0..7`). `[V]`
+#[inline]
+pub const fn hd_videoproc_in_mask(dev_idx: u32, rgn: u32) -> HdPathId {
+    ((HD_DAL_VIDEOPROC_BASE + dev_idx) << 16) | (0x00e1 + (rgn & 0x0f))
+}
+
+/// Returns `true` if `path_id` targets a `VIDEOPROC` OSG privacy-mask port (`0xe1..=0xf0`). `[V]`
+#[inline]
+pub const fn is_hd_videoproc_mask_port(path_id: HdPathId) -> bool {
+    let dev = path_id >> 16;
+    let port = path_id & 0x00ff;
+    dev >= HD_DAL_VIDEOPROC_BASE && dev < HD_DAL_VIDEOPROC_BASE + 16 && port >= 0xe1 && port <= 0xf0
+}
+
+/// Extracts `(vid, rgn)` from a `VIDEOPROC` OSG privacy-mask port/path handle (`06` §4.2). `[V]`
+#[inline]
+pub const fn hd_videoproc_mask_vid_rgn(path_id: HdPathId) -> Option<(u32, u32)> {
+    if !is_hd_videoproc_mask_port(path_id) {
+        return None;
+    }
+    let vid = (path_id >> 16) - HD_DAL_VIDEOPROC_BASE;
+    let rgn = (path_id & 0x00ff) - 0xe1;
+    Some((vid, rgn))
+}
+
 #[inline]
 pub const fn hd_videoenc_in(dev_idx: u32, in_idx: u32) -> HdPathId {
     hd_in_id(HD_DAL_VIDEOENC_BASE, dev_idx, in_idx)
@@ -202,6 +227,16 @@ pub const HD_VIDEOPROC_0_OUT_1: HdPathId = hd_videoproc_out(0, 1);
 pub const HD_VIDEOPROC_0_OUT_2: HdPathId = hd_videoproc_out(0, 2);
 pub const HD_VIDEOPROC_0_OUT_3: HdPathId = hd_videoproc_out(0, 3);
 pub const HD_VIDEOPROC_0_OUT_4: HdPathId = hd_videoproc_out(0, 4);
+/// Maximum concurrent hardware IME privacy masks on `VIDEOPROC_0` (`rgn = 0..7`; `06` §4.1). `[V]`
+pub const HD_VIDEOPROC_MAX_HW_MASKS: u32 = 8;
+pub const HD_VIDEOPROC_0_IN_MASK_0: HdPathId = hd_videoproc_in_mask(0, 0);
+pub const HD_VIDEOPROC_0_IN_MASK_1: HdPathId = hd_videoproc_in_mask(0, 1);
+pub const HD_VIDEOPROC_0_IN_MASK_2: HdPathId = hd_videoproc_in_mask(0, 2);
+pub const HD_VIDEOPROC_0_IN_MASK_3: HdPathId = hd_videoproc_in_mask(0, 3);
+pub const HD_VIDEOPROC_0_IN_MASK_4: HdPathId = hd_videoproc_in_mask(0, 4);
+pub const HD_VIDEOPROC_0_IN_MASK_5: HdPathId = hd_videoproc_in_mask(0, 5);
+pub const HD_VIDEOPROC_0_IN_MASK_6: HdPathId = hd_videoproc_in_mask(0, 6);
+pub const HD_VIDEOPROC_0_IN_MASK_7: HdPathId = hd_videoproc_in_mask(0, 7);
 
 pub const HD_VIDEOENC_0_IN_0: HdPathId = hd_videoenc_in(0, 0);
 pub const HD_VIDEOENC_0_OUT_0: HdPathId = hd_videoenc_out(0, 0);
@@ -246,6 +281,38 @@ pub struct HdUrect {
     pub y: u32,
     pub w: u32,
     pub h: u32,
+}
+
+/// Signed 2D coordinate used by `HD_OSG_MASK_ATTR` / `HD_OSG_MOSAIC_ATTR` (`06` §4.2). `[V]`
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct HdOsgPoint {
+    pub x: i32,
+    pub y: i32,
+}
+
+/// Frame-rate control payload for `HD_VIDEOPROC_PARAM_{IN,OUT}_FRC` (`id 6 / 10`) and
+/// `HD_VIDEOENC_PARAM_IN_FRC` (`id 24`) — 4 B (`05` §4, `11` §4.1/§5.1). `[V]`
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct HdVideoFrc {
+    pub frc: u32,
+}
+
+impl HdVideoFrc {
+    /// Passthrough frame rate (`0`).
+    #[inline]
+    pub const fn passthrough() -> Self {
+        Self { frc: 0 }
+    }
+
+    /// Encodes `(dst_fps << 16) | src_fps`.
+    #[inline]
+    pub const fn ratio(dst_fps: u32, src_fps: u32) -> Self {
+        Self {
+            frc: hd_video_frc_ratio(dst_fps, src_fps),
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -505,8 +572,24 @@ pub const HD_VIDEOPROC_PARAM_OUT_FRC: u32 = 10;
 pub const HD_VIDEOPROC_PARAM_OUT_CROP: u32 = 11;
 pub const HD_VIDEOPROC_PARAM_OUT_EX: u32 = 13;
 pub const HD_VIDEOPROC_PARAM_OUT_EX_CROP: u32 = 14;
+pub const HD_VIDEOPROC_PARAM_IN_STAMP_BUF: u32 = 15;
+pub const HD_VIDEOPROC_PARAM_IN_STAMP_IMG: u32 = 16;
+pub const HD_VIDEOPROC_PARAM_IN_STAMP_ATTR: u32 = 17;
+pub const HD_VIDEOPROC_PARAM_IN_MASK_ATTR: u32 = 18;
+pub const HD_VIDEOPROC_PARAM_IN_MOSAIC_ATTR: u32 = 19;
 pub const HD_VIDEOPROC_PARAM_FUNC_CONFIG: u32 = 24;
 pub const HD_VIDEOPROC_PARAM_LL_CONFIG: u32 = 25;
+
+/// `HD_OSG_MASK_ATTR.type` values (`06` §4.2). `[V]`
+pub const HD_OSG_MASK_TYPE_SOLID: u32 = 1;
+pub const HD_OSG_MASK_TYPE_HOLLOW: u32 = 2;
+pub const HD_OSG_MASK_TYPE_EX: u32 = 0x0f;
+
+/// `HD_OSG_MOSAIC_ATTR.mosaic_blk_size` block sizes (`06` §4.2). `[V]`
+pub const HD_OSG_MOSAIC_BLK_SIZE_8: u32 = 8;
+pub const HD_OSG_MOSAIC_BLK_SIZE_16: u32 = 16;
+pub const HD_OSG_MOSAIC_BLK_SIZE_32: u32 = 32;
+pub const HD_OSG_MOSAIC_BLK_SIZE_64: u32 = 64;
 
 /// Pipeline mode constants for `HdVideoprocDevConfig::pipe` (`06` §2, verified `[V]` from
 /// `kflow_videoprocess.ko` `_isf_vdoprc_do_open`).
@@ -624,6 +707,63 @@ pub struct HdVideoprocFuncConfigPath {
     pub in_func: u32,
     pub out_func: u32,
     pub out_order: u32,
+}
+
+/// `HD_OSG_MASK_ATTR` (`HD_VIDEOPROC_PARAM_IN_MASK_ATTR`, param id `0x12`) — 48 B (`0x30`, 12 words). `[V]`
+///
+/// Userspace HDAL layout uses **interleaved** `(x, y)` pairs (`position[0..4]` = TL, TR, BR, BL).
+/// Note that the direct `/proc/nvt_videosprite` kernel wire (`VDS_USER_CMD_SET_MASK_ATTR`)
+/// expects **planar** `x[0..3]` followed by `y[0..3]`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct HdOsgMaskAttr {
+    /// `HD_OSG_MASK_TYPE_SOLID` (`1`), `HOLLOW` (`2`), or `EX` (`0x0f`).
+    pub r#type: u32,
+    /// `0x00RRGGBB` (e.g. `0x0000_0000` for black).
+    pub color: u32,
+    /// Opacity `0..=255` (`255` = opaque).
+    pub alpha: u32,
+    /// Four convex quad vertices in `VIDEOPROC` input coordinates: `[TL, TR, BR, BL]`.
+    pub position: [HdOsgPoint; 4],
+    /// Border thickness in pixels (`0` for `SOLID`, even `>= 2` for `HOLLOW`).
+    pub thick: u32,
+}
+
+impl HdOsgMaskAttr {
+    /// Builds an axis-aligned solid rectangle privacy mask in sensor/input coordinates.
+    #[inline]
+    pub const fn solid_rect(
+        x: i32,
+        y: i32,
+        width: u32,
+        height: u32,
+        color_rgb: u32,
+        alpha: u32,
+    ) -> Self {
+        let x2 = x.saturating_add(width as i32);
+        let y2 = y.saturating_add(height as i32);
+        Self {
+            r#type: HD_OSG_MASK_TYPE_SOLID,
+            color: color_rgb & 0x00ff_ffff,
+            alpha: if alpha > 255 { 255 } else { alpha },
+            position: [
+                HdOsgPoint { x, y },
+                HdOsgPoint { x: x2, y },
+                HdOsgPoint { x: x2, y: y2 },
+                HdOsgPoint { x, y: y2 },
+            ],
+            thick: 0,
+        }
+    }
+}
+
+/// `HD_OSG_MOSAIC_ATTR` (`HD_VIDEOPROC_PARAM_IN_MOSAIC_ATTR`, param id `0x13`) — 48 B (`0x30`). `[V]`
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct HdOsgMosaicAttr {
+    pub position: [HdOsgPoint; 4],
+    pub mosaic_blk_size: u32,
+    pub reserved: [u32; 3],
 }
 
 // ---------------------------------------------------------------------------
@@ -1077,6 +1217,27 @@ const _: () = {
     assert!(size_of::<HdVideoprocFuncConfigPath>() == 16);
     assert!(offset_of!(HdVideoprocFuncConfigPath, out_func) == 0x08);
     assert!(offset_of!(HdVideoprocFuncConfigPath, out_order) == 0x0c);
+
+    // OSG hardware privacy masks & FRC (`06` §4.2, `05` §4)
+    assert!(hd_videoproc_in_mask(0, 0) == 0x2400_00e1);
+    assert!(hd_videoproc_in_mask(0, 7) == 0x2400_00e8);
+    assert!(is_hd_videoproc_mask_port(0x2400_00e1));
+    assert!(is_hd_videoproc_mask_port(0x2400_01e7));
+    assert!(!is_hd_videoproc_mask_port(0x2400_0001));
+    assert!(matches!(
+        hd_videoproc_mask_vid_rgn(0x2400_01e5),
+        Some((0, 4))
+    ));
+    assert!(size_of::<HdOsgPoint>() == 8);
+    assert!(size_of::<HdVideoFrc>() == 4);
+    assert!(size_of::<HdOsgMaskAttr>() == 0x30);
+    assert!(offset_of!(HdOsgMaskAttr, r#type) == 0x00);
+    assert!(offset_of!(HdOsgMaskAttr, color) == 0x04);
+    assert!(offset_of!(HdOsgMaskAttr, alpha) == 0x08);
+    assert!(offset_of!(HdOsgMaskAttr, position) == 0x0c);
+    assert!(offset_of!(HdOsgMaskAttr, thick) == 0x2c);
+    assert!(size_of::<HdOsgMosaicAttr>() == 0x30);
+    assert!(offset_of!(HdOsgMosaicAttr, mosaic_blk_size) == 0x20);
 
     // Videoenc structs (`05-hdal-videoenc-videodec.md` §4)
     assert!(size_of::<HdVideoencPathConfig>() == 0x78);

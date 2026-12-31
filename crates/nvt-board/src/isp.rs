@@ -37,6 +37,20 @@ pub const AE_IOC_GET_STATUS: u32 = 0xc004_652b;
 pub const AET_ITEM_FREQUENCY_GET: u32 = 0xc004_650c;
 pub const AET_ITEM_FREQUENCY_SET: u32 = 0x4004_650c;
 
+/// AE exposure value bias (`0..=32`, default `16` = 0 EV, 8 B payload, §3.5C).
+pub const AET_ITEM_EV_GET: u32 = 0xc004_650e;
+pub const AET_ITEM_EV_SET: u32 = 0x4004_650e;
+
+/// IQ WDR structured parameter block (`744 B / 0x2e8`, Read-Modify-Write, §3.5B).
+pub const IQT_ITEM_WDR_PARAM_GET: u32 = 0xc004_712d;
+pub const IQT_ITEM_WDR_PARAM_SET: u32 = 0x4004_712d;
+
+/// Payload size in bytes for [`IqtWdrParam`] (`0x2e8`).
+pub const IQT_WDR_PARAM_SIZE: usize = 0x2e8;
+
+/// Default neutral AE EV bias (`16` = 0 EV, range `0..=32`, §3.5C).
+pub const DEFAULT_AE_EV: u32 = 16;
+
 /// IQ 2D noise reduction level (`0..=200`, default `100`, 8 B payload, §3.5A).
 pub const IQT_ITEM_NR_LV_GET: u32 = 0xc004_710a;
 pub const IQT_ITEM_NR_LV_SET: u32 = 0x4004_710a;
@@ -126,6 +140,213 @@ const _: () = assert!(std::mem::size_of::<IspSensorDirection>() == 12);
 const _: () = assert!(std::mem::offset_of!(IspSensorDirection, id) == 0);
 const _: () = assert!(std::mem::offset_of!(IspSensorDirection, mirror) == 4);
 const _: () = assert!(std::mem::offset_of!(IspSensorDirection, flip) == 8);
+
+/// Per-ISO-step auto WDR entry inside [`IqtWdrParam`] (`09-board-peripherals.md` §3.5B).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct IqtWdrAutoParam {
+    pub strength: u32,
+    pub strength_min: u32,
+    pub strength_max: u32,
+}
+
+const _: () = assert!(std::mem::size_of::<IqtWdrAutoParam>() == 12);
+
+/// 744-byte (`0x2e8`) Read-Modify-Write payload for `IQT_ITEM_WDR_PARAM` (`09` §3.5B).
+///
+/// Always GET into a zeroed buffer, modify target fields (`enable`, `mode`,
+/// `manual_strength`), and SET back to preserve `.cfg` tuning LUTs.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IqtWdrParam {
+    /// `0x000`: ISP channel ID (`0` on `IPC_56064M8MP`).
+    pub id: u32,
+    /// `0x004`: `0` = off, `1` = on.
+    pub enable: u32,
+    /// `0x008`: `0` = auto by ISO, `1` = manual.
+    pub mode: u32,
+    /// `0x00c`: Sub-image horizontal blocks.
+    pub subimg_size_h: u32,
+    /// `0x010`: Sub-image vertical blocks.
+    pub subimg_size_v: u32,
+    /// `0x014`: Contrast (`128` = neutral).
+    pub contrast: u32,
+    /// `0x018`: Max gain.
+    pub max_gain: u32,
+    /// `0x01c`: Min gain.
+    pub min_gain: u32,
+    /// `0x020`: LUT indices (128 B).
+    pub lut_idx: [u32; 32],
+    /// `0x0a0`: LUT split points (128 B).
+    pub lut_split: [u32; 32],
+    /// `0x120`: LUT values (260 B).
+    pub lut_val: [u32; 65],
+    /// `0x224`: Manual strength (`0..=128`).
+    pub manual_strength: u32,
+    /// `0x228`: Per-ISO-gain-step auto parameters (192 B, `0x228..0x2e7`).
+    pub auto_param: [IqtWdrAutoParam; 16],
+}
+
+const _: () = assert!(std::mem::size_of::<IqtWdrParam>() == IQT_WDR_PARAM_SIZE);
+const _: () = assert!(std::mem::offset_of!(IqtWdrParam, id) == 0x000);
+const _: () = assert!(std::mem::offset_of!(IqtWdrParam, enable) == 0x004);
+const _: () = assert!(std::mem::offset_of!(IqtWdrParam, mode) == 0x008);
+const _: () = assert!(std::mem::offset_of!(IqtWdrParam, subimg_size_h) == 0x00c);
+const _: () = assert!(std::mem::offset_of!(IqtWdrParam, subimg_size_v) == 0x010);
+const _: () = assert!(std::mem::offset_of!(IqtWdrParam, contrast) == 0x014);
+const _: () = assert!(std::mem::offset_of!(IqtWdrParam, max_gain) == 0x018);
+const _: () = assert!(std::mem::offset_of!(IqtWdrParam, min_gain) == 0x01c);
+const _: () = assert!(std::mem::offset_of!(IqtWdrParam, lut_idx) == 0x020);
+const _: () = assert!(std::mem::offset_of!(IqtWdrParam, lut_split) == 0x0a0);
+const _: () = assert!(std::mem::offset_of!(IqtWdrParam, lut_val) == 0x120);
+const _: () = assert!(std::mem::offset_of!(IqtWdrParam, manual_strength) == 0x224);
+const _: () = assert!(std::mem::offset_of!(IqtWdrParam, auto_param) == 0x228);
+
+impl IqtWdrParam {
+    pub const fn zeroed(isp_id: u32) -> Self {
+        Self {
+            id: isp_id,
+            enable: 0,
+            mode: 0,
+            subimg_size_h: 0,
+            subimg_size_v: 0,
+            contrast: 0,
+            max_gain: 0,
+            min_gain: 0,
+            lut_idx: [0; 32],
+            lut_split: [0; 32],
+            lut_val: [0; 65],
+            manual_strength: 0,
+            auto_param: [IqtWdrAutoParam {
+                strength: 0,
+                strength_min: 0,
+                strength_max: 0,
+            }; 16],
+        }
+    }
+}
+
+/// AE anti-flicker mains frequency selector (`AET_ITEM_FREQUENCY`, `09` §3.5C).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AntiFlicker {
+    /// `0` = 50 Hz (`10000` us exposure base).
+    Hz50,
+    /// `1` = 60 Hz (`8333` us exposure base).
+    Hz60,
+    /// `2` = auto / off.
+    Off,
+}
+
+impl AntiFlicker {
+    pub const fn as_raw(self) -> u32 {
+        match self {
+            Self::Hz50 => 0,
+            Self::Hz60 => 1,
+            Self::Off => 2,
+        }
+    }
+
+    pub const fn from_raw(raw: u32) -> Option<Self> {
+        match raw {
+            0 => Some(Self::Hz50),
+            1 => Some(Self::Hz60),
+            2 => Some(Self::Off),
+            _ => None,
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Hz50 => "50hz",
+            Self::Hz60 => "60hz",
+            Self::Off => "off",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "50" | "50hz" => Some(Self::Hz50),
+            "60" | "60hz" => Some(Self::Hz60),
+            "off" | "auto" | "0" => Some(Self::Off),
+            _ => None,
+        }
+    }
+}
+
+/// Runtime ISP image, noise-reduction, orientation, anti-flicker, exposure, and WDR settings
+/// (`09-board-peripherals.md` §3.5).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ImageSettings {
+    /// `IQT_ITEM_BRIGHTNESS_LV` (`0..=200`, `100` = neutral).
+    pub brightness: u32,
+    /// `IQT_ITEM_CONTRAST_LV` (`0..=200`, `100` = neutral).
+    pub contrast: u32,
+    /// `IQT_ITEM_SATURATION_LV` (`0..=200`, `0` = grayscale, `100` = neutral).
+    pub saturation: u32,
+    /// `IQT_ITEM_SHARPNESS_LV` (`0..=200`, `100` = neutral).
+    pub sharpness: u32,
+    /// `IQT_ITEM_NR_LV` (`0..=200`, `100` = neutral).
+    pub nr_2d: u32,
+    /// `IQT_ITEM_3DNR_LV` (`0..=200`, `100` = neutral).
+    pub nr_3d: u32,
+    /// Sensor-level horizontal mirror (`ISPT_ITEM_SENSOR_DIRECTION`).
+    pub mirror: bool,
+    /// Sensor-level vertical flip (`ISPT_ITEM_SENSOR_DIRECTION`).
+    pub flip: bool,
+    /// Anti-flicker mains frequency (`AET_ITEM_FREQUENCY`).
+    pub anti_flicker: AntiFlicker,
+    /// AE exposure bias (`AET_ITEM_EV`, `0..=32`, `16` = 0 EV).
+    pub ev: u32,
+    /// WDR enable (`IQT_ITEM_WDR_PARAM.enable`).
+    pub wdr_enable: bool,
+    /// WDR strength: `None` = auto by ISO (`mode = 0`), `Some(0..=128)` = manual (`mode = 1`).
+    pub wdr_strength: Option<u32>,
+}
+
+impl Default for ImageSettings {
+    fn default() -> Self {
+        Self {
+            brightness: 100,
+            contrast: 100,
+            saturation: DEFAULT_SATURATION_LV,
+            sharpness: 100,
+            nr_2d: 100,
+            nr_3d: 100,
+            mirror: false,
+            flip: false,
+            anti_flicker: AntiFlicker::Hz50,
+            ev: DEFAULT_AE_EV,
+            wdr_enable: false,
+            wdr_strength: None,
+        }
+    }
+}
+
+impl ImageSettings {
+    /// Validate all fields against `09-board-peripherals.md` §3.5 ranges before touching hardware.
+    pub fn validate(&self) -> Result<()> {
+        validate_level_200("ISP brightness", self.brightness)?;
+        validate_level_200("ISP contrast", self.contrast)?;
+        validate_level_200("ISP saturation", self.saturation)?;
+        validate_level_200("ISP sharpness", self.sharpness)?;
+        validate_level_200("ISP 2D NR", self.nr_2d)?;
+        validate_level_200("ISP 3DNR", self.nr_3d)?;
+        if self.ev > 32 {
+            return Err(BoardError::InvalidArgument(format!(
+                "AE EV bias {} exceeds 32",
+                self.ev
+            )));
+        }
+        if let Some(strength) = self.wdr_strength
+            && strength > 128
+        {
+            return Err(BoardError::InvalidArgument(format!(
+                "ISP WDR manual strength {strength} exceeds 128"
+            )));
+        }
+        Ok(())
+    }
+}
 
 /// 260-byte (`0x104`) payload for `/dev/nvt_isp` `.cfg` reload ioctls (`09-board-peripherals.md` §3.2).
 ///
@@ -329,6 +550,8 @@ pub trait IspControl {
     fn set_saturation(&self, isp_id: u32, level: u32) -> Result<()>;
     fn poll_ae_status(&self, isp_id: u32) -> Result<AetStatusRaw>;
     fn poll_md_sta(&self, isp_id: u32) -> Result<IsptMdSta>;
+    fn get_image_settings(&self, isp_id: u32) -> Result<ImageSettings>;
+    fn apply_image_settings(&self, isp_id: u32, settings: &ImageSettings) -> Result<()>;
 }
 
 impl<T: IspControl + ?Sized> IspControl for Box<T> {
@@ -351,6 +574,14 @@ impl<T: IspControl + ?Sized> IspControl for Box<T> {
     fn poll_md_sta(&self, isp_id: u32) -> Result<IsptMdSta> {
         (**self).poll_md_sta(isp_id)
     }
+
+    fn get_image_settings(&self, isp_id: u32) -> Result<ImageSettings> {
+        (**self).get_image_settings(isp_id)
+    }
+
+    fn apply_image_settings(&self, isp_id: u32, settings: &ImageSettings) -> Result<()> {
+        (**self).apply_image_settings(isp_id, settings)
+    }
 }
 
 impl<T: IspControl + ?Sized> IspControl for std::sync::Arc<T> {
@@ -372,6 +603,14 @@ impl<T: IspControl + ?Sized> IspControl for std::sync::Arc<T> {
 
     fn poll_md_sta(&self, isp_id: u32) -> Result<IsptMdSta> {
         (**self).poll_md_sta(isp_id)
+    }
+
+    fn get_image_settings(&self, isp_id: u32) -> Result<ImageSettings> {
+        (**self).get_image_settings(isp_id)
+    }
+
+    fn apply_image_settings(&self, isp_id: u32, settings: &ImageSettings) -> Result<()> {
+        (**self).apply_image_settings(isp_id, settings)
     }
 }
 
@@ -505,10 +744,20 @@ impl IspDevice {
         self.set_u32_param(IQT_ITEM_SATURATION_LV_SET, isp_id, level)
     }
 
+    /// Get `IQT_ITEM_NR_LV` (`0..=200`, §3.5A).
+    pub fn get_nr_level(&self, isp_id: u32) -> Result<u32> {
+        self.get_u32_param(IQT_ITEM_NR_LV_GET, isp_id)
+    }
+
     /// Set `IQT_ITEM_NR_LV` (`0..=200`, `100` = neutral, §3.5A).
     pub fn set_nr_level(&self, isp_id: u32, level: u32) -> Result<()> {
         validate_level_200("ISP 2D NR", level)?;
         self.set_u32_param(IQT_ITEM_NR_LV_SET, isp_id, level)
+    }
+
+    /// Get `IQT_ITEM_SHARPNESS_LV` (`0..=200`, §3.5A).
+    pub fn get_sharpness(&self, isp_id: u32) -> Result<u32> {
+        self.get_u32_param(IQT_ITEM_SHARPNESS_LV_GET, isp_id)
     }
 
     /// Set `IQT_ITEM_SHARPNESS_LV` (`0..=200`, `100` = neutral, §3.5A).
@@ -517,10 +766,20 @@ impl IspDevice {
         self.set_u32_param(IQT_ITEM_SHARPNESS_LV_SET, isp_id, level)
     }
 
+    /// Get `IQT_ITEM_CONTRAST_LV` (`0..=200`, §3.5A).
+    pub fn get_contrast(&self, isp_id: u32) -> Result<u32> {
+        self.get_u32_param(IQT_ITEM_CONTRAST_LV_GET, isp_id)
+    }
+
     /// Set `IQT_ITEM_CONTRAST_LV` (`0..=200`, `100` = neutral, §3.5A).
     pub fn set_contrast(&self, isp_id: u32, level: u32) -> Result<()> {
         validate_level_200("ISP contrast", level)?;
         self.set_u32_param(IQT_ITEM_CONTRAST_LV_SET, isp_id, level)
+    }
+
+    /// Get `IQT_ITEM_BRIGHTNESS_LV` (`0..=200`, §3.5A).
+    pub fn get_brightness(&self, isp_id: u32) -> Result<u32> {
+        self.get_u32_param(IQT_ITEM_BRIGHTNESS_LV_GET, isp_id)
     }
 
     /// Set `IQT_ITEM_BRIGHTNESS_LV` (`0..=200`, `100` = neutral, §3.5A).
@@ -529,10 +788,21 @@ impl IspDevice {
         self.set_u32_param(IQT_ITEM_BRIGHTNESS_LV_SET, isp_id, level)
     }
 
+    /// Get `IQT_ITEM_3DNR_LV` (`0..=200`, §3.5A).
+    pub fn get_3dnr_level(&self, isp_id: u32) -> Result<u32> {
+        self.get_u32_param(IQT_ITEM_3DNR_LV_GET, isp_id)
+    }
+
     /// Set `IQT_ITEM_3DNR_LV` (`0..=200`, `100` = neutral, §3.5A).
     pub fn set_3dnr_level(&self, isp_id: u32, level: u32) -> Result<()> {
         validate_level_200("ISP 3DNR", level)?;
         self.set_u32_param(IQT_ITEM_3DNR_LV_SET, isp_id, level)
+    }
+
+    /// Get `AET_ITEM_FREQUENCY` (`0` = 50 Hz, `1` = 60 Hz, `2` = auto/off, §3.5C).
+    pub fn get_ae_frequency(&self, isp_id: u32) -> Result<AntiFlicker> {
+        let raw = self.get_u32_param(AET_ITEM_FREQUENCY_GET, isp_id)?;
+        Ok(AntiFlicker::from_raw(raw).unwrap_or(AntiFlicker::Off))
     }
 
     /// Set `AET_ITEM_FREQUENCY` (`0` = 50 Hz, `1` = 60 Hz, `2` = auto/off, §3.5C).
@@ -545,9 +815,35 @@ impl IspDevice {
         self.set_u32_param(AET_ITEM_FREQUENCY_SET, isp_id, freq)
     }
 
+    /// Get `AET_ITEM_EV` (`0..=32`, `16` = 0 EV, §3.5C).
+    pub fn get_ev(&self, isp_id: u32) -> Result<u32> {
+        self.get_u32_param(AET_ITEM_EV_GET, isp_id)
+    }
+
+    /// Set `AET_ITEM_EV` (`0..=32`, `16` = 0 EV, §3.5C).
+    pub fn set_ev(&self, isp_id: u32, ev: u32) -> Result<()> {
+        if ev > 32 {
+            return Err(BoardError::InvalidArgument(format!(
+                "AE EV bias {ev} exceeds 32"
+            )));
+        }
+        self.set_u32_param(AET_ITEM_EV_SET, isp_id, ev)
+    }
+
     /// Read lightweight synced Light Value (`ISPT_ITEM_LV`, `0xc0046326`, micro-LV, §3.5E).
     pub fn get_lv(&self, isp_id: u32) -> Result<u32> {
         self.get_u32_param(ISPT_ITEM_LV_GET, isp_id)
+    }
+
+    /// Get sensor-level H-mirror and V-flip (`ISPT_ITEM_SENSOR_DIRECTION`, §3.5E).
+    pub fn get_sensor_direction(&self, isp_id: u32) -> Result<(bool, bool)> {
+        let mut dir = IspSensorDirection {
+            id: isp_id,
+            mirror: 0,
+            flip: 0,
+        };
+        self.ioctl_raw(ISPT_ITEM_SENSOR_DIRECTION_GET, (&raw mut dir).cast())?;
+        Ok((dir.mirror != 0, dir.flip != 0))
     }
 
     /// Set sensor-level H-mirror and V-flip (`ISPT_ITEM_SENSOR_DIRECTION`, §3.5E).
@@ -558,6 +854,87 @@ impl IspDevice {
             flip: u32::from(flip),
         };
         self.ioctl_raw(ISPT_ITEM_SENSOR_DIRECTION_SET, (&raw mut dir).cast())
+    }
+
+    /// Read full 744-byte `IQT_ITEM_WDR_PARAM` block (`09` §3.5B).
+    pub fn get_wdr_param(&self, isp_id: u32) -> Result<IqtWdrParam> {
+        let mut param = IqtWdrParam::zeroed(isp_id);
+        self.ioctl_raw(IQT_ITEM_WDR_PARAM_GET, (&raw mut param).cast())?;
+        Ok(param)
+    }
+
+    /// Write full 744-byte `IQT_ITEM_WDR_PARAM` block (`09` §3.5B).
+    pub fn set_wdr_param(&self, param: &IqtWdrParam) -> Result<()> {
+        let mut copy = *param;
+        self.ioctl_raw(IQT_ITEM_WDR_PARAM_SET, (&raw mut copy).cast())
+    }
+
+    /// Read-Modify-Write `IQT_ITEM_WDR_PARAM` preserving `.cfg` LUT curves (`09` §3.5B).
+    pub fn set_wdr(&self, isp_id: u32, enable: bool, manual_strength: Option<u32>) -> Result<()> {
+        if let Some(strength) = manual_strength
+            && strength > 128
+        {
+            return Err(BoardError::InvalidArgument(format!(
+                "ISP WDR manual strength {strength} exceeds 128"
+            )));
+        }
+        let mut param = self.get_wdr_param(isp_id)?;
+        param.id = isp_id;
+        param.enable = u32::from(enable);
+        match manual_strength {
+            Some(strength) => {
+                param.mode = 1;
+                param.manual_strength = strength;
+            }
+            None => {
+                param.mode = 0;
+            }
+        }
+        self.set_wdr_param(&param)
+    }
+
+    /// Read all runtime [`ImageSettings`] fields from `/dev/nvt_isp` (`09` §3.5).
+    pub fn get_image_settings(&self, isp_id: u32) -> Result<ImageSettings> {
+        let brightness = self.get_brightness(isp_id)?;
+        let contrast = self.get_contrast(isp_id)?;
+        let saturation = self.get_saturation(isp_id)?;
+        let sharpness = self.get_sharpness(isp_id)?;
+        let nr_2d = self.get_nr_level(isp_id)?;
+        let nr_3d = self.get_3dnr_level(isp_id)?;
+        let (mirror, flip) = self.get_sensor_direction(isp_id)?;
+        let anti_flicker = self.get_ae_frequency(isp_id)?;
+        let ev = self.get_ev(isp_id)?;
+        let wdr = self.get_wdr_param(isp_id)?;
+        Ok(ImageSettings {
+            brightness,
+            contrast,
+            saturation,
+            sharpness,
+            nr_2d,
+            nr_3d,
+            mirror,
+            flip,
+            anti_flicker,
+            ev,
+            wdr_enable: wdr.enable != 0,
+            wdr_strength: (wdr.mode != 0).then_some(wdr.manual_strength),
+        })
+    }
+
+    /// Validate and apply all [`ImageSettings`] fields to `/dev/nvt_isp` (`09` §3.5).
+    pub fn apply_image_settings(&self, isp_id: u32, settings: &ImageSettings) -> Result<()> {
+        settings.validate()?;
+        self.set_brightness(isp_id, settings.brightness)?;
+        self.set_contrast(isp_id, settings.contrast)?;
+        self.set_saturation(isp_id, settings.saturation)?;
+        self.set_sharpness(isp_id, settings.sharpness)?;
+        self.set_nr_level(isp_id, settings.nr_2d)?;
+        self.set_3dnr_level(isp_id, settings.nr_3d)?;
+        self.set_sensor_direction(isp_id, settings.mirror, settings.flip)?;
+        self.set_ae_frequency(isp_id, settings.anti_flicker.as_raw())?;
+        self.set_ev(isp_id, settings.ev)?;
+        self.set_wdr(isp_id, settings.wdr_enable, settings.wdr_strength)?;
+        Ok(())
     }
 
     pub(crate) fn ioctl_raw(&self, cmd: u32, arg: *mut libc::c_void) -> Result<()> {
@@ -597,6 +974,14 @@ impl IspControl for IspDevice {
     fn poll_md_sta(&self, isp_id: u32) -> Result<IsptMdSta> {
         IspDevice::poll_md_sta(self, isp_id)
     }
+
+    fn get_image_settings(&self, isp_id: u32) -> Result<ImageSettings> {
+        IspDevice::get_image_settings(self, isp_id)
+    }
+
+    fn apply_image_settings(&self, isp_id: u32, settings: &ImageSettings) -> Result<()> {
+        IspDevice::apply_image_settings(self, isp_id, settings)
+    }
 }
 
 /// Recorded operation on [`MockIspControl`].
@@ -607,12 +992,14 @@ pub enum MockIspOp {
     SetSaturation(u32, u32),
     PollAeStatus(u32),
     PollMdSta(u32),
+    ApplyImageSettings(u32, ImageSettings),
 }
 
 #[derive(Debug)]
 struct MockIspState {
     ae_status: AetStatusRaw,
     md_sta: IsptMdSta,
+    image_settings: ImageSettings,
     ops: Vec<MockIspOp>,
 }
 
@@ -641,6 +1028,7 @@ impl MockIspControl {
             state: Mutex::new(MockIspState {
                 ae_status,
                 md_sta,
+                image_settings: ImageSettings::default(),
                 ops: Vec::new(),
             }),
         }
@@ -728,6 +1116,23 @@ impl IspControl for MockIspControl {
         let mut copy = st.md_sta;
         copy.isp_id = isp_id;
         Ok(copy)
+    }
+
+    fn get_image_settings(&self, _isp_id: u32) -> Result<ImageSettings> {
+        Ok(self
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .image_settings)
+    }
+
+    fn apply_image_settings(&self, isp_id: u32, settings: &ImageSettings) -> Result<()> {
+        settings.validate()?;
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.image_settings = *settings;
+        st.ops
+            .push(MockIspOp::ApplyImageSettings(isp_id, *settings));
+        Ok(())
     }
 }
 
@@ -931,5 +1336,68 @@ mod tests {
                 MockIspOp::PollAeStatus(0),
             ]
         );
+    }
+
+    #[test]
+    fn image_settings_validation_and_mock_roundtrip() {
+        let mut settings = ImageSettings::default();
+        assert!(settings.validate().is_ok());
+
+        // Boundary valid values
+        settings.brightness = 200;
+        settings.contrast = 0;
+        settings.saturation = 150;
+        settings.sharpness = 120;
+        settings.nr_2d = 80;
+        settings.nr_3d = 140;
+        settings.mirror = true;
+        settings.flip = true;
+        settings.anti_flicker = AntiFlicker::Hz60;
+        settings.ev = 32;
+        settings.wdr_enable = true;
+        settings.wdr_strength = Some(128);
+        assert!(settings.validate().is_ok());
+
+        let mock = MockIspControl::default();
+        mock.apply_image_settings(0, &settings).unwrap();
+        assert_eq!(mock.get_image_settings(0).unwrap(), settings);
+        assert_eq!(mock.ops(), vec![MockIspOp::ApplyImageSettings(0, settings)]);
+
+        // Out-of-range rejections
+        let mut bad = settings;
+        bad.brightness = 201;
+        assert!(mock.apply_image_settings(0, &bad).is_err());
+
+        let mut bad_ev = settings;
+        bad_ev.ev = 33;
+        assert!(bad_ev.validate().is_err());
+
+        let mut bad_wdr = settings;
+        bad_wdr.wdr_strength = Some(129);
+        assert!(bad_wdr.validate().is_err());
+
+        // Unchanged after failed apply
+        assert_eq!(mock.get_image_settings(0).unwrap(), settings);
+    }
+
+    #[test]
+    fn anti_flicker_parse_and_wdr_param_zeroed() {
+        for (input, expected) in [
+            ("50", AntiFlicker::Hz50),
+            ("50Hz", AntiFlicker::Hz50),
+            ("60hz", AntiFlicker::Hz60),
+            ("off", AntiFlicker::Off),
+            ("auto", AntiFlicker::Off),
+        ] {
+            assert_eq!(AntiFlicker::parse(input), Some(expected));
+            assert_eq!(AntiFlicker::from_raw(expected.as_raw()), Some(expected));
+        }
+        assert_eq!(AntiFlicker::parse("75hz"), None);
+        assert_eq!(AntiFlicker::from_raw(3), None);
+
+        let wdr = IqtWdrParam::zeroed(0);
+        assert_eq!(std::mem::size_of_val(&wdr), 0x2e8);
+        assert_eq!(wdr.id, 0);
+        assert_eq!(wdr.enable, 0);
     }
 }

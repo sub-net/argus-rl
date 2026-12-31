@@ -14,6 +14,8 @@
 //! - Pan/Tilt PTZ drivers (`PanTiltDriver`: UART MCU, MS32006 I2C, mock)
 //! - Motorized optical zoom & autofocus drivers (`LensMotor`: `/dev/nvt_isp` `nvt_af`/`nvt_mtr_*`, mock)
 //! - Warm-white spotlight PWM controller (`SpotlightPwm`: sysfs `pwmchip0`, mock)
+//! - Hardware reset button monitor (`GPIO 49`, active-low, `ResetButton`)
+//! - Read-only SoC die temperature reader (`/sys/class/thermal/thermal_zone0/temp`, `ThermalSensor`)
 
 pub mod adc;
 pub mod af;
@@ -24,7 +26,9 @@ pub mod light;
 pub mod md;
 pub mod ptz;
 pub mod pwm;
+pub mod reset_button;
 pub mod sensor;
+pub mod thermal;
 pub mod watchdog;
 
 use std::fmt;
@@ -54,17 +58,19 @@ pub use daynight::{
 };
 pub use ircut::{DEFAULT_PULSE_DURATION, IrCutController, IrCutState, MAX_SAFE_PULSE_DURATION};
 pub use isp::{
-    AE_IOC_GET_STATUS, AE_IOC_RLD_CONFIG, AE_IOC_RLD_DTSI, AET_ITEM_FREQUENCY_GET,
-    AET_ITEM_FREQUENCY_SET, AET_STATUS_SIZE, AF_IOC_RLD_DTSI, AWB_IOC_RLD_CONFIG, AWB_IOC_RLD_DTSI,
-    AetStatusRaw, BW_TO_C_DELAY_MS, BW_TO_C_SEQ, C_TO_BW_DELAY_MS, DEFAULT_SATURATION_LV,
-    IQ_IOC_RLD_CONFIG, IQ_IOC_RLD_DTSI, IQT_ITEM_3DNR_LV_GET, IQT_ITEM_3DNR_LV_SET,
-    IQT_ITEM_BRIGHTNESS_LV_GET, IQT_ITEM_BRIGHTNESS_LV_SET, IQT_ITEM_CONTRAST_LV_GET,
-    IQT_ITEM_CONTRAST_LV_SET, IQT_ITEM_IMAGEEFFECT_GET, IQT_ITEM_IMAGEEFFECT_SET,
-    IQT_ITEM_NIGHT_MODE_GET, IQT_ITEM_NIGHT_MODE_SET, IQT_ITEM_NR_LV_GET, IQT_ITEM_NR_LV_SET,
-    IQT_ITEM_SATURATION_LV_GET, IQT_ITEM_SATURATION_LV_SET, IQT_ITEM_SHARPNESS_LV_GET,
-    IQT_ITEM_SHARPNESS_LV_SET, ISP_CFG_INFO_SIZE, ISP_DTSI_INFO_SIZE, ISPT_ITEM_LV_GET,
-    ISPT_ITEM_SENSOR_DIRECTION_GET, ISPT_ITEM_SENSOR_DIRECTION_SET, IspCfgInfo, IspControl,
-    IspDevice, IspDtsiInfo, IspSensorDirection, IspU32Param, MockIspControl, MockIspOp,
+    AE_IOC_GET_STATUS, AE_IOC_RLD_CONFIG, AE_IOC_RLD_DTSI, AET_ITEM_EV_GET, AET_ITEM_EV_SET,
+    AET_ITEM_FREQUENCY_GET, AET_ITEM_FREQUENCY_SET, AET_STATUS_SIZE, AF_IOC_RLD_DTSI,
+    AWB_IOC_RLD_CONFIG, AWB_IOC_RLD_DTSI, AetStatusRaw, AntiFlicker, BW_TO_C_DELAY_MS, BW_TO_C_SEQ,
+    C_TO_BW_DELAY_MS, DEFAULT_AE_EV, DEFAULT_SATURATION_LV, IQ_IOC_RLD_CONFIG, IQ_IOC_RLD_DTSI,
+    IQT_ITEM_3DNR_LV_GET, IQT_ITEM_3DNR_LV_SET, IQT_ITEM_BRIGHTNESS_LV_GET,
+    IQT_ITEM_BRIGHTNESS_LV_SET, IQT_ITEM_CONTRAST_LV_GET, IQT_ITEM_CONTRAST_LV_SET,
+    IQT_ITEM_IMAGEEFFECT_GET, IQT_ITEM_IMAGEEFFECT_SET, IQT_ITEM_NIGHT_MODE_GET,
+    IQT_ITEM_NIGHT_MODE_SET, IQT_ITEM_NR_LV_GET, IQT_ITEM_NR_LV_SET, IQT_ITEM_SATURATION_LV_GET,
+    IQT_ITEM_SATURATION_LV_SET, IQT_ITEM_SHARPNESS_LV_GET, IQT_ITEM_SHARPNESS_LV_SET,
+    IQT_ITEM_WDR_PARAM_GET, IQT_ITEM_WDR_PARAM_SET, IQT_WDR_PARAM_SIZE, ISP_CFG_INFO_SIZE,
+    ISP_DTSI_INFO_SIZE, ISPT_ITEM_LV_GET, ISPT_ITEM_SENSOR_DIRECTION_GET,
+    ISPT_ITEM_SENSOR_DIRECTION_SET, ImageSettings, IqtWdrAutoParam, IqtWdrParam, IspCfgInfo,
+    IspControl, IspDevice, IspDtsiInfo, IspSensorDirection, IspU32Param, MockIspControl, MockIspOp,
     SUPPORT_SOFTWARE_CDS,
 };
 pub use light::{
@@ -95,10 +101,17 @@ pub use pwm::{
     BOOT_PWM5_CHANNEL, BOOT_PWM5_DUTY_NS, BOOT_PWM5_PERIOD_NS, IR_LED_PWM_CHANNEL,
     IR_LED_PWM_PERIOD_NS, IrLedPwm, init_boot_pwm5,
 };
+pub use reset_button::{
+    DEFAULT_RESET_HOLD_DURATION, RESET_BUTTON_GPIO, ResetButton, ResetButtonEvent,
+};
 pub use sensor::{
     DEFAULT_ISP_CFG_DIR, DEFAULT_ISP_DTB_PATH, IspMode, IspProfile, KNOWN_SENSORS, SensorInfo,
     detect_sensor, resolve_isp_cfg_filename, resolve_isp_cfg_path, resolve_isp_profile,
     resolve_os08c10_af_cfg_filename,
+};
+pub use thermal::{
+    MAX_VALID_TEMP_C, MIN_VALID_TEMP_C, THERMAL_ZONE0_TEMP_REL, THERMAL_ZONE0_TYPE_REL,
+    ThermalSensor, parse_thermal_temp_celsius, read_soc_temp_celsius, try_read_soc_temp_celsius,
 };
 pub use watchdog::{
     DEFAULT_WATCHDOG_DEV, WDIOC_GETTIMEOUT, WDIOC_KEEPALIVE, WDIOC_SETTIMEOUT, Watchdog,

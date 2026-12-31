@@ -20,15 +20,16 @@ pub use backend::{HdalBackend, LibHdalBackend};
 pub use direct::{
     DirectIoctlBackend, KernelDev, KernelIoctlRecord, KernelIoctlTransport, LinuxKernelTransport,
     MockKernelTransport, isf_data_to_audioenc_bs, isf_data_to_videoenc_bs,
-    translate_mem_init_config,
+    translate_mem_init_config, translate_mem_init_config_64,
 };
 pub use error::{HdalError, Result};
 pub use mock::{MOCK_AAC_RAW_PAYLOAD, MOCK_JPEG_BYTES, MockBackend, MockOp, build_mock_adts_frame};
 pub use pipeline::{
-    BitstreamGuard, DEFAULT_SNAPSHOT_QUALITY, HdalContext, MemPoolBuilder, MemPools,
-    SnapshotConfig, StartedVideoCap, StartedVideoEnc, StartedVideoProc, VideoCap, VideoCapBind,
-    VideoCapCtrl, VideoCapPath, VideoEnc, VideoEncBind, VideoEncControl, VideoEncPath, VideoProc,
-    VideoProcBind, VideoProcCtrl, VideoProcPath, default_dual_stream_pools,
+    BitstreamGuard, DEFAULT_SNAPSHOT_QUALITY, HdalContext, LiveRateControl, MemPoolBuilder,
+    MemPools, PrivacyMaskController, PrivacyMaskRect, SnapshotConfig, StartedVideoCap,
+    StartedVideoEnc, StartedVideoProc, VideoCap, VideoCapBind, VideoCapCtrl, VideoCapPath,
+    VideoEnc, VideoEncBind, VideoEncControl, VideoEncPath, VideoProc, VideoProcBind,
+    VideoProcControl, VideoProcCtrl, VideoProcPath, default_dual_stream_pools,
     default_dual_stream_with_snapshot_pools, dual_stream_pools_for_sensor, raw_blk_cnt_for_sensor,
 };
 pub use ring::PackData;
@@ -556,5 +557,137 @@ mod tests {
         assert!(uninit_enc < uninit_cap);
         assert!(uninit_cap < uninit_mem);
         assert!(uninit_mem < uninit_common);
+    }
+
+    #[test]
+    fn privacy_mask_controller_lifecycle_and_auto_drop_on_mock() {
+        let mock = MockBackend::new();
+        let ctx = HdalContext::init(mock.clone()).unwrap();
+        let proc = VideoProc::init(&ctx).unwrap();
+        {
+            let masks = proc.privacy_mask_controller(0);
+            masks
+                .set_rect(
+                    0,
+                    PrivacyMaskRect {
+                        x: 50,
+                        y: 60,
+                        width: 200,
+                        height: 150,
+                        color_rgb: 0x0000_0000,
+                        alpha: 255,
+                    },
+                )
+                .unwrap();
+            masks
+                .set_rect(
+                    7,
+                    PrivacyMaskRect {
+                        x: 1000,
+                        y: 500,
+                        width: 300,
+                        height: 200,
+                        color_rgb: 0x00ff_0000,
+                        alpha: 128,
+                    },
+                )
+                .unwrap();
+            assert_eq!(mock.active_privacy_mask_count(), 2);
+            assert_eq!(masks.active_regions().len(), 2);
+            let mask0_path = 0x2400_01e1;
+            let (attr, active) = mock.privacy_mask(mask0_path).unwrap();
+            assert!(active);
+            assert_eq!(attr.position[0].x, 50);
+            assert_eq!(attr.position[2].x, 250);
+            assert_eq!(attr.position[2].y, 210);
+
+            masks.clear(0).unwrap();
+            assert_eq!(mock.active_privacy_mask_count(), 1);
+            assert!(masks.get(0).is_none());
+            // Leaving slot 7 active tests automatic stop+close on Drop.
+        }
+        assert_eq!(mock.active_privacy_mask_count(), 0);
+    }
+
+    #[test]
+    fn live_stream_reconfigure_and_proc_out_frc_on_mock() {
+        use nvt_hdal_sys::{
+            HD_ERR_NOT_START, HD_H265E_CABAC_CODING, HD_H265E_LEVEL_5_0, HD_H265E_MAIN_PROFILE,
+            HdVideoencOutH26x, hd_video_frc_ratio,
+        };
+
+        let mock = MockBackend::with_synthetic_dual_stream(2);
+        let ctx = HdalContext::init(mock.clone()).unwrap();
+        let proc = VideoProc::init(&ctx).unwrap();
+        let enc = VideoEnc::init(&ctx).unwrap();
+
+        let proc_out = proc
+            .open_path(HD_VIDEOPROC_0_IN_0, HD_VIDEOPROC_0_OUT_0)
+            .unwrap();
+        let enc_main = enc
+            .open_path(HD_VIDEOENC_0_IN_0, HD_VIDEOENC_0_OUT_0)
+            .unwrap();
+        enc_main
+            .set_out_h26x(&HdVideoencOutH26x {
+                codec_type: HD_CODEC_TYPE_H265,
+                gop_num: 50,
+                profile: HD_H265E_MAIN_PROFILE,
+                level_idc: HD_H265E_LEVEL_5_0,
+                entropy_mode: HD_H265E_CABAC_CODING,
+                ..Default::default()
+            })
+            .unwrap();
+
+        let proc_ctrl;
+        let enc_ctrl;
+        {
+            let r_proc = proc_out.start().unwrap();
+            let r_enc = enc_main.start_and_mmap().unwrap();
+            proc_ctrl = r_proc.control_handle();
+            enc_ctrl = r_enc.control_handle();
+
+            proc_ctrl.update_out_frc(10, 25).unwrap();
+            assert_eq!(
+                mock.last_out_frc(proc_out.path_id()).unwrap().frc,
+                hd_video_frc_ratio(10, 25)
+            );
+
+            enc_ctrl
+                .reconfigure_stream(
+                    Some(LiveRateControl::cbr(3_000_000, 10)),
+                    Some(20),
+                    Some((10, 25)),
+                )
+                .unwrap();
+            assert_eq!(
+                mock.last_rate_control_cbr(enc_main.path_id())
+                    .unwrap()
+                    .bitrate,
+                3_000_000
+            );
+            assert_eq!(mock.last_gop(enc_main.path_id()), Some(20));
+            assert_eq!(
+                mock.last_in_frc(enc_main.path_id()).unwrap().frc,
+                hd_video_frc_ratio(10, 25)
+            );
+        }
+
+        // After Started guards drop, live control handles cleanly return HD_ERR_NOT_START.
+        assert!(!proc_ctrl.is_active());
+        assert!(!enc_ctrl.is_active());
+        assert!(matches!(
+            proc_ctrl.update_out_frc(5, 25),
+            Err(HdalError::Api {
+                code: HD_ERR_NOT_START,
+                ..
+            })
+        ));
+        assert!(matches!(
+            enc_ctrl.update_rate_control(LiveRateControl::cbr(2_000_000, 15)),
+            Err(HdalError::Api {
+                code: HD_ERR_NOT_START,
+                ..
+            })
+        ));
     }
 }
