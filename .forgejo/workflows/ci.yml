@@ -266,14 +266,14 @@ jobs:
       - name: Mirror release and assets to GitHub
         if: startsWith(github.ref, 'refs/tags/v')
         env:
-          GITHUB_RELEASE_TOKEN: ${{ secrets.GITHUB_RELEASE_TOKEN }}
+          GH_RELEASE_MIRROR_TOKEN: ${{ secrets.GH_RELEASE_MIRROR_TOKEN }}
           RELEASE_TAG: ${{ github.ref_name }}
           CANONICAL_REPO: ${{ github.repository }}
           GH_TARGET_REPO: sub-net/argus-rl
         run: |
           set -euo pipefail
-          if [ -z "${GITHUB_RELEASE_TOKEN:-}" ]; then
-            echo "GITHUB_RELEASE_TOKEN not configured — skipping GitHub release mirror"
+          if [ -z "${GH_RELEASE_MIRROR_TOKEN:-}" ]; then
+            echo "GH_RELEASE_MIRROR_TOKEN not configured — skipping GitHub release mirror"
             exit 0
           fi
           python3 - "$RUNNER_TEMP/argus-rl-${RELEASE_TAG}-armv7-linux-gnueabihf.tar.gz" "$RUNNER_TEMP/IPC_56064M8MP.argus_rl_${RELEASE_TAG#v}.pak" "$RUNNER_TEMP/SHA256SUMS" <<'PY'
@@ -284,7 +284,7 @@ jobs:
           import urllib.parse
           import urllib.request
 
-          token = os.environ["GITHUB_RELEASE_TOKEN"]
+          token = os.environ["GH_RELEASE_MIRROR_TOKEN"]
           tag = os.environ["RELEASE_TAG"]
           gh_repo = os.environ["GH_TARGET_REPO"]
           canonical = os.environ["CANONICAL_REPO"]
