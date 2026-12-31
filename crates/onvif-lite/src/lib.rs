@@ -833,8 +833,10 @@ mod tests {
                 .contains("<faultcode>ter:NotAuthorized</faultcode>")
         );
         assert!(
-            r_401.body.contains("NotAuthorized:"),
-            "Fault reason must include 'NotAuthorized' for zeep clients: {}",
+            r_401
+                .body
+                .contains("NotAuthorized: the security token could not be authenticated"),
+            "Fault reason must include OASIS WS-Security FailedAuthentication phrasing for zeep clients: {}",
             r_401.body
         );
 

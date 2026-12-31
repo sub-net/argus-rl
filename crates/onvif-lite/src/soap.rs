@@ -90,7 +90,7 @@ pub fn fault_not_authorized(ver: SoapVersion) -> OnvifResponse {
         ver,
         true,
         "ter:NotAuthorized",
-        "NotAuthorized: the action requested requires authorization and the sender is not authorized",
+        "NotAuthorized: the security token could not be authenticated or authorized",
         Some(401),
     )
 }
