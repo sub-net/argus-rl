@@ -158,7 +158,7 @@ fn run_live(args: &cli::CliArgs, shutdown: Arc<AtomicBool>) -> Result<(), String
                 return Err(err_msg);
             }
         };
-        return run_live_daemon(
+        let res = run_live_daemon(
             backend,
             args,
             &runtime,
@@ -166,6 +166,9 @@ fn run_live(args: &cli::CliArgs, shutdown: Arc<AtomicBool>) -> Result<(), String
             Some(signal::shutdown_requested),
             |ep| log_listening("direct-ioctl", ep),
         );
+        return recover_runtime_error(res, args, &runtime, signal::shutdown_requested, |ep| {
+            log_listening("direct-ioctl", ep)
+        });
     }
 
     let backend = match LibHdalBackend::load(args.hdal_lib.as_deref()) {
@@ -186,12 +189,149 @@ fn run_live(args: &cli::CliArgs, shutdown: Arc<AtomicBool>) -> Result<(), String
         }
     };
 
-    run_live_daemon(
+    let res = run_live_daemon(
         backend,
         args,
         &runtime,
         shutdown,
         Some(signal::shutdown_requested),
         |ep| log_listening("live", ep),
-    )
+    );
+    recover_runtime_error(res, args, &runtime, signal::shutdown_requested, |ep| {
+        log_listening("live", ep)
+    })
+}
+
+/// If `--recovery-on-hdal-error` is enabled and a fatal runtime error occurs after
+/// bring-up (and was NOT triggered by an external SIGINT/SIGTERM), stay alive in
+/// HTTP-only degraded recovery mode so `:8080` (`/api/v1/diag`, `/api/v1/ota/pak`)
+/// remains stably reachable without a crash-restart loop.
+fn recover_runtime_error<R>(
+    res: Result<(), String>,
+    args: &cli::CliArgs,
+    runtime: &DaemonRuntime,
+    external_stop: fn() -> bool,
+    on_ready: R,
+) -> Result<(), String>
+where
+    R: FnOnce(BoundEndpoints),
+{
+    match res {
+        Ok(()) => Ok(()),
+        Err(err) if args.recovery_on_hdal_error && !external_stop() => {
+            eprintln!(
+                "argus-rl: fatal runtime HDAL error ({err}); switching to degraded recovery mode"
+            );
+            // Use a fresh shutdown flag because the failing pull thread set the
+            // live pipeline's `shutdown` flag to tear down HDAL cleanly.
+            let recovery_shutdown = Arc::new(AtomicBool::new(false));
+            run_degraded_recovery(
+                err,
+                args,
+                runtime,
+                recovery_shutdown,
+                Some(external_stop),
+                on_ready,
+            )
+        }
+        Err(err) => Err(err),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{Read, Write};
+    use std::net::TcpStream;
+    use std::sync::atomic::Ordering;
+    use std::sync::mpsc;
+
+    static TEST_RECOVERY_STOP: AtomicBool = AtomicBool::new(false);
+
+    fn test_stop_flag() -> bool {
+        TEST_RECOVERY_STOP.load(Ordering::Acquire)
+    }
+
+    #[test]
+    fn runtime_error_enters_degraded_recovery_when_enabled_and_not_signaled() {
+        let board = MockBoardDir::create("runtime-recovery", "nvt_sen_imx415").unwrap();
+        let runtime = DaemonRuntime {
+            board_paths: board.board_paths().clone(),
+            diag_paths: board.diag_paths().clone(),
+            ..DaemonRuntime::default()
+        };
+        let args = cli::CliArgs {
+            http_bind: "127.0.0.1:0".parse().unwrap(),
+            recovery_on_hdal_error: true,
+            ..cli::CliArgs::default()
+        };
+
+        // When signal is already requested, do NOT enter recovery.
+        TEST_RECOVERY_STOP.store(true, Ordering::Release);
+        let err = recover_runtime_error(
+            Err("simulated pull error".to_owned()),
+            &args,
+            &runtime,
+            test_stop_flag,
+            |_| panic!("should not start degraded recovery when signal requested"),
+        )
+        .unwrap_err();
+        assert!(err.contains("simulated pull error"));
+
+        // When recovery is disabled, return Err directly.
+        TEST_RECOVERY_STOP.store(false, Ordering::Release);
+        let disabled_args = cli::CliArgs {
+            recovery_on_hdal_error: false,
+            ..args.clone()
+        };
+        assert!(
+            recover_runtime_error(
+                Err("simulated pull error".to_owned()),
+                &disabled_args,
+                &runtime,
+                test_stop_flag,
+                |_| panic!("should not start degraded recovery when flag disabled"),
+            )
+            .is_err()
+        );
+
+        // When recovery is enabled and no signal arrived, hold HTTP stably open in degraded mode!
+        let (tx, rx) = mpsc::channel();
+        let args_run = args.clone();
+        let runtime_run = runtime.clone();
+        let handle = std::thread::spawn(move || {
+            recover_runtime_error(
+                Err("[audio] pull_frame failed: zero size".to_owned()),
+                &args_run,
+                &runtime_run,
+                test_stop_flag,
+                move |ep| {
+                    let _ = tx.send(ep);
+                },
+            )
+        });
+
+        let ep = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(ep.degraded);
+        assert!(ep.rtsp_addr.is_none());
+
+        let mut stream = TcpStream::connect(ep.http_addr).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        stream
+            .write_all(b"GET /healthz HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .unwrap();
+        let mut resp = String::new();
+        stream.read_to_string(&mut resp).unwrap();
+        assert!(resp.contains("\"status\":\"degraded\""), "{resp}");
+        assert!(
+            resp.contains("\"hdal_error\":\"[audio] pull_frame failed: zero size\""),
+            "{resp}"
+        );
+
+        TEST_RECOVERY_STOP.store(true, Ordering::Release);
+        handle.join().unwrap().unwrap();
+        TEST_RECOVERY_STOP.store(false, Ordering::Release);
+    }
 }

@@ -532,8 +532,9 @@ pub fn isf_data_to_videoenc_bs(blob: &IsfDataBlob) -> std::result::Result<HdVide
     })
 }
 
-/// Converts a pulled 176-byte kernel `IsfDataBlob` (`11` §8.3 `[V]`) into an HDAL
-/// `HdAudioBs` (`07` §3.3 `[V]`).
+/// Converts a pulled 176-byte kernel `IsfDataBlob` (`07` §3.3, `11` §8.3 `[V]`) into an HDAL
+/// `HdAudioBs` (`+0x24` codec -> `+0x08`, `+0x30..+0x37` ts u64 -> `+0x10`, `+0x3c` size -> `+0x18`,
+/// `+0x7c` phy_addr -> `+0x20`, `+0x08` h_data -> `+0x24` blk).
 pub fn isf_data_to_audioenc_bs(blob: &IsfDataBlob) -> std::result::Result<HdAudioBs, HdResult> {
     let codec = blob.audio_unit_codec();
     if !matches!(
@@ -547,7 +548,7 @@ pub fn isf_data_to_audioenc_bs(blob: &IsfDataBlob) -> std::result::Result<HdAudi
         p_next: 0,
         acodec_format: codec,
         pad: 0,
-        timestamp: u64::from(blob.audio_timestamp()),
+        timestamp: blob.audio_timestamp(),
         size: blob.audio_size(),
         ddr_id: 0,
         phy_addr: blob.audio_phy_addr(),
@@ -2853,7 +2854,7 @@ impl MockKernelTransport {
         st.pull_queues.entry(wire_out).or_default().push_back(blob);
     }
     /// Enqueues a synthetic 16 kHz mono AAC-LC frame into kernel audioenc wire channel `wire_out`.
-    pub fn enqueue_aac_frame(&self, wire_out: u32, count: u32, ts_us: u32) {
+    pub fn enqueue_aac_frame(&self, wire_out: u32, ts_us: u64) {
         let mut st = self.state.lock().unwrap();
         let payload = crate::mock::MOCK_AAC_RAW_PAYLOAD;
         let pa = st.write_to_ring(wire_out, payload);
@@ -2865,10 +2866,9 @@ impl MockKernelTransport {
         blob.blk = h_data;
         blob.data_sign = ISF_DATA_AUDENC_SIGN;
         blob.set_audio_unit_codec(HD_AUDIO_CODEC_AAC);
-        blob.set_audio_phy_addr(pa);
-        blob.set_audio_size(payload.len() as u32);
         blob.set_audio_timestamp(ts_us);
-        blob.set_audio_count(count);
+        blob.set_audio_size(payload.len() as u32);
+        blob.set_audio_phy_addr(pa);
         st.pull_queues.entry(wire_out).or_default().push_back(blob);
     }
 }
@@ -3690,8 +3690,9 @@ mod tests {
         let transport = MockKernelTransport::new();
         let backend = DirectIoctlBackend::new(transport.clone());
 
-        // Enqueue one 16 kHz mono AAC frame on audioenc wire channel 0 (`0x012f_0000`).
-        transport.enqueue_aac_frame(0x012f_0000, 1, 64_000);
+        // Enqueue one 16 kHz mono AAC frame (64-bit timestamp > 2^32 us to verify hi/lo split!).
+        let test_ts_us: u64 = 0x0000_0002_0000_fa00;
+        transport.enqueue_aac_frame(0x012f_0000, test_ts_us);
         let preset = AudioPreset::default_aac_16k_mono(false);
 
         {
@@ -3724,10 +3725,10 @@ mod tests {
             let _rcap = cap_path.start().unwrap();
             let renc = enc_path.start_and_mmap().unwrap();
 
-            // Pull the AAC frame and verify payload, codec, timestamp, and blk encoding.
+            // Pull the AAC frame and verify payload, codec, 64-bit timestamp, and blk encoding.
             let g = renc.pull_frame(500).unwrap();
             assert_eq!(g.codec(), HD_AUDIO_CODEC_AAC);
-            assert_eq!(g.timestamp_us(), 64_000);
+            assert_eq!(g.timestamp_us(), test_ts_us);
             assert_eq!(
                 g.data().unwrap().as_slices().0,
                 crate::mock::MOCK_AAC_RAW_PAYLOAD

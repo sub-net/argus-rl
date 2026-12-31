@@ -736,7 +736,7 @@ impl IsfDataBlob {
         b
     }
 
-    /// Audio-encoder unit codec ID at `+0x24` (`pad2[2]`; `11` §8.3). `[V]`
+    /// Audio-encoder unit codec ID at `+0x24` (`pad2[2]` -> `HD_AUDIO_BS +0x08`; `07` §3.3, `11` §8.3). `[V]`
     #[inline]
     pub const fn audio_unit_codec(&self) -> u32 {
         self.pad2[2]
@@ -747,48 +747,41 @@ impl IsfDataBlob {
         self.pad2[2] = codec;
     }
 
-    /// Audio-encoder bitstream physical address at `+0x30` (`pad3[0]`; `11` §8.3). `[V]`
+    /// Audio-encoder 64-bit microsecond timestamp at `+0x30..+0x37` (`pad3[0..2]` -> `HD_AUDIO_BS +0x10`;
+    /// `07` §3.3, `11` §8.3). `[V]`
     #[inline]
-    pub const fn audio_phy_addr(&self) -> u32 {
-        self.pad3[0]
+    pub const fn audio_timestamp(&self) -> u64 {
+        (self.pad3[0] as u64) | ((self.pad3[1] as u64) << 32)
     }
 
     #[inline]
-    pub fn set_audio_phy_addr(&mut self, pa: u32) {
-        self.pad3[0] = pa;
+    pub fn set_audio_timestamp(&mut self, ts: u64) {
+        self.pad3[0] = ts as u32;
+        self.pad3[1] = (ts >> 32) as u32;
     }
 
-    /// Audio-encoder bitstream size in bytes at `+0x34` (`pad3[1]`; `11` §8.3). `[V]`
+    /// Audio-encoder bitstream size in bytes at `+0x3c` (`count_hi` -> `HD_AUDIO_BS +0x18`;
+    /// `07` §3.3, `11` §8.3). `[V]`
     #[inline]
     pub const fn audio_size(&self) -> u32 {
-        self.pad3[1]
-    }
-
-    #[inline]
-    pub fn set_audio_size(&mut self, size: u32) {
-        self.pad3[1] = size;
-    }
-
-    /// Audio-encoder timestamp at `+0x3c` (`count_hi`; `11` §8.3). `[V]`
-    #[inline]
-    pub const fn audio_timestamp(&self) -> u32 {
         self.count_hi
     }
 
     #[inline]
-    pub fn set_audio_timestamp(&mut self, ts: u32) {
-        self.count_hi = ts;
+    pub fn set_audio_size(&mut self, size: u32) {
+        self.count_hi = size;
     }
 
-    /// Audio-encoder frame counter at `+0x7c` (`main_phy_addr`; `11` §8.3). `[V]`
+    /// Audio-encoder bitstream physical address at `+0x7c` (`main_phy_addr` -> `HD_AUDIO_BS +0x20`;
+    /// `07` §3.3, `11` §8.3). `[V]`
     #[inline]
-    pub const fn audio_count(&self) -> u32 {
+    pub const fn audio_phy_addr(&self) -> u32 {
         self.main_phy_addr
     }
 
     #[inline]
-    pub fn set_audio_count(&mut self, count: u32) {
-        self.main_phy_addr = count;
+    pub fn set_audio_phy_addr(&mut self, pa: u32) {
+        self.main_phy_addr = pa;
     }
 
     #[inline]
@@ -1298,7 +1291,8 @@ const _: () = {
     assert!(offset_of!(KflowAudioencMaxMem, max_mem_size) == 0x18);
     assert!(audioenc_hdata_to_blk(0x0001_0007) == 0x1201_0007);
     assert!(audioenc_blk_to_hdata(0x1201_0007) == 0x0001_0007);
-    // Audio offsets inside 176-byte `IsfDataBlob` (`11` §8.3)
+    // Audio offsets inside 176-byte `IsfDataBlob` (`07` §3.3, `11` §8.3):
+    // +0x24 codec, +0x30..+0x37 timestamp (u64), +0x3c size, +0x7c phy_addr
     assert!(offset_of!(IsfDataBlob, pad2) + 8 == 0x24);
     assert!(offset_of!(IsfDataBlob, pad3) == 0x30);
     assert!(offset_of!(IsfDataBlob, pad3) + 4 == 0x34);
