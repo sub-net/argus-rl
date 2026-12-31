@@ -6,8 +6,7 @@ use std::time::UNIX_EPOCH;
 use crate::auth::unix_to_utc_ymdhms;
 use crate::types::{
     AudioEncoderConfig, MediaProfile, ONVIF_DEVICE_PATH, ONVIF_MEDIA_PATH, ONVIF_PTZ_PATH,
-    OnvifBackend, OnvifError, OnvifResponse, OnvifVideoEncoding, PtzCapabilities,
-    VideoEncoderConfig,
+    OnvifBackend, OnvifError, OnvifResponse, PtzCapabilities, VideoEncoderConfig,
 };
 use crate::xml::{
     SoapVersion, extract_attr, find_element_inner, find_element_with_attrs, xml_escape,
@@ -91,7 +90,7 @@ pub fn fault_not_authorized(ver: SoapVersion) -> OnvifResponse {
         ver,
         true,
         "ter:NotAuthorized",
-        "The action requested requires authorization and the sender is not authorized",
+        "NotAuthorized: the action requested requires authorization and the sender is not authorized",
         Some(401),
     )
 }
@@ -170,10 +169,13 @@ pub fn dispatch_device<B: OnvifBackend>(
     match action {
         "GetSystemDateAndTime" => handle_get_system_date_and_time(backend, ver),
         "GetCapabilities" => handle_get_capabilities(backend, ver, http_host, action_xml),
+        "GetServiceCapabilities" => handle_device_service_capabilities(ver),
         "GetServices" => handle_get_services(backend, ver, http_host, action_xml),
         "GetDeviceInformation" => handle_get_device_information(backend, ver),
         "GetScopes" => handle_get_scopes(backend, ver),
         "GetHostname" => handle_get_hostname(backend, ver),
+        "GetDNS" => handle_get_dns(ver),
+        "GetNTP" => handle_get_ntp(ver),
         "GetNetworkInterfaces" => handle_get_network_interfaces(backend, ver),
         "SystemReboot" => match backend.system_reboot() {
             Ok(msg) => soap_ok(
@@ -187,6 +189,33 @@ pub fn dispatch_device<B: OnvifBackend>(
         },
         _ => fault_action_not_supported(ver, action),
     }
+}
+
+const DEVICE_SERVICE_CAPS_XML: &str = "<tds:Capabilities><tds:Network IPFilter=\"false\" ZeroConfiguration=\"false\" IPVersion6=\"true\" DynDNS=\"false\" Dot11Configuration=\"false\" HostnameFromDHCP=\"false\" NTP=\"1\" DHCPv6=\"false\"/><tds:Security TLS1.0=\"false\" TLS1.1=\"false\" TLS1.2=\"false\" OnboardKeyGeneration=\"false\" AccessPolicyConfig=\"false\" DefaultAccessPolicy=\"false\" Dot1X=\"false\" RemoteUserHandling=\"false\" X.509Token=\"false\" SAMLToken=\"false\" KerberosToken=\"false\" UsernameToken=\"true\" HttpDigest=\"false\" RELToken=\"false\"/><tds:System DiscoveryResolve=\"false\" DiscoveryBye=\"false\" RemoteDiscovery=\"false\" SystemBackup=\"false\" SystemLogging=\"false\" FirmwareUpgrade=\"false\" HttpFirmwareUpgrade=\"false\" HttpSystemBackup=\"false\" HttpSystemLogging=\"false\" HttpSupportInformation=\"false\"/></tds:Capabilities>";
+const MEDIA_SERVICE_CAPS_XML: &str = "<trt:Capabilities SnapshotUri=\"true\" Rotation=\"false\" VideoSourceMode=\"false\" OSD=\"false\" TemporaryOSDText=\"false\" EXICompression=\"false\"><trt:ProfileCapabilities MaximumNumberOfProfiles=\"4\"/><trt:StreamingCapabilities RTPMulticast=\"false\" RTP_TCP=\"true\" RTP_RTSP_TCP=\"true\" NonAggregateControl=\"false\" NoRTSPStreaming=\"false\"/></trt:Capabilities>";
+const PTZ_SERVICE_CAPS_XML: &str = "<tptz:Capabilities EFlip=\"false\" Reverse=\"false\" GetCompatibleConfigurations=\"false\" MoveStatus=\"true\" StatusPosition=\"true\"/>";
+
+fn handle_device_service_capabilities(ver: SoapVersion) -> OnvifResponse {
+    soap_ok(
+        ver,
+        &format!(
+            "<tds:GetServiceCapabilitiesResponse>{DEVICE_SERVICE_CAPS_XML}</tds:GetServiceCapabilitiesResponse>"
+        ),
+    )
+}
+
+fn handle_get_dns(ver: SoapVersion) -> OnvifResponse {
+    soap_ok(
+        ver,
+        "<tds:GetDNSResponse><tds:DNSInformation><tt:FromDHCP>true</tt:FromDHCP></tds:DNSInformation></tds:GetDNSResponse>",
+    )
+}
+
+fn handle_get_ntp(ver: SoapVersion) -> OnvifResponse {
+    soap_ok(
+        ver,
+        "<tds:GetNTPResponse><tds:NTPInformation><tt:FromDHCP>true</tt:FromDHCP></tds:NTPInformation></tds:GetNTPResponse>",
+    )
 }
 
 fn handle_get_system_date_and_time<B: OnvifBackend>(
@@ -281,7 +310,10 @@ fn handle_get_services<B: OnvifBackend>(
         "<tds:Service><tds:Namespace>{NS_TDS}</tds:Namespace><tds:XAddr>{base}{ONVIF_DEVICE_PATH}</tds:XAddr>"
     );
     if include_cap {
-        out.push_str("<tds:Capabilities><tds:Capabilities><tds:Network IPFilter=\"false\" ZeroConfiguration=\"false\" IPVersion6=\"true\" DynDNS=\"false\"/><tds:Security TLS1.0=\"false\" TLS1.1=\"false\" TLS1.2=\"false\" OnboardKeyGeneration=\"false\" AccessPolicyConfig=\"false\" UsernameToken=\"true\" HttpDigest=\"false\"/><tds:System DiscoveryResolve=\"false\" DiscoveryBye=\"false\" RemoteDiscovery=\"false\" SystemBackup=\"false\" SystemLogging=\"false\" FirmwareUpgrade=\"false\"/></tds:Capabilities></tds:Capabilities>");
+        let _ = write!(
+            out,
+            "<tds:Capabilities>{DEVICE_SERVICE_CAPS_XML}</tds:Capabilities>"
+        );
     }
     out.push_str(
         "<tds:Version><tt:Major>2</tt:Major><tt:Minor>60</tt:Minor></tds:Version></tds:Service>",
@@ -293,7 +325,10 @@ fn handle_get_services<B: OnvifBackend>(
         "<tds:Service><tds:Namespace>{NS_TRT}</tds:Namespace><tds:XAddr>{base}{ONVIF_MEDIA_PATH}</tds:XAddr>"
     );
     if include_cap {
-        out.push_str("<tds:Capabilities><trt:Capabilities SnapshotUri=\"true\" Rotation=\"false\" VideoSourceMode=\"false\" OSD=\"false\"><trt:ProfileCapabilities MaximumNumberOfProfiles=\"4\"/><trt:StreamingCapabilities RTPMulticast=\"false\" RTP_TCP=\"true\" RTP_RTSP_TCP=\"true\"/></trt:Capabilities></tds:Capabilities>");
+        let _ = write!(
+            out,
+            "<tds:Capabilities>{MEDIA_SERVICE_CAPS_XML}</tds:Capabilities>"
+        );
     }
     out.push_str(
         "<tds:Version><tt:Major>2</tt:Major><tt:Minor>60</tt:Minor></tds:Version></tds:Service>",
@@ -306,7 +341,10 @@ fn handle_get_services<B: OnvifBackend>(
             "<tds:Service><tds:Namespace>{NS_TPTZ}</tds:Namespace><tds:XAddr>{base}{ONVIF_PTZ_PATH}</tds:XAddr>"
         );
         if include_cap {
-            out.push_str("<tds:Capabilities><tptz:Capabilities EFlip=\"false\" Reverse=\"false\" GetCompatibleConfigurations=\"false\" MoveStatus=\"true\" StatusPosition=\"true\"/></tds:Capabilities>");
+            let _ = write!(
+                out,
+                "<tds:Capabilities>{PTZ_SERVICE_CAPS_XML}</tds:Capabilities>"
+            );
         }
         out.push_str("<tds:Version><tt:Major>2</tt:Major><tt:Minor>60</tt:Minor></tds:Version></tds:Service>");
     }
@@ -397,20 +435,39 @@ pub fn dispatch_media<B: OnvifBackend>(
     action_xml: &str,
 ) -> OnvifResponse {
     match action {
+        "GetServiceCapabilities" => handle_media_service_capabilities(ver),
         "GetProfiles" => handle_get_profiles(backend, ver),
         "GetProfile" => handle_get_profile(backend, ver, action_xml),
         "GetStreamUri" => handle_get_stream_uri(backend, ver, http_host, action_xml),
         "GetSnapshotUri" => handle_get_snapshot_uri(backend, ver, http_host, action_xml),
         "GetVideoSources" => handle_get_video_sources(backend, ver),
         "GetVideoSourceConfigurations" => handle_get_video_source_configurations(backend, ver),
+        "GetVideoSourceConfiguration" => {
+            handle_get_video_source_configuration(backend, ver, action_xml)
+        }
         "GetVideoEncoderConfigurations" => handle_get_video_encoder_configurations(backend, ver),
+        "GetVideoEncoderConfiguration" => {
+            handle_get_video_encoder_configuration(backend, ver, action_xml)
+        }
         "GetVideoEncoderConfigurationOptions" => {
             handle_get_video_encoder_configuration_options(backend, ver)
         }
         "GetAudioSources" => handle_get_audio_sources(backend, ver),
         "GetAudioEncoderConfigurations" => handle_get_audio_encoder_configurations(backend, ver),
+        "GetAudioEncoderConfiguration" => {
+            handle_get_audio_encoder_configuration(backend, ver, action_xml)
+        }
         _ => fault_action_not_supported(ver, action),
     }
+}
+
+fn handle_media_service_capabilities(ver: SoapVersion) -> OnvifResponse {
+    soap_ok(
+        ver,
+        &format!(
+            "<trt:GetServiceCapabilitiesResponse>{MEDIA_SERVICE_CAPS_XML}</trt:GetServiceCapabilitiesResponse>"
+        ),
+    )
 }
 
 fn find_profile<'a>(profiles: &'a [MediaProfile], token: &str) -> Option<&'a MediaProfile> {
@@ -426,27 +483,18 @@ fn write_video_source_cfg(out: &mut String, p: &MediaProfile, max_w: u32, max_h:
 }
 
 fn write_video_encoder_cfg(out: &mut String, tag: &str, enc: &VideoEncoderConfig) {
-    let codec = enc.encoding.as_onvif_str();
+    // ONVIF Media v10 (`trt`) XSD `tt:VideoEncoding` permits only JPEG | MPEG4 | H264.
+    let codec = enc.encoding.as_media_v10_str();
     let _ = write!(
         out,
-        "<{tag} token=\"{}\"><tt:Name>{}</tt:Name><tt:UseCount>1</tt:UseCount><tt:Encoding>{codec}</tt:Encoding><tt:Resolution><tt:Width>{}</tt:Width><tt:Height>{}</tt:Height></tt:Resolution><tt:Quality>4</tt:Quality><tt:RateControl><tt:FrameRateLimit>{}</tt:FrameRateLimit><tt:EncodingInterval>1</tt:EncodingInterval><tt:BitrateLimit>{}</tt:BitrateLimit></tt:RateControl>",
+        "<{tag} token=\"{}\"><tt:Name>{}</tt:Name><tt:UseCount>1</tt:UseCount><tt:Encoding>{codec}</tt:Encoding><tt:Resolution><tt:Width>{}</tt:Width><tt:Height>{}</tt:Height></tt:Resolution><tt:Quality>4</tt:Quality><tt:RateControl><tt:FrameRateLimit>{}</tt:FrameRateLimit><tt:EncodingInterval>1</tt:EncodingInterval><tt:BitrateLimit>{}</tt:BitrateLimit></tt:RateControl><tt:H264><tt:GovLength>{}</tt:GovLength><tt:H264Profile>Main</tt:H264Profile></tt:H264><tt:Multicast><tt:Address><tt:Type>IPv4</tt:Type><tt:IPv4Address>0.0.0.0</tt:IPv4Address></tt:Address><tt:Port>0</tt:Port><tt:TTL>0</tt:TTL><tt:AutoStart>false</tt:AutoStart></tt:Multicast><tt:SessionTimeout>PT60S</tt:SessionTimeout></{tag}>",
         xml_escape(&enc.token),
         xml_escape(&enc.name),
         enc.width,
         enc.height,
         enc.fps,
         enc.bitrate_kbps,
-    );
-    if enc.encoding == OnvifVideoEncoding::H264 {
-        let _ = write!(
-            out,
-            "<tt:H264><tt:GovLength>{}</tt:GovLength><tt:H264Profile>Main</tt:H264Profile></tt:H264>",
-            enc.gop
-        );
-    }
-    let _ = write!(
-        out,
-        "<tt:Multicast><tt:Address><tt:Type>IPv4</tt:Type><tt:IPv4Address>0.0.0.0</tt:IPv4Address></tt:Address><tt:Port>0</tt:Port><tt:TTL>0</tt:TTL><tt:AutoStart>false</tt:AutoStart></tt:Multicast><tt:SessionTimeout>PT60S</tt:SessionTimeout></{tag}>"
+        enc.gop,
     );
 }
 
@@ -656,6 +704,36 @@ fn handle_get_video_source_configurations<B: OnvifBackend>(
     soap_ok(ver, &xml)
 }
 
+fn handle_get_video_source_configuration<B: OnvifBackend>(
+    backend: &B,
+    ver: SoapVersion,
+    action_xml: &str,
+) -> OnvifResponse {
+    let Some(token) = find_element_inner(action_xml, "ConfigurationToken").map(str::trim) else {
+        return fault_invalid_arg(ver, "Missing ConfigurationToken");
+    };
+    if token != "vsrc_cfg_0" {
+        return soap_fault(
+            ver,
+            true,
+            "ter:NoConfig",
+            &format!("VideoSourceConfiguration '{token}' not found"),
+            None,
+        );
+    }
+    let profiles = backend.media_profiles();
+    let (max_w, max_h) = max_sensor_dims(&profiles);
+    let src_token = profiles
+        .first()
+        .map_or("video_source_0", |p| p.video_source_token.as_str());
+    let xml = format!(
+        "<trt:GetVideoSourceConfigurationResponse><trt:Configuration token=\"vsrc_cfg_0\"><tt:Name>VideoSourceConfig0</tt:Name><tt:UseCount>{}</tt:UseCount><tt:SourceToken>{}</tt:SourceToken><tt:Bounds x=\"0\" y=\"0\" width=\"{max_w}\" height=\"{max_h}\"/></trt:Configuration></trt:GetVideoSourceConfigurationResponse>",
+        profiles.len().max(1),
+        xml_escape(src_token)
+    );
+    soap_ok(ver, &xml)
+}
+
 fn handle_get_video_encoder_configurations<B: OnvifBackend>(
     backend: &B,
     ver: SoapVersion,
@@ -667,6 +745,60 @@ fn handle_get_video_encoder_configurations<B: OnvifBackend>(
         write_video_encoder_cfg(&mut out, "trt:Configurations", &p.video_encoder);
     }
     out.push_str("</trt:GetVideoEncoderConfigurationsResponse>");
+    soap_ok(ver, &out)
+}
+
+fn handle_get_video_encoder_configuration<B: OnvifBackend>(
+    backend: &B,
+    ver: SoapVersion,
+    action_xml: &str,
+) -> OnvifResponse {
+    let Some(token) = find_element_inner(action_xml, "ConfigurationToken").map(str::trim) else {
+        return fault_invalid_arg(ver, "Missing ConfigurationToken");
+    };
+    let profiles = backend.media_profiles();
+    let Some(p) = profiles.iter().find(|p| p.video_encoder.token == token) else {
+        return soap_fault(
+            ver,
+            true,
+            "ter:NoConfig",
+            &format!("VideoEncoderConfiguration '{token}' not found"),
+            None,
+        );
+    };
+    let mut out = String::with_capacity(768);
+    out.push_str("<trt:GetVideoEncoderConfigurationResponse>");
+    write_video_encoder_cfg(&mut out, "trt:Configuration", &p.video_encoder);
+    out.push_str("</trt:GetVideoEncoderConfigurationResponse>");
+    soap_ok(ver, &out)
+}
+
+fn handle_get_audio_encoder_configuration<B: OnvifBackend>(
+    backend: &B,
+    ver: SoapVersion,
+    action_xml: &str,
+) -> OnvifResponse {
+    let Some(token) = find_element_inner(action_xml, "ConfigurationToken").map(str::trim) else {
+        return fault_invalid_arg(ver, "Missing ConfigurationToken");
+    };
+    let profiles = backend.media_profiles();
+    let Some(aenc) = profiles
+        .iter()
+        .filter_map(|p| p.audio_encoder.as_ref())
+        .find(|a| a.token == token)
+    else {
+        return soap_fault(
+            ver,
+            true,
+            "ter:NoConfig",
+            &format!("AudioEncoderConfiguration '{token}' not found"),
+            None,
+        );
+    };
+    let mut out = String::with_capacity(512);
+    out.push_str("<trt:GetAudioEncoderConfigurationResponse>");
+    write_audio_encoder_cfg(&mut out, "trt:Configuration", aenc);
+    out.push_str("</trt:GetAudioEncoderConfigurationResponse>");
     soap_ok(ver, &out)
 }
 
@@ -736,6 +868,12 @@ pub fn dispatch_ptz<B: OnvifBackend>(
     }
 
     match action {
+        "GetServiceCapabilities" => soap_ok(
+            ver,
+            &format!(
+                "<tptz:GetServiceCapabilitiesResponse>{PTZ_SERVICE_CAPS_XML}</tptz:GetServiceCapabilitiesResponse>"
+            ),
+        ),
         "GetConfigurations" => {
             let mut out = String::with_capacity(768);
             out.push_str("<tptz:GetConfigurationsResponse>");

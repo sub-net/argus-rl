@@ -73,6 +73,16 @@ impl OnvifVideoEncoding {
             Self::H264 => "H264",
         }
     }
+
+    /// XSD-compliant `tt:VideoEncoding` enum for ONVIF Media v10 (Profile S), which
+    /// permits only `JPEG | MPEG4 | H264` (`H265` belongs to Media2 / Profile T; RTSP
+    /// SDP carries the actual wire codec).
+    #[inline]
+    pub const fn as_media_v10_str(self) -> &'static str {
+        match self {
+            Self::H265 | Self::H264 => "H264",
+        }
+    }
 }
 
 /// Video encoder parameters for an ONVIF Media profile.

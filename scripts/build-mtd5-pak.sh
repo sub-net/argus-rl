@@ -17,7 +17,7 @@ REPO_ROOT="$(CDPATH='' cd -- "$SCRIPT_DIR/.." && pwd)"
 
 BIN_DIR="$REPO_ROOT/target/armv7-unknown-linux-gnueabihf/release"
 NVT_PAK="$REPO_ROOT/target/release/nvt-pak"
-VERSION="v0.6.0"
+VERSION="v0.6.1"
 OUT_DIR="$REPO_ROOT/target/pak"
 BOARD_VER="0x4002"
 AUTH_ENV=""

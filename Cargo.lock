@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "argus-rl"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "libc",
  "nvt-board",
@@ -16,7 +16,7 @@ dependencies = [
 
 [[package]]
 name = "hdal-smoke"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "libc",
  "nvt-board",
@@ -31,14 +31,14 @@ checksum = "8cccbe505377e09edd634cc071be482879f2a2c6e8503a71693da34dba924308"
 
 [[package]]
 name = "nvt-board"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "libc",
 ]
 
 [[package]]
 name = "nvt-hdal"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "libc",
  "nvt-hdal-sys",
@@ -46,19 +46,19 @@ dependencies = [
 
 [[package]]
 name = "nvt-hdal-sys"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "libc",
 ]
 
 [[package]]
 name = "nvt-pak"
-version = "0.6.0"
+version = "0.6.1"
 
 [[package]]
 name = "onvif-lite"
-version = "0.6.0"
+version = "0.6.1"
 
 [[package]]
 name = "rtsp-server"
-version = "0.6.0"
+version = "0.6.1"

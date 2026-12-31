@@ -470,7 +470,7 @@ mod tests {
         );
         assert!(!r_cap.body.contains("/onvif/ptz_service"));
 
-        // GetServices omits PTZ on fixed camera
+        // GetServices omits PTZ on fixed camera & matches GetServiceCapabilities (DEVICE-1-1-19)
         let r_svc = call(
             ONVIF_DEVICE_PATH,
             "192.0.2.10:8080",
@@ -481,6 +481,61 @@ mod tests {
         );
         assert_eq!(r_svc.status, 200);
         assert!(!r_svc.body.contains("ver20/ptz/wsdl"));
+
+        let r_dev_caps = call(
+            ONVIF_DEVICE_PATH,
+            "192.0.2.10:8080",
+            &soap12("", "<tds:GetServiceCapabilities/>"),
+        );
+        assert_eq!(r_dev_caps.status, 200);
+        let dev_caps_inner = r_dev_caps
+            .body
+            .split("<tds:GetServiceCapabilitiesResponse>")
+            .nth(1)
+            .unwrap()
+            .split("</tds:GetServiceCapabilitiesResponse>")
+            .next()
+            .unwrap();
+        assert!(
+            r_svc.body.contains(dev_caps_inner),
+            "Device GetServices embedded caps must match GetServiceCapabilities"
+        );
+
+        let r_media_caps = call(
+            ONVIF_MEDIA_PATH,
+            "192.0.2.10:8080",
+            &soap12("", "<trt:GetServiceCapabilities/>"),
+        );
+        assert_eq!(r_media_caps.status, 200);
+        let media_caps_inner = r_media_caps
+            .body
+            .split("<trt:GetServiceCapabilitiesResponse>")
+            .nth(1)
+            .unwrap()
+            .split("</trt:GetServiceCapabilitiesResponse>")
+            .next()
+            .unwrap();
+        assert!(
+            r_svc.body.contains(media_caps_inner),
+            "Media GetServices embedded caps must match GetServiceCapabilities"
+        );
+
+        // GetDNS & GetNTP (LOCAL-NETWORK-GET-DNS / LOCAL-NETWORK-GET-NTP)
+        let r_dns = call(
+            ONVIF_DEVICE_PATH,
+            "192.0.2.10:8080",
+            &soap12("", "<tds:GetDNS/>"),
+        );
+        assert_eq!(r_dns.status, 200);
+        assert!(r_dns.body.contains("<tt:FromDHCP>true</tt:FromDHCP>"));
+
+        let r_ntp = call(
+            ONVIF_DEVICE_PATH,
+            "192.0.2.10:8080",
+            &soap12("", "<tds:GetNTP/>"),
+        );
+        assert_eq!(r_ntp.status, 200);
+        assert!(r_ntp.body.contains("<tt:FromDHCP>true</tt:FromDHCP>"));
 
         // GetScopes, GetHostname, GetNetworkInterfaces, SystemReboot
         let r_scopes = call(
@@ -534,10 +589,41 @@ mod tests {
         assert_eq!(r_profs.status, 200);
         assert!(r_profs.body.contains("token=\"profile_main\""));
         assert!(r_profs.body.contains("token=\"profile_sub\""));
-        assert!(r_profs.body.contains("<tt:Encoding>H265</tt:Encoding>"));
+        // Media v10 XSD `tt:VideoEncoding` permits only JPEG | MPEG4 | H264 (never H265).
+        assert!(!r_profs.body.contains("<tt:Encoding>H265</tt:Encoding>"));
         assert!(r_profs.body.contains("<tt:Encoding>H264</tt:Encoding>"));
+        assert!(
+            r_profs
+                .body
+                .contains("<tt:H264Profile>Main</tt:H264Profile>")
+        );
         assert!(r_profs.body.contains("<tt:Encoding>AAC</tt:Encoding>"));
         assert!(!r_profs.body.contains("PTZConfiguration"));
+
+        // Singular GetVideoEncoderConfiguration (LOCAL-MEDIA-S-ENCODER-CONFIG-CONSISTENT)
+        let r_vec = call(
+            ONVIF_MEDIA_PATH,
+            "192.0.2.10:8080",
+            &soap12(
+                "",
+                "<trt:GetVideoEncoderConfiguration><trt:ConfigurationToken>venc_main</trt:ConfigurationToken></trt:GetVideoEncoderConfiguration>",
+            ),
+        );
+        assert_eq!(r_vec.status, 200);
+        assert!(r_vec.body.contains("token=\"venc_main\""));
+        assert!(r_vec.body.contains("<tt:Width>3840</tt:Width>"));
+        assert!(r_vec.body.contains("<tt:Encoding>H264</tt:Encoding>"));
+
+        let r_vec_miss = call(
+            ONVIF_MEDIA_PATH,
+            "192.0.2.10:8080",
+            &soap12(
+                "",
+                "<trt:GetVideoEncoderConfiguration><trt:ConfigurationToken>missing</trt:ConfigurationToken></trt:GetVideoEncoderConfiguration>",
+            ),
+        );
+        assert_eq!(r_vec_miss.status, 400);
+        assert!(r_vec_miss.body.contains("ter:NoConfig"));
 
         let r_bad_prof = call(
             ONVIF_MEDIA_PATH,
@@ -653,7 +739,14 @@ mod tests {
         let r_svc = call(ONVIF_DEVICE_PATH, &soap12("", "<tds:GetServices/>"));
         assert!(r_svc.body.contains("http://www.onvif.org/ver20/ptz/wsdl"));
 
-        // PTZ GetConfigurations, GetNodes, GetStatus
+        // PTZ GetServiceCapabilities, GetConfigurations, GetNodes, GetStatus
+        let r_ptz_caps = call(
+            ONVIF_PTZ_PATH,
+            &soap12("", "<tptz:GetServiceCapabilities/>"),
+        );
+        assert_eq!(r_ptz_caps.status, 200);
+        assert!(r_ptz_caps.body.contains("MoveStatus=\"true\""));
+
         let r_cfg = call(ONVIF_PTZ_PATH, &soap12("", "<tptz:GetConfigurations/>"));
         assert_eq!(r_cfg.status, 200);
         assert!(r_cfg.body.contains("token=\"ptz_cfg_0\""));
@@ -739,16 +832,33 @@ mod tests {
                 .body
                 .contains("<faultcode>ter:NotAuthorized</faultcode>")
         );
+        assert!(
+            r_401.body.contains("NotAuthorized:"),
+            "Fault reason must include 'NotAuthorized' for zeep clients: {}",
+            r_401.body
+        );
 
-        // SOAP 1.1 PasswordText auth works & unknown action returns HTTP 500 ActionNotSupported
+        // Cleartext PasswordText MUST be rejected (ONVIF SECURITY-1-1-1)
         let pt_hdr = r#"<wsse:Security><wsse:UsernameToken><wsse:Username>admin</wsse:Username><wsse:Password Type="http://docs.oasis-open.org/wss/2004/01/oasis-200401-wss-username-token-profile-1.0#PasswordText">secret</wsse:Password></wsse:UsernameToken></wsse:Security>"#;
-        let r_unk = svc.handle_http(&OnvifRequest {
+        let r_pt = svc.handle_http(&OnvifRequest {
             path: ONVIF_DEVICE_PATH,
             host: "192.0.2.10:8080",
             content_type: Some("text/xml"),
             soap_action: None,
             authorization: None,
-            body: &soap11(pt_hdr, "<tds:DoesNotExist/>"),
+            body: &soap11(pt_hdr, "<tds:GetDeviceInformation/>"),
+        });
+        assert_eq!(r_pt.status, 401);
+        assert!(r_pt.body.contains("ter:NotAuthorized"));
+
+        // SOAP 1.1 Basic auth works & unknown action returns HTTP 500 ActionNotSupported
+        let r_unk = svc.handle_http(&OnvifRequest {
+            path: ONVIF_DEVICE_PATH,
+            host: "192.0.2.10:8080",
+            content_type: Some("text/xml"),
+            soap_action: None,
+            authorization: Some("Basic YWRtaW46c2VjcmV0"),
+            body: &soap11("", "<tds:DoesNotExist/>"),
         });
         assert_eq!(r_unk.status, 500);
         assert!(

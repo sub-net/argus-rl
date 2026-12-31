@@ -176,58 +176,56 @@ fn verify_username_token(
     let pass = xml_unescape(raw_pass.trim());
 
     let pass_type = extract_attr(pass_attrs, "Type").unwrap_or("");
+    // ONVIF Security / SECURITY-1-1-1: reject cleartext PasswordText in WS-UsernameToken;
+    // require PasswordDigest (either explicit #PasswordDigest or omitted Type with Nonce+Created).
+    if pass_type.ends_with("#PasswordText") {
+        return false;
+    }
     let is_digest = pass_type.ends_with("#PasswordDigest")
         || (pass_type.is_empty()
             && find_element_inner(ut_xml, "Nonce").is_some()
             && find_element_inner(ut_xml, "Created").is_some());
-    let is_text = pass_type.ends_with("#PasswordText") || (pass_type.is_empty() && !is_digest);
 
-    if is_digest {
-        let Some(nonce_b64) = find_element_inner(ut_xml, "Nonce") else {
-            return false;
-        };
-        let Some(created_raw) = find_element_inner(ut_xml, "Created") else {
-            return false;
-        };
-        let created = created_raw.trim();
-        let Some(created_unix) = parse_iso8601_utc(created) else {
-            return false;
-        };
-        let Some(nonce_bytes) = base64_decode(nonce_b64.trim()) else {
-            return false;
-        };
-        if nonce_bytes.is_empty() || nonce_bytes.len() > 128 {
-            return false;
-        }
-
-        if now_unix >= UNSYNCED_CLOCK_THRESHOLD
-            && now_unix.abs_diff(created_unix) > ws_cfg.max_clock_skew_secs
-        {
-            return false;
-        }
-
-        let expected_digest = compute_password_digest(&nonce_bytes, created, &creds.password);
-        let user_ok = ct_eq(creds.username.as_bytes(), user.as_bytes());
-        let pass_ok = ct_eq(expected_digest.as_bytes(), pass.as_bytes());
-        if !(user_ok && pass_ok) {
-            return false;
-        }
-        // Only insert into replay cache after cryptographic verification succeeds.
-        let stamp = if now_unix >= UNSYNCED_CLOCK_THRESHOLD {
-            now_unix
-        } else {
-            created_unix
-        };
-        return replay_cache.check_and_insert(&nonce_bytes, stamp);
+    if !is_digest {
+        return false;
     }
 
-    if is_text {
-        let user_ok = ct_eq(creds.username.as_bytes(), user.as_bytes());
-        let pass_ok = ct_eq(creds.password.as_bytes(), pass.as_bytes());
-        return user_ok && pass_ok;
+    let Some(nonce_b64) = find_element_inner(ut_xml, "Nonce") else {
+        return false;
+    };
+    let Some(created_raw) = find_element_inner(ut_xml, "Created") else {
+        return false;
+    };
+    let created = created_raw.trim();
+    let Some(created_unix) = parse_iso8601_utc(created) else {
+        return false;
+    };
+    let Some(nonce_bytes) = base64_decode(nonce_b64.trim()) else {
+        return false;
+    };
+    if nonce_bytes.is_empty() || nonce_bytes.len() > 128 {
+        return false;
     }
 
-    false
+    if now_unix >= UNSYNCED_CLOCK_THRESHOLD
+        && now_unix.abs_diff(created_unix) > ws_cfg.max_clock_skew_secs
+    {
+        return false;
+    }
+
+    let expected_digest = compute_password_digest(&nonce_bytes, created, &creds.password);
+    let user_ok = ct_eq(creds.username.as_bytes(), user.as_bytes());
+    let pass_ok = ct_eq(expected_digest.as_bytes(), pass.as_bytes());
+    if !(user_ok && pass_ok) {
+        return false;
+    }
+    // Only insert into replay cache after cryptographic verification succeeds.
+    let stamp = if now_unix >= UNSYNCED_CLOCK_THRESHOLD {
+        now_unix
+    } else {
+        created_unix
+    };
+    replay_cache.check_and_insert(&nonce_bytes, stamp)
 }
 
 /// Parse an ISO 8601 timestamp (`YYYY-MM-DDTHH:MM:SS[.frac][Z|+HH:MM|-HH:MM]`) to Unix seconds.
