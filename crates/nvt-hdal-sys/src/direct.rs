@@ -71,9 +71,10 @@ pub const ISF_PORT_STATE_RUN: u32 = 2;
 /// Maximum struct payload size accepted by `isf_flow_drv_ioctl` (`11` §2.5). `[V]`
 pub const ISF_FLOW_MAX_STRUCT_SIZE: usize = 0x1000;
 
-/// FOURCC tags inside 176-byte `ISF_DATA` blobs (`03` §3.3). `[V]`
+/// FOURCC tags inside 176-byte `ISF_DATA` blobs (`03` §3.3, `11` §8.3). `[V]`
 pub const ISF_DATA_SIGN: u32 = 0x4446_5349; // "ISFD"
 pub const ISF_DATA_VDOENC_SIGN: u32 = 0x4d54_4556; // "VETM"
+pub const ISF_DATA_AUDENC_SIGN: u32 = 0x434e_4541; // "AENC"
 pub const ISF_DATA_SLICE_SIGN: u32 = 0x4349_4c53; // "SLIC"
 
 // ---------------------------------------------------------------------------
@@ -209,6 +210,49 @@ pub const ISF_PARAM_VDO_INFO: u32 = 0x1011;
 pub const ISF_PARAM_VDO_WIN: u32 = 0x1012;
 pub const ISF_PARAM_VDO_FPS: u32 = 0x1013;
 pub const ISF_PARAM_VDO_SRC: u32 = 0x101f;
+pub const ISF_PARAM_AUD_MAX_FRAME: u32 = 0x1020;
+pub const ISF_PARAM_AUD_FRAME: u32 = 0x1021;
+pub const ISF_PARAM_AUD_FPS: u32 = 0x1023;
+
+// ---------------------------------------------------------------------------
+// `kflow_audiocap` (`0x12b`) & `kflow_audioenc` (`0x12f`) kernel param IDs (`07` §3, `11` §8) `[V]`
+// ---------------------------------------------------------------------------
+
+pub const AUDCAP_PARAM_VOLUME: u32 = 0x19001;
+pub const AUDCAP_PARAM_MONO_SEL: u32 = 0x19003;
+pub const AUDCAP_PARAM_FRAME_NUM_MAX: u32 = 0x19005;
+pub const AUDCAP_PARAM_FRAME_SAMPLE: u32 = 0x19010;
+pub const AUDCAP_PARAM_OUT_AEC: u32 = 0x19011;
+pub const AUDCAP_PARAM_OUT_ANR: u32 = 0x19012;
+pub const AUDCAP_PARAM_BUFINFO_PHY_ADDR: u32 = 0x19014;
+pub const AUDCAP_PARAM_BUFINFO_BUF_SIZE: u32 = 0x19015;
+pub const AUDCAP_PARAM_FRAME_SAMPLE_MAX: u32 = 0x19016;
+pub const AUDCAP_PARAM_DUAL_MONO: u32 = 0x19018;
+pub const AUDCAP_PARAM_AEC_MAX: u32 = 0x19019;
+
+pub const AUDENC_PARAM_CODEC: u32 = 0xf000;
+pub const AUDENC_PARAM_CHANNELS: u32 = 0xf002;
+pub const AUDENC_PARAM_SAMPLE_RATE: u32 = 0xf003;
+pub const AUDENC_PARAM_SAMPLE_BIT: u32 = 0xf004;
+pub const AUDENC_PARAM_AAC_ADTS: u32 = 0xf005;
+pub const AUDENC_PARAM_REC_FORMAT: u32 = 0xf007;
+pub const AUDENC_PARAM_MAX_MEM: u32 = 0xf008;
+pub const AUDENC_PARAM_BUFINFO_PHY_ADDR: u32 = 0xf00b;
+pub const AUDENC_PARAM_BUFINFO_BUF_SIZE: u32 = 0xf00c;
+pub const AUDENC_PARAM_ENC_BUF_MS: u32 = 0xf00d;
+pub const AUDENC_PARAM_PULL_QUEUE_MODE: u32 = 0xff00;
+
+/// Encodes raw `ISF_DATA.h_data` (`+0x08`) into `HD_AUDIO_BS.blk` (`11` §8.3 `[V]`).
+#[inline]
+pub const fn audioenc_hdata_to_blk(h_data: u32) -> u32 {
+    ((h_data & 0xffff_0000).wrapping_add(0x1200_0000)) | (h_data & 0xffff)
+}
+
+/// Decodes `HD_AUDIO_BS.blk` back to raw `ISF_DATA.h_data` (`+0x08`) for release (`11` §8.3 `[V]`).
+#[inline]
+pub const fn audioenc_blk_to_hdata(blk: u32) -> u32 {
+    (blk & 0xffff) | ((blk >> 16).wrapping_sub(0x1200) << 16)
+}
 
 // ---------------------------------------------------------------------------
 // `kflow_videocap` kernel parameter IDs (`11` §3.1) `[V]`
@@ -471,25 +515,34 @@ pub struct NvtmppCacheSyncIoctl32 {
     pub reserved: u32,
 }
 
-/// 16-byte (`0x10`) block-get record for `NVTMPP_IOC_VB_GET_BLOCK` (`0xc010_5006`; `04` §4 `[I]`).
-// TODO(side-a): confirm exact 4-word IN/OUT layout of `0xc010_5006` (including `ddr_id` placement).
+/// 16-byte (`0x10`) `VB_GET_BLOCK` record for `NVTMPP_IOC_VB_GET_BLOCK` (`0xc010_5006`; `04` §4). `[V]`
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct NvtmppGetBlockIoctl {
-    pub pool_type: u32,
+    /// IN: pool handle (`-1` = common pool, or user pool type e.g. `0x64`).
+    pub pool: i32,
+    /// IN: requested block size in bytes.
     pub blk_size: u32,
-    pub blk_or_ddr: u32,
-    pub status: i32,
+    /// IN: DDR bank index (`0` = DDR0 on NT98566).
+    pub ddr_id: u32,
+    /// OUT: allocated block handle (`0xcxxxxxxx`, or `0`/error on failure).
+    pub out_blk: u32,
 }
 
-/// 8-byte block record for `NVTMPP_IOC_VB_REL_BLOCK` (`0xc008_5007`) and `NVTMPP_IOC_VB_BLK2PA`
-/// (`0xc008_5008`) (`04` §4 `[I]`).
-// TODO(side-a): confirm exact 2-word IN/OUT layout of `0xc008_5007` and `0xc008_5008`.
+/// 8-byte `VB_REL_BLOCK` record for `NVTMPP_IOC_VB_REL_BLOCK` (`0xc008_5007`; `04` §4). `[V]`
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct NvtmppBlockIoctl {
-    pub blk_id: u32,
-    pub val: u32,
+pub struct NvtmppRelBlockIoctl {
+    pub blk: u32,
+    pub out_status: i32,
+}
+
+/// 8-byte `VB_BLK2PA` record for `NVTMPP_IOC_VB_BLK2PA` (`0xc008_5008`; `04` §4). `[V]`
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct NvtmppBlk2PaIoctl {
+    pub blk: u32,
+    pub out_pa: u32,
 }
 
 // ---------------------------------------------------------------------------
@@ -659,13 +712,83 @@ impl IsfDataBlob {
         }
     }
 
-    /// Minimal release descriptor (`"ISFD"`, `blk`, `"VETM"`; `03` §3.3). `[V]`
+    /// Minimal video-encoder release descriptor (`"ISFD"`, `blk`, `"VETM"`; `03` §3.3). `[V]`
     pub const fn for_vdoenc_release(blk: u32) -> Self {
         let mut b = Self::zeroed();
         b.sign = ISF_DATA_SIGN;
         b.blk = blk;
         b.data_sign = ISF_DATA_VDOENC_SIGN;
         b
+    }
+
+    /// Minimal audio-encoder release descriptor (`"ISFD"`, decoded `h_data`, `"AENC"` or `"ASTM"`;
+    /// `11` §8.3). `[V]`
+    pub const fn for_audioenc_release(blk: u32) -> Self {
+        let mut b = Self::zeroed();
+        b.sign = ISF_DATA_SIGN;
+        if blk == 0 {
+            b.blk = 0;
+            b.data_sign = crate::audio::HD_AUDIO_BS_SIGN; // "ASTM"
+        } else {
+            b.blk = audioenc_blk_to_hdata(blk);
+            b.data_sign = ISF_DATA_AUDENC_SIGN; // "AENC"
+        }
+        b
+    }
+
+    /// Audio-encoder unit codec ID at `+0x24` (`pad2[2]`; `11` §8.3). `[V]`
+    #[inline]
+    pub const fn audio_unit_codec(&self) -> u32 {
+        self.pad2[2]
+    }
+
+    #[inline]
+    pub fn set_audio_unit_codec(&mut self, codec: u32) {
+        self.pad2[2] = codec;
+    }
+
+    /// Audio-encoder bitstream physical address at `+0x30` (`pad3[0]`; `11` §8.3). `[V]`
+    #[inline]
+    pub const fn audio_phy_addr(&self) -> u32 {
+        self.pad3[0]
+    }
+
+    #[inline]
+    pub fn set_audio_phy_addr(&mut self, pa: u32) {
+        self.pad3[0] = pa;
+    }
+
+    /// Audio-encoder bitstream size in bytes at `+0x34` (`pad3[1]`; `11` §8.3). `[V]`
+    #[inline]
+    pub const fn audio_size(&self) -> u32 {
+        self.pad3[1]
+    }
+
+    #[inline]
+    pub fn set_audio_size(&mut self, size: u32) {
+        self.pad3[1] = size;
+    }
+
+    /// Audio-encoder timestamp at `+0x3c` (`count_hi`; `11` §8.3). `[V]`
+    #[inline]
+    pub const fn audio_timestamp(&self) -> u32 {
+        self.count_hi
+    }
+
+    #[inline]
+    pub fn set_audio_timestamp(&mut self, ts: u32) {
+        self.count_hi = ts;
+    }
+
+    /// Audio-encoder frame counter at `+0x7c` (`main_phy_addr`; `11` §8.3). `[V]`
+    #[inline]
+    pub const fn audio_count(&self) -> u32 {
+        self.main_phy_addr
+    }
+
+    #[inline]
+    pub fn set_audio_count(&mut self, count: u32) {
+        self.main_phy_addr = count;
     }
 
     #[inline]
@@ -746,6 +869,40 @@ pub struct IsfVdoWin {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct IsfVdoFps {
     pub frc: u32,
+}
+
+/// 16-byte `ISF_AUD_PARAM_MAX_FRAME` (`0x1020`; `11` §8.2). `[V]`
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct IsfAudMaxFrame {
+    pub frame_num: u32,
+    pub bit_per_sample: u32,
+    pub channel_count: u32,
+    pub sample_per_second: u32,
+}
+
+/// 12-byte `ISF_AUD_PARAM_FRAME` (`0x1021`; `11` §8.2). `[V]`
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct IsfAudFrame {
+    pub bit_per_sample: u32,
+    pub channel_count: u32,
+    pub reserved: u32,
+}
+
+/// 4-byte `ISF_AUD_PARAM_FPS` / sample rate (`0x1023`; `11` §8.2). `[V]`
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct IsfAudFps {
+    pub sample_rate: u32,
+}
+
+/// 8-byte `kflow_audioenc` max-mem / codec struct (`0xf008`; `11` §8.2). `[V]`
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct KflowAudioencMaxMem {
+    pub unit_codec: u32,
+    pub mode: u32,
 }
 
 /// 144-byte (`0x90`) reordered `kflow_videocap` driver config (`0x8000_1015`; `11` §3.2). `[V]`
@@ -1051,7 +1208,16 @@ const _: () = {
     assert!(offset_of!(NvtmppWireInitConfig, status) == 0x284);
     assert!(size_of::<NvtmppCacheSyncIoctl32>() == 16);
     assert!(size_of::<NvtmppGetBlockIoctl>() == 16);
-    assert!(size_of::<NvtmppBlockIoctl>() == 8);
+    assert!(offset_of!(NvtmppGetBlockIoctl, pool) == 0x00);
+    assert!(offset_of!(NvtmppGetBlockIoctl, blk_size) == 0x04);
+    assert!(offset_of!(NvtmppGetBlockIoctl, ddr_id) == 0x08);
+    assert!(offset_of!(NvtmppGetBlockIoctl, out_blk) == 0x0c);
+    assert!(size_of::<NvtmppRelBlockIoctl>() == 8);
+    assert!(offset_of!(NvtmppRelBlockIoctl, blk) == 0x00);
+    assert!(offset_of!(NvtmppRelBlockIoctl, out_status) == 0x04);
+    assert!(size_of::<NvtmppBlk2PaIoctl>() == 8);
+    assert!(offset_of!(NvtmppBlk2PaIoctl, blk) == 0x00);
+    assert!(offset_of!(NvtmppBlk2PaIoctl, out_pa) == 0x04);
 
     // `/dev/isf_flowN` structs (`03` §3, `11` §2)
     assert!(size_of::<IsfFlowInitIoctl>() == 20);
@@ -1093,6 +1259,24 @@ const _: () = {
     assert!(offset_of!(IsfDataBlob, slice_sign) == 0xa4);
     assert!(offset_of!(IsfDataBlob, slice_size) == 0xa8);
     assert!(offset_of!(IsfDataBlob, meta_c) == 0xac);
+
+    // Audio wire structs & handle encoding (`11` §8)
+    assert!(size_of::<IsfAudMaxFrame>() == 16);
+    assert!(offset_of!(IsfAudMaxFrame, frame_num) == 0x00);
+    assert!(offset_of!(IsfAudMaxFrame, bit_per_sample) == 0x04);
+    assert!(offset_of!(IsfAudMaxFrame, channel_count) == 0x08);
+    assert!(offset_of!(IsfAudMaxFrame, sample_per_second) == 0x0c);
+    assert!(size_of::<IsfAudFrame>() == 12);
+    assert!(size_of::<IsfAudFps>() == 4);
+    assert!(size_of::<KflowAudioencMaxMem>() == 8);
+    assert!(audioenc_hdata_to_blk(0x0001_0007) == 0x1201_0007);
+    assert!(audioenc_blk_to_hdata(0x1201_0007) == 0x0001_0007);
+    // Audio offsets inside 176-byte `IsfDataBlob` (`11` §8.3)
+    assert!(offset_of!(IsfDataBlob, pad2) + 8 == 0x24);
+    assert!(offset_of!(IsfDataBlob, pad3) == 0x30);
+    assert!(offset_of!(IsfDataBlob, pad3) + 4 == 0x34);
+    assert!(offset_of!(IsfDataBlob, count_hi) == 0x3c);
+    assert!(offset_of!(IsfDataBlob, main_phy_addr) == 0x7c);
 
     // Common & unit parameter wire structs (`11` §2.6, §3.2, §5)
     assert!(size_of::<IsfParamPair>() == 8);

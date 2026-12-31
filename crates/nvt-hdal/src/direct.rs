@@ -20,57 +20,77 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicI32, Ordering};
 
 use nvt_hdal_sys::{
-    H264_NALU_IDR, H264_NALU_PPS, H264_NALU_SLICE, H264_NALU_SPS, H265_NALU_IDR_W_RADL,
-    H265_NALU_PPS, H265_NALU_SPS, H265_NALU_TRAIL_R, H265_NALU_VPS, HD_CODEC_TYPE_H264,
-    HD_CODEC_TYPE_H265, HD_CODEC_TYPE_JPEG, HD_COMMON_MEM_MEM_TYPE_CACHE,
-    HD_COMMON_MEM_VB_INVALID_BLK, HD_COMMON_MEM_WIRE_MAX_POOLS, HD_ERR_EINVAL, HD_ERR_FAIL,
-    HD_ERR_NOT_OPEN, HD_ERR_NOT_START, HD_ERR_TIMEDOUT, HD_OK, HD_RC_MODE_CBR, HD_RC_MODE_FIXQP,
-    HD_RC_MODE_VBR, HD_VIDEOCAP_PARAM_CTRL, HD_VIDEOCAP_PARAM_DRV_CONFIG,
-    HD_VIDEOCAP_PARAM_FUNC_CONFIG, HD_VIDEOCAP_PARAM_IN, HD_VIDEOCAP_PARAM_IN_CROP,
-    HD_VIDEOCAP_PARAM_OUT, HD_VIDEOCAP_PARAM_SYSCAPS, HD_VIDEOCAP_PARAM_SYSINFO,
-    HD_VIDEOENC_BS_SIGN, HD_VIDEOENC_PARAM_BUFINFO, HD_VIDEOENC_PARAM_FUNC_CONFIG,
-    HD_VIDEOENC_PARAM_IN, HD_VIDEOENC_PARAM_OUT_ENC_PARAM, HD_VIDEOENC_PARAM_OUT_ENC_PARAM2,
+    AUDCAP_PARAM_AEC_MAX, AUDCAP_PARAM_BUFINFO_BUF_SIZE, AUDCAP_PARAM_BUFINFO_PHY_ADDR,
+    AUDCAP_PARAM_DUAL_MONO, AUDCAP_PARAM_FRAME_NUM_MAX, AUDCAP_PARAM_FRAME_SAMPLE,
+    AUDCAP_PARAM_FRAME_SAMPLE_MAX, AUDCAP_PARAM_MONO_SEL, AUDCAP_PARAM_OUT_AEC,
+    AUDCAP_PARAM_OUT_ANR, AUDCAP_PARAM_VOLUME, AUDENC_PARAM_AAC_ADTS,
+    AUDENC_PARAM_BUFINFO_BUF_SIZE, AUDENC_PARAM_BUFINFO_PHY_ADDR, AUDENC_PARAM_CHANNELS,
+    AUDENC_PARAM_CODEC, AUDENC_PARAM_ENC_BUF_MS, AUDENC_PARAM_MAX_MEM,
+    AUDENC_PARAM_PULL_QUEUE_MODE, AUDENC_PARAM_REC_FORMAT, AUDENC_PARAM_SAMPLE_BIT,
+    AUDENC_PARAM_SAMPLE_RATE, H264_NALU_IDR, H264_NALU_PPS, H264_NALU_SLICE, H264_NALU_SPS,
+    H265_NALU_IDR_W_RADL, H265_NALU_PPS, H265_NALU_SPS, H265_NALU_TRAIL_R, H265_NALU_VPS,
+    HD_AUDIO_BS_SIGN, HD_AUDIO_CODEC_AAC, HD_AUDIO_CODEC_ALAW, HD_AUDIO_CODEC_PCM,
+    HD_AUDIO_CODEC_ULAW, HD_AUDIOCAP_PARAM_BUFINFO, HD_AUDIOCAP_PARAM_DEV_CONFIG,
+    HD_AUDIOCAP_PARAM_DRV_CONFIG, HD_AUDIOCAP_PARAM_IN, HD_AUDIOCAP_PARAM_OUT,
+    HD_AUDIOCAP_PARAM_OUT_AEC, HD_AUDIOCAP_PARAM_OUT_ANR, HD_AUDIOCAP_PARAM_VOLUME,
+    HD_AUDIOENC_PARAM_BUFINFO, HD_AUDIOENC_PARAM_IN, HD_AUDIOENC_PARAM_OUT,
+    HD_AUDIOENC_PARAM_PATH_CONFIG, HD_AUDIOENC_PARAM_PATH_CONFIG2, HD_CODEC_TYPE_H264,
+    HD_CODEC_TYPE_H265, HD_CODEC_TYPE_JPEG, HD_COMMON_MEM_COMMON_POOL,
+    HD_COMMON_MEM_MEM_TYPE_CACHE, HD_COMMON_MEM_VB_INVALID_BLK, HD_COMMON_MEM_WIRE_MAX_POOLS,
+    HD_ERR_EINVAL, HD_ERR_FAIL, HD_ERR_NOT_ALLOW, HD_ERR_NOT_OPEN, HD_ERR_NOT_START,
+    HD_ERR_TIMEDOUT, HD_OK, HD_RC_MODE_CBR, HD_RC_MODE_FIXQP, HD_RC_MODE_VBR,
+    HD_VIDEOCAP_PARAM_CTRL, HD_VIDEOCAP_PARAM_DRV_CONFIG, HD_VIDEOCAP_PARAM_FUNC_CONFIG,
+    HD_VIDEOCAP_PARAM_IN, HD_VIDEOCAP_PARAM_IN_CROP, HD_VIDEOCAP_PARAM_OUT,
+    HD_VIDEOCAP_PARAM_SYSCAPS, HD_VIDEOCAP_PARAM_SYSINFO, HD_VIDEOENC_BS_SIGN,
+    HD_VIDEOENC_PARAM_BUFINFO, HD_VIDEOENC_PARAM_FUNC_CONFIG, HD_VIDEOENC_PARAM_IN,
+    HD_VIDEOENC_PARAM_OUT_ENC_PARAM, HD_VIDEOENC_PARAM_OUT_ENC_PARAM2,
     HD_VIDEOENC_PARAM_OUT_RATE_CONTROL, HD_VIDEOENC_PARAM_OUT_RATE_CONTROL2,
     HD_VIDEOENC_PARAM_OUT_REQUEST_IFRAME, HD_VIDEOENC_PARAM_OUT_TRIG_SNAPSHOT,
     HD_VIDEOENC_PARAM_PATH_CONFIG, HD_VIDEOPROC_PARAM_CTRL, HD_VIDEOPROC_PARAM_DEV_CONFIG,
     HD_VIDEOPROC_PARAM_FUNC_CONFIG, HD_VIDEOPROC_PARAM_IN, HD_VIDEOPROC_PARAM_OUT, HdAudioBs,
-    HdAudioFrame, HdCommonMemInitConfig, HdCommonMemVbBlk, HdDim, HdH26xEncRcCbr, HdH26xEncRcFixQp,
+    HdAudioFrame, HdAudiocapBufInfo, HdAudiocapDevConfig, HdAudiocapDrvConfig, HdAudiocapIn,
+    HdAudiocapOut, HdAudiocapOutAec, HdAudiocapOutAnr, HdAudiocapVolume, HdAudioencBufInfo,
+    HdAudioencIn, HdAudioencOut, HdAudioencPathConfig, HdAudioencPathConfig2,
+    HdCommonMemInitConfig, HdCommonMemVbBlk, HdDim, HdH26xEncRcCbr, HdH26xEncRcFixQp,
     HdH26xEncRcVbr, HdH26xEncRequestIframe, HdH26xEncTrigSnapshot, HdPathId, HdResult,
     HdVideocapCrop, HdVideocapCtrl, HdVideocapDrvConfig, HdVideocapFuncConfig, HdVideocapIn,
     HdVideocapOut, HdVideoencBs, HdVideoencBufInfo, HdVideoencFuncConfig, HdVideoencIn,
     HdVideoencOutH26x, HdVideoencOutJpeg, HdVideoencPack, HdVideoencPathConfig, HdVideoprocCtrl,
     HdVideoprocDevConfig, HdVideoprocFuncConfigCtrl, HdVideoprocFuncConfigPath, HdVideoprocIn,
-    HdVideoprocOut, ISF_CMD_UNIT_INIT, ISF_CMD_UNIT_UNINIT, ISF_DATA_SIGN, ISF_DATA_VDOENC_SIGN,
-    ISF_FLOW_IOC_CMD, ISF_FLOW_IOC_EXIT, ISF_FLOW_IOC_GET_MAXPATH, ISF_FLOW_IOC_GET_PARAM,
-    ISF_FLOW_IOC_INIT, ISF_FLOW_IOC_PULL_DATA, ISF_FLOW_IOC_RELEASE_DATA, ISF_FLOW_IOC_SET_BIND,
-    ISF_FLOW_IOC_SET_PARAM, ISF_FLOW_IOC_SET_STATE, ISF_PARAM_DDR_ID, ISF_PARAM_MULTI_BATCH,
+    HdVideoprocOut, ISF_CMD_UNIT_INIT, ISF_CMD_UNIT_UNINIT, ISF_DATA_AUDENC_SIGN, ISF_DATA_SIGN,
+    ISF_DATA_VDOENC_SIGN, ISF_FLOW_IOC_CMD, ISF_FLOW_IOC_EXIT, ISF_FLOW_IOC_GET_MAXPATH,
+    ISF_FLOW_IOC_GET_PARAM, ISF_FLOW_IOC_INIT, ISF_FLOW_IOC_PULL_DATA, ISF_FLOW_IOC_RELEASE_DATA,
+    ISF_FLOW_IOC_SET_BIND, ISF_FLOW_IOC_SET_PARAM, ISF_FLOW_IOC_SET_STATE, ISF_PARAM_AUD_FPS,
+    ISF_PARAM_AUD_FRAME, ISF_PARAM_AUD_MAX_FRAME, ISF_PARAM_DDR_ID, ISF_PARAM_MULTI_BATCH,
     ISF_PARAM_VDO_FPS, ISF_PARAM_VDO_INFO, ISF_PARAM_VDO_MAX, ISF_PARAM_VDO_WIN, ISF_PORT_CTRL,
-    ISF_PORT_UNBIND, ISF_STATE_CMD_CLOSE, ISF_STATE_CMD_OPEN, ISF_STATE_CMD_START,
-    ISF_STATE_CMD_STOP, ISF_UNIT_VIDEOCAP_BASE, ISF_UNIT_VIDEOENC, ISF_UNIT_VIDEOPROC_BASE,
-    IsfDataBlob, IsfFlowBindStateIoctl, IsfFlowCmdIoctl, IsfFlowInitIoctl, IsfFlowMaxPathIoctl,
-    IsfFlowParamIoctl32, IsfParamPair, IsfVdoFps, IsfVdoInfo, IsfVdoMax, IsfVdoWin,
-    KflowVideocapDrvConfig, KflowVideoencLtr, KflowVideoencPathConfig, KflowVideoencRcCbr,
-    KflowVideoencRcFixQp, KflowVideoencRcVbr, KflowVideoencTrigSnapshot, NVTMPP_CACHE_SYNC_BIDIR,
-    NVTMPP_IOC_VB_BLK2PA, NVTMPP_IOC_VB_CONF, NVTMPP_IOC_VB_EXIT, NVTMPP_IOC_VB_GET_BLOCK,
-    NVTMPP_IOC_VB_INIT, NVTMPP_IOC_VB_REL_BLOCK, NvtmppBlockIoctl, NvtmppGetBlockIoctl,
-    NvtmppWireInitConfig, NvtmppWirePool, VDOCAP_PARAM_CROP_ALIGN, VDOCAP_PARAM_CTRL_FUNC,
-    VDOCAP_PARAM_DRV_CONFIG, VDOCAP_PARAM_FLOW_MODE, VDOCAP_PARAM_IN_CONFIG, VDOCAP_PARAM_ONEBUF,
-    VDOCAP_PARAM_OUT_DEPTH, VDOCAP_PARAM_SHDR_MAP, VDOCAP_PARAM_SHDR_ROLE, VDOCAP_PARAM_SYSCAPS,
-    VDOCAP_PARAM_SYSINFO, VDOENC_PARAM_ALLOC_SNAPSHOT_BUF, VDOENC_PARAM_BUFINFO_BUF_SIZE,
-    VDOENC_PARAM_BUFINFO_PHY_ADDR, VDOENC_PARAM_CBR, VDOENC_PARAM_CODEC, VDOENC_PARAM_COLMV_EN,
-    VDOENC_PARAM_ENC_BUF_MS, VDOENC_PARAM_ENTROPY, VDOENC_PARAM_FIXQP, VDOENC_PARAM_FUNC,
-    VDOENC_PARAM_GOP_NUM, VDOENC_PARAM_GOP_TYPE, VDOENC_PARAM_GRAY_EN, VDOENC_PARAM_ISP_ID,
-    VDOENC_PARAM_JPG_BITRATE, VDOENC_PARAM_JPG_FRAMERATE, VDOENC_PARAM_JPG_QUALITY,
-    VDOENC_PARAM_JPG_RESTART_INTERVAL, VDOENC_PARAM_JPG_VBR_MODE, VDOENC_PARAM_LEVEL_IDC,
-    VDOENC_PARAM_LTR, VDOENC_PARAM_MAX_MEM, VDOENC_PARAM_MIN_I_RATIO, VDOENC_PARAM_MIN_P_RATIO,
-    VDOENC_PARAM_MULTI_TEMP_LAYER, VDOENC_PARAM_PROFILE, VDOENC_PARAM_REC_FORMAT,
-    VDOENC_PARAM_RESET_IFRAME, VDOENC_PARAM_SVC_LAYER, VDOENC_PARAM_TIMER_TRIG_COMP,
-    VDOENC_PARAM_TRIG_SNAPSHOT, VDOENC_PARAM_VBR, VDOENC_REC_FORMAT_LIVEVIEW,
-    VDOPRC_PARAM_CTRL_FUNC, VDOPRC_PARAM_CTRL_MAX_FUNC, VDOPRC_PARAM_IN_FUNC,
-    VDOPRC_PARAM_INIT_CAPS, VDOPRC_PARAM_ISP_ID, VDOPRC_PARAM_OUT_FUNC, VDOPRC_PARAM_OUT_ORDER,
-    VDOPRC_PARAM_PIPE, VDOPRC_PARAM_REF_3DNR, hd_videoenc_min_snapshot_buf_size,
-    hdal_path_to_wire_ctrl, hdal_path_to_wire_in, hdal_path_to_wire_out, is_hdal_ctrl_path,
-    isf_wire_path, videoenc_codec_hdal2unit, videoenc_codec_unit2hdal, videoenc_entropy_hdal2unit,
+    ISF_PORT_IN_BASE, ISF_PORT_UNBIND, ISF_STATE_CMD_CLOSE, ISF_STATE_CMD_OPEN,
+    ISF_STATE_CMD_START, ISF_STATE_CMD_STOP, ISF_UNIT_AUDIOCAP_BASE, ISF_UNIT_AUDIOENC,
+    ISF_UNIT_VIDEOCAP_BASE, ISF_UNIT_VIDEOENC, ISF_UNIT_VIDEOPROC_BASE, IsfAudFps, IsfAudFrame,
+    IsfAudMaxFrame, IsfDataBlob, IsfFlowBindStateIoctl, IsfFlowCmdIoctl, IsfFlowInitIoctl,
+    IsfFlowMaxPathIoctl, IsfFlowParamIoctl32, IsfParamPair, IsfVdoFps, IsfVdoInfo, IsfVdoMax,
+    IsfVdoWin, KflowAudioencMaxMem, KflowVideocapDrvConfig, KflowVideoencLtr,
+    KflowVideoencPathConfig, KflowVideoencRcCbr, KflowVideoencRcFixQp, KflowVideoencRcVbr,
+    KflowVideoencTrigSnapshot, NVTMPP_CACHE_SYNC_BIDIR, NVTMPP_IOC_VB_BLK2PA, NVTMPP_IOC_VB_CONF,
+    NVTMPP_IOC_VB_EXIT, NVTMPP_IOC_VB_GET_BLOCK, NVTMPP_IOC_VB_INIT, NVTMPP_IOC_VB_REL_BLOCK,
+    NvtmppBlk2PaIoctl, NvtmppGetBlockIoctl, NvtmppRelBlockIoctl, NvtmppWireInitConfig,
+    NvtmppWirePool, VDOCAP_PARAM_CROP_ALIGN, VDOCAP_PARAM_CTRL_FUNC, VDOCAP_PARAM_DRV_CONFIG,
+    VDOCAP_PARAM_FLOW_MODE, VDOCAP_PARAM_IN_CONFIG, VDOCAP_PARAM_ONEBUF, VDOCAP_PARAM_OUT_DEPTH,
+    VDOCAP_PARAM_SHDR_MAP, VDOCAP_PARAM_SHDR_ROLE, VDOCAP_PARAM_SYSCAPS, VDOCAP_PARAM_SYSINFO,
+    VDOENC_PARAM_ALLOC_SNAPSHOT_BUF, VDOENC_PARAM_BUFINFO_BUF_SIZE, VDOENC_PARAM_BUFINFO_PHY_ADDR,
+    VDOENC_PARAM_CBR, VDOENC_PARAM_CODEC, VDOENC_PARAM_COLMV_EN, VDOENC_PARAM_ENC_BUF_MS,
+    VDOENC_PARAM_ENTROPY, VDOENC_PARAM_FIXQP, VDOENC_PARAM_FUNC, VDOENC_PARAM_GOP_NUM,
+    VDOENC_PARAM_GOP_TYPE, VDOENC_PARAM_GRAY_EN, VDOENC_PARAM_ISP_ID, VDOENC_PARAM_JPG_BITRATE,
+    VDOENC_PARAM_JPG_FRAMERATE, VDOENC_PARAM_JPG_QUALITY, VDOENC_PARAM_JPG_RESTART_INTERVAL,
+    VDOENC_PARAM_JPG_VBR_MODE, VDOENC_PARAM_LEVEL_IDC, VDOENC_PARAM_LTR, VDOENC_PARAM_MAX_MEM,
+    VDOENC_PARAM_MIN_I_RATIO, VDOENC_PARAM_MIN_P_RATIO, VDOENC_PARAM_MULTI_TEMP_LAYER,
+    VDOENC_PARAM_PROFILE, VDOENC_PARAM_REC_FORMAT, VDOENC_PARAM_RESET_IFRAME,
+    VDOENC_PARAM_SVC_LAYER, VDOENC_PARAM_TIMER_TRIG_COMP, VDOENC_PARAM_TRIG_SNAPSHOT,
+    VDOENC_PARAM_VBR, VDOENC_REC_FORMAT_LIVEVIEW, VDOPRC_PARAM_CTRL_FUNC,
+    VDOPRC_PARAM_CTRL_MAX_FUNC, VDOPRC_PARAM_IN_FUNC, VDOPRC_PARAM_INIT_CAPS, VDOPRC_PARAM_ISP_ID,
+    VDOPRC_PARAM_OUT_FUNC, VDOPRC_PARAM_OUT_ORDER, VDOPRC_PARAM_PIPE, VDOPRC_PARAM_REF_3DNR,
+    audioenc_hdata_to_blk, hd_videoenc_min_snapshot_buf_size, hdal_path_to_wire_ctrl,
+    hdal_path_to_wire_in, hdal_path_to_wire_out, is_hdal_ctrl_path, isf_wire_path,
+    videoenc_codec_hdal2unit, videoenc_codec_unit2hdal, videoenc_entropy_hdal2unit,
     videoenc_frametype_unit2hdal, videoenc_profile_hdal2unit, videoenc_svc_hdal2unit,
     videoproc_func_hdal2unit,
 };
@@ -241,7 +261,9 @@ impl KernelIoctlTransport for LinuxKernelTransport {
         if rc == 0 {
             return HD_OK;
         }
-        // `11` §2.5 [V]: when `status != 0`, kernel copies updated record back and returns -EFAULT.
+        // `03` §3.3 & `11` §2.5 [V]: whenever a unit handler returns non-zero (including normal
+        // `PULL_DATA` timeout `-15`), the kernel writes the unit `HD_RESULT` to `record.status`
+        // (`+0x00`), copies the record back, and returns `-EFAULT` (`-14`) from `ioctl()`.
         if payload.len() >= 4
             && cmd != ISF_FLOW_IOC_GET_MAXPATH
             && cmd != nvt_hdal_sys::ISF_FLOW_IOC_GET_TIMESTAMP
@@ -510,6 +532,29 @@ pub fn isf_data_to_videoenc_bs(blob: &IsfDataBlob) -> std::result::Result<HdVide
     })
 }
 
+/// Converts a pulled 176-byte kernel `IsfDataBlob` (`11` §8.3 `[V]`) into an HDAL
+/// `HdAudioBs` (`07` §3.3 `[V]`).
+pub fn isf_data_to_audioenc_bs(blob: &IsfDataBlob) -> std::result::Result<HdAudioBs, HdResult> {
+    let codec = blob.audio_unit_codec();
+    if !matches!(
+        codec,
+        HD_AUDIO_CODEC_PCM | HD_AUDIO_CODEC_AAC | HD_AUDIO_CODEC_ULAW | HD_AUDIO_CODEC_ALAW
+    ) {
+        return Err(HD_ERR_FAIL);
+    }
+    Ok(HdAudioBs {
+        sign: HD_AUDIO_BS_SIGN,
+        p_next: 0,
+        acodec_format: codec,
+        pad: 0,
+        timestamp: u64::from(blob.audio_timestamp()),
+        size: blob.audio_size(),
+        ddr_id: 0,
+        phy_addr: blob.audio_phy_addr(),
+        blk: audioenc_hdata_to_blk(blob.blk),
+    })
+}
+
 /// # Safety
 /// `val` must be an initialized `#[repr(C)]` plain-old-data value with no uninitialized padding.
 #[inline]
@@ -557,12 +602,21 @@ struct VideoEncChannelState {
     max_dim: HdDim,
 }
 
+#[derive(Debug, Default)]
+struct AudioEncChannelState {
+    started: bool,
+    codec_type: u32,
+}
+
 #[derive(Debug)]
 struct DirectState {
     vdocap_active_mask: u32,
     vdoprc_maxdevice: u32,
     vdoenc_maxpath: u32,
+    adocap_maxpath: u32,
+    adoenc_maxpath: u32,
     vdoenc_ch: HashMap<u32, VideoEncChannelState>,
+    adoenc_ch: HashMap<u32, AudioEncChannelState>,
 }
 
 impl Default for DirectState {
@@ -571,7 +625,10 @@ impl Default for DirectState {
             vdocap_active_mask: 0x1,
             vdoprc_maxdevice: 1,
             vdoenc_maxpath: 8,
+            adocap_maxpath: 2,
+            adoenc_maxpath: 4,
             vdoenc_ch: HashMap::new(),
+            adoenc_ch: HashMap::new(),
         }
     }
 }
@@ -843,45 +900,46 @@ impl<T: KernelIoctlTransport> HdalBackend for DirectIoctlBackend<T> {
         if blk_size == 0 {
             return HD_COMMON_MEM_VB_INVALID_BLK;
         }
+        // `04` §4 [V]: +0x00 pool (`-1` = common pool, else pool handle e.g. `0x64`),
+        // +0x04 blk_size, +0x08 ddr_id, +0x0c out_blk.
+        let pool = if pool_type == HD_COMMON_MEM_COMMON_POOL {
+            -1
+        } else {
+            pool_type as i32
+        };
         let mut rec = NvtmppGetBlockIoctl {
-            pool_type,
+            pool,
             blk_size,
-            blk_or_ddr: ddr_id,
-            status: 0,
+            ddr_id,
+            out_blk: 0,
         };
         let rc = self
             .transport
             .nvtmpp_ioctl_raw(NVTMPP_IOC_VB_GET_BLOCK, unsafe {
                 pod_as_bytes_mut(&mut rec)
             });
-        if rc != HD_OK || rec.status < 0 {
+        if rc != HD_OK {
             return HD_COMMON_MEM_VB_INVALID_BLK;
         }
-        rec.blk_or_ddr
+        rec.out_blk
     }
 
     fn common_mem_blk2pa(&self, blk: HdCommonMemVbBlk) -> u32 {
-        let mut rec = NvtmppBlockIoctl {
-            blk_id: blk,
-            val: 0,
-        };
+        let mut rec = NvtmppBlk2PaIoctl { blk, out_pa: 0 };
         let rc = self
             .transport
             .nvtmpp_ioctl_raw(NVTMPP_IOC_VB_BLK2PA, unsafe { pod_as_bytes_mut(&mut rec) });
-        if rc != HD_OK { 0 } else { rec.val }
+        if rc != HD_OK { 0 } else { rec.out_pa }
     }
 
     fn common_mem_release_block(&self, blk: HdCommonMemVbBlk) -> HdResult {
-        let mut rec = NvtmppBlockIoctl {
-            blk_id: blk,
-            val: 0,
-        };
+        let mut rec = NvtmppRelBlockIoctl { blk, out_status: 0 };
         let rc = self
             .transport
             .nvtmpp_ioctl_raw(NVTMPP_IOC_VB_REL_BLOCK, unsafe {
                 pod_as_bytes_mut(&mut rec)
             });
-        if rc != HD_OK { rc } else { rec.val as i32 }
+        if rc != HD_OK { rc } else { rec.out_status }
     }
 
     // -----------------------------------------------------------------------
@@ -1990,124 +2048,613 @@ impl<T: KernelIoctlTransport> HdalBackend for DirectIoctlBackend<T> {
     }
 
     // -----------------------------------------------------------------------
-    // Audio (`audiocap` / `audioenc`) — pending Side A direct-ioctl audio wire spec
+    // Direct Audio (`kflow_audiocap` `0x12b` & `kflow_audioenc` `0x12f`; `07` §3, `11` §8 `[V]`)
     // -----------------------------------------------------------------------
-    // TODO(side-a): confirm `0xc014_4921` unit init `p1`/`p2` for `kflow_audiocap` (`0x012b_ffff`)
-    // and `kflow_audioenc` (`0x012f_ffff`), `0x1020`/`0x1021` audio struct layouts, and audio
-    // 176-byte `ISF_DATA` pull/release offsets before enabling direct-ioctl audio.
 
     fn audiocap_init(&self) -> HdResult {
-        HD_ERR_FAIL
+        let max_path = self
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .adocap_maxpath;
+        // `11` §8.1 [V]: `{ cmd: 1, path_id: 0x012bffff, p1: 2, p2: 0 }`.
+        self.unit_cmd(
+            ISF_CMD_UNIT_INIT,
+            isf_wire_path(ISF_UNIT_AUDIOCAP_BASE, ISF_PORT_CTRL),
+            max_path,
+            0,
+        )
     }
+
     fn audiocap_uninit(&self) -> HdResult {
-        HD_OK
+        self.unit_cmd(
+            ISF_CMD_UNIT_UNINIT,
+            isf_wire_path(ISF_UNIT_AUDIOCAP_BASE, ISF_PORT_CTRL),
+            0,
+            0,
+        )
     }
-    fn audiocap_open(
-        &self,
-        _in_id: HdPathId,
-        _out_id: HdPathId,
-        _path_id: &mut HdPathId,
-    ) -> HdResult {
-        HD_ERR_FAIL
+
+    fn audiocap_open(&self, in_id: HdPathId, out_id: HdPathId, path_id: &mut HdPathId) -> HdResult {
+        if is_hdal_ctrl_path(out_id) {
+            if hdal_path_to_wire_ctrl(out_id).is_none() {
+                return HD_ERR_EINVAL;
+            }
+            *path_id = out_id;
+            return HD_OK;
+        }
+        let combined = combine_open_id(in_id, out_id);
+        let Some(wire_out) = hdal_path_to_wire_out(combined) else {
+            return HD_ERR_EINVAL;
+        };
+        let rc = self.set_state(wire_out, ISF_STATE_CMD_OPEN);
+        if rc == HD_OK {
+            *path_id = combined;
+        }
+        rc
     }
-    fn audiocap_close(&self, _path_id: HdPathId) -> HdResult {
-        HD_ERR_FAIL
+
+    fn audiocap_close(&self, path_id: HdPathId) -> HdResult {
+        if is_hdal_ctrl_path(path_id) {
+            return HD_OK;
+        }
+        let Some(wire_out) = hdal_path_to_wire_out(path_id) else {
+            return HD_ERR_EINVAL;
+        };
+        self.set_state(wire_out, ISF_STATE_CMD_CLOSE)
     }
+
     unsafe fn audiocap_set(
         &self,
-        _path_id: HdPathId,
-        _param_id: u32,
-        _val: *const c_void,
+        path_id: HdPathId,
+        param_id: u32,
+        val: *const c_void,
     ) -> HdResult {
-        HD_ERR_FAIL
+        if val.is_null() {
+            return -37;
+        }
+        let Some(wire_ctrl) = hdal_path_to_wire_ctrl(path_id) else {
+            return HD_ERR_EINVAL;
+        };
+        let unit_base = wire_ctrl & 0xffff_0000;
+        let wire_in0 = unit_base | ISF_PORT_IN_BASE;
+        let wire_out0 = unit_base;
+
+        match param_id {
+            HD_AUDIOCAP_PARAM_DEV_CONFIG => {
+                if !is_hdal_ctrl_path(path_id) {
+                    return -34;
+                }
+                let cfg = unsafe { &*val.cast::<HdAudiocapDevConfig>() };
+                let ch_cnt = if cfg.in_max_mode == 1 { 1 } else { 2 };
+                let mut in_max = IsfAudMaxFrame {
+                    frame_num: cfg.frame_num_max,
+                    bit_per_sample: cfg.in_max_sample_bit,
+                    channel_count: ch_cnt,
+                    sample_per_second: cfg.in_max_sample_rate,
+                };
+                let rc = self.set_param_struct(wire_in0, ISF_PARAM_AUD_MAX_FRAME, &mut in_max);
+                if rc != HD_OK {
+                    return rc;
+                }
+                let rc = self.set_param_scalar(
+                    wire_ctrl,
+                    AUDCAP_PARAM_FRAME_SAMPLE_MAX,
+                    cfg.in_max_frame_sample,
+                );
+                if rc != HD_OK {
+                    return rc;
+                }
+                let rc =
+                    self.set_param_scalar(wire_in0, AUDCAP_PARAM_FRAME_NUM_MAX, cfg.frame_num_max);
+                if rc != HD_OK {
+                    return rc;
+                }
+                let rc = self.set_param_scalar(
+                    wire_in0,
+                    AUDCAP_PARAM_DUAL_MONO,
+                    u32::from(cfg.in_max_mode == 3),
+                );
+                if rc != HD_OK {
+                    return rc;
+                }
+                let mut aec = cfg.aec_max;
+                let rc = self.set_param_struct(wire_out0, AUDCAP_PARAM_AEC_MAX, &mut aec);
+                if rc != HD_OK {
+                    return rc;
+                }
+                let mut anr = cfg.anr_max;
+                let rc = self.set_param_struct(wire_out0, AUDCAP_PARAM_OUT_ANR, &mut anr);
+                if rc != HD_OK {
+                    return rc;
+                }
+                let mut out_max = IsfAudMaxFrame {
+                    frame_num: cfg.frame_num_max,
+                    bit_per_sample: cfg.in_max_sample_bit,
+                    channel_count: ch_cnt,
+                    sample_per_second: cfg.out_max_sample_rate,
+                };
+                self.set_param_struct(wire_out0, ISF_PARAM_AUD_MAX_FRAME, &mut out_max)
+            }
+            HD_AUDIOCAP_PARAM_DRV_CONFIG => {
+                if !is_hdal_ctrl_path(path_id) {
+                    return -34;
+                }
+                let cfg = unsafe { &*val.cast::<HdAudiocapDrvConfig>() };
+                self.set_param_scalar(wire_in0, AUDCAP_PARAM_MONO_SEL, u32::from(cfg.mono != 0))
+            }
+            HD_AUDIOCAP_PARAM_IN => {
+                let cfg = unsafe { &*val.cast::<HdAudiocapIn>() };
+                let ch_cnt = if cfg.mode == 1 { 1 } else { 2 };
+                let mut sr = IsfAudFps {
+                    sample_rate: cfg.sample_rate,
+                };
+                let rc = self.set_param_struct(wire_in0, ISF_PARAM_AUD_FPS, &mut sr);
+                if rc != HD_OK {
+                    return rc;
+                }
+                let mut frame = IsfAudFrame {
+                    bit_per_sample: cfg.sample_bit,
+                    channel_count: ch_cnt,
+                    reserved: 0,
+                };
+                let rc = self.set_param_struct(wire_in0, ISF_PARAM_AUD_FRAME, &mut frame);
+                if rc != HD_OK {
+                    return rc;
+                }
+                let rc = self.set_param_scalar(
+                    wire_in0,
+                    AUDCAP_PARAM_DUAL_MONO,
+                    u32::from(cfg.mode == 3),
+                );
+                if rc != HD_OK {
+                    return rc;
+                }
+                self.set_param_scalar(wire_ctrl, AUDCAP_PARAM_FRAME_SAMPLE, cfg.frame_sample)
+            }
+            HD_AUDIOCAP_PARAM_OUT => {
+                let Some(wire_out) = hdal_path_to_wire_out(path_id) else {
+                    return HD_ERR_EINVAL;
+                };
+                let cfg = unsafe { &*val.cast::<HdAudiocapOut>() };
+                let mut sr = IsfAudFps {
+                    sample_rate: cfg.sample_rate,
+                };
+                self.set_param_struct(wire_out, ISF_PARAM_AUD_FPS, &mut sr)
+            }
+            HD_AUDIOCAP_PARAM_OUT_AEC => {
+                let Some(wire_out) = hdal_path_to_wire_out(path_id) else {
+                    return HD_ERR_EINVAL;
+                };
+                let mut cfg = unsafe { *val.cast::<HdAudiocapOutAec>() };
+                self.set_param_struct(wire_out, AUDCAP_PARAM_OUT_AEC, &mut cfg)
+            }
+            HD_AUDIOCAP_PARAM_OUT_ANR => {
+                let Some(wire_out) = hdal_path_to_wire_out(path_id) else {
+                    return HD_ERR_EINVAL;
+                };
+                let mut cfg = unsafe { *val.cast::<HdAudiocapOutAnr>() };
+                self.set_param_struct(wire_out, AUDCAP_PARAM_OUT_ANR, &mut cfg)
+            }
+            HD_AUDIOCAP_PARAM_VOLUME => {
+                if !is_hdal_ctrl_path(path_id) {
+                    return -34;
+                }
+                let cfg = unsafe { &*val.cast::<HdAudiocapVolume>() };
+                self.set_param_scalar(wire_ctrl, AUDCAP_PARAM_VOLUME, cfg.volume)
+            }
+            _ => -34,
+        }
     }
-    unsafe fn audiocap_get(
-        &self,
-        _path_id: HdPathId,
-        _param_id: u32,
-        _val: *mut c_void,
-    ) -> HdResult {
-        HD_ERR_FAIL
+
+    unsafe fn audiocap_get(&self, path_id: HdPathId, param_id: u32, val: *mut c_void) -> HdResult {
+        if val.is_null() {
+            return -37;
+        }
+        let Some(wire_ctrl) = hdal_path_to_wire_ctrl(path_id) else {
+            return HD_ERR_EINVAL;
+        };
+        match param_id {
+            HD_AUDIOCAP_PARAM_BUFINFO => {
+                let phy_addr = match self.get_param_scalar(wire_ctrl, AUDCAP_PARAM_BUFINFO_PHY_ADDR)
+                {
+                    Ok(v) => v,
+                    Err(e) => return e,
+                };
+                let buf_size = match self.get_param_scalar(wire_ctrl, AUDCAP_PARAM_BUFINFO_BUF_SIZE)
+                {
+                    Ok(v) => v,
+                    Err(e) => return e,
+                };
+                unsafe {
+                    *val.cast::<HdAudiocapBufInfo>() = HdAudiocapBufInfo { phy_addr, buf_size };
+                }
+                HD_OK
+            }
+            _ => -34,
+        }
     }
-    fn audiocap_bind(&self, _out_id: HdPathId, _dest_in_id: HdPathId) -> HdResult {
-        HD_ERR_FAIL
+
+    fn audiocap_bind(&self, out_id: HdPathId, dest_in_id: HdPathId) -> HdResult {
+        let (Some(src), Some(dst)) = (
+            hdal_path_to_wire_out(out_id),
+            hdal_path_to_wire_in(dest_in_id),
+        ) else {
+            return HD_ERR_EINVAL;
+        };
+        self.set_bind(src, dst)
     }
-    fn audiocap_unbind(&self, _out_id: HdPathId) -> HdResult {
-        HD_ERR_FAIL
+
+    fn audiocap_unbind(&self, out_id: HdPathId) -> HdResult {
+        let Some(src) = hdal_path_to_wire_out(out_id) else {
+            return HD_ERR_EINVAL;
+        };
+        self.set_bind(src, ISF_PORT_UNBIND)
     }
-    fn audiocap_start(&self, _path_id: HdPathId) -> HdResult {
-        HD_ERR_FAIL
+
+    fn audiocap_start(&self, path_id: HdPathId) -> HdResult {
+        let Some(wire_out) = hdal_path_to_wire_out(path_id) else {
+            return HD_ERR_EINVAL;
+        };
+        self.set_state(wire_out, ISF_STATE_CMD_START)
     }
-    fn audiocap_stop(&self, _path_id: HdPathId) -> HdResult {
-        HD_ERR_FAIL
+
+    fn audiocap_stop(&self, path_id: HdPathId) -> HdResult {
+        let Some(wire_out) = hdal_path_to_wire_out(path_id) else {
+            return HD_ERR_EINVAL;
+        };
+        self.set_state(wire_out, ISF_STATE_CMD_STOP)
     }
+
     fn audiocap_pull_out_buf(
         &self,
         _path_id: HdPathId,
         _frame: &mut HdAudioFrame,
         _wait_ms: i32,
     ) -> HdResult {
-        HD_ERR_TIMEDOUT
+        HD_ERR_FAIL
     }
+
     fn audiocap_release_out_buf(&self, _path_id: HdPathId, _frame: &HdAudioFrame) -> HdResult {
         HD_ERR_FAIL
     }
 
     fn audioenc_init(&self) -> HdResult {
-        HD_ERR_FAIL
+        let max_path = self
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .adoenc_maxpath;
+        // `11` §8.1 [V]: `{ cmd: 1, path_id: 0x012fffff, p1: 4, p2: 0 }`.
+        self.unit_cmd(
+            ISF_CMD_UNIT_INIT,
+            isf_wire_path(ISF_UNIT_AUDIOENC, ISF_PORT_CTRL),
+            max_path,
+            0,
+        )
     }
+
     fn audioenc_uninit(&self) -> HdResult {
-        HD_OK
+        self.unit_cmd(
+            ISF_CMD_UNIT_UNINIT,
+            isf_wire_path(ISF_UNIT_AUDIOENC, ISF_PORT_CTRL),
+            0,
+            0,
+        )
     }
-    fn audioenc_open(
-        &self,
-        _in_id: HdPathId,
-        _out_id: HdPathId,
-        _path_id: &mut HdPathId,
-    ) -> HdResult {
-        HD_ERR_FAIL
+
+    fn audioenc_open(&self, in_id: HdPathId, out_id: HdPathId, path_id: &mut HdPathId) -> HdResult {
+        if is_hdal_ctrl_path(out_id) {
+            *path_id = out_id;
+            return HD_OK;
+        }
+        let combined = combine_open_id(in_id, out_id);
+        let Some(wire_out) = hdal_path_to_wire_out(combined) else {
+            return HD_ERR_EINVAL;
+        };
+        let rc = self.set_state(wire_out, ISF_STATE_CMD_OPEN);
+        if rc == HD_OK {
+            self.state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .adoenc_ch
+                .insert(wire_out, AudioEncChannelState::default());
+            *path_id = combined;
+        }
+        rc
     }
-    fn audioenc_close(&self, _path_id: HdPathId) -> HdResult {
-        HD_ERR_FAIL
+
+    fn audioenc_close(&self, path_id: HdPathId) -> HdResult {
+        if is_hdal_ctrl_path(path_id) {
+            return HD_OK;
+        }
+        let Some(wire_out) = hdal_path_to_wire_out(path_id) else {
+            return HD_ERR_EINVAL;
+        };
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .adoenc_ch
+            .remove(&wire_out);
+        self.set_state(wire_out, ISF_STATE_CMD_CLOSE)
     }
+
     unsafe fn audioenc_set(
         &self,
-        _path_id: HdPathId,
-        _param_id: u32,
-        _val: *const c_void,
+        path_id: HdPathId,
+        param_id: u32,
+        val: *const c_void,
     ) -> HdResult {
-        HD_ERR_FAIL
+        if val.is_null() {
+            return -37;
+        }
+        let (Some(wire_out), Some(wire_in)) = (
+            hdal_path_to_wire_out(path_id),
+            hdal_path_to_wire_in(path_id),
+        ) else {
+            return HD_ERR_EINVAL;
+        };
+
+        match param_id {
+            HD_AUDIOENC_PARAM_PATH_CONFIG | HD_AUDIOENC_PARAM_PATH_CONFIG2 => {
+                let (codec, sr, bit, mode, buf_ms) = if param_id == HD_AUDIOENC_PARAM_PATH_CONFIG2 {
+                    let c = unsafe { &*val.cast::<HdAudioencPathConfig2>() };
+                    (c.codec_type, c.sample_rate, c.sample_bit, c.mode, c.buf_ms)
+                } else {
+                    let c = unsafe { &*val.cast::<HdAudioencPathConfig>() };
+                    (c.codec_type, c.sample_rate, c.sample_bit, c.mode, 0)
+                };
+                if !matches!(
+                    codec,
+                    HD_AUDIO_CODEC_PCM
+                        | HD_AUDIO_CODEC_AAC
+                        | HD_AUDIO_CODEC_ULAW
+                        | HD_AUDIO_CODEC_ALAW
+                ) {
+                    return HD_ERR_FAIL;
+                }
+                {
+                    let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Some(ch) = st.adoenc_ch.get(&wire_out)
+                        && ch.started
+                        && ch.codec_type != 0
+                        && ch.codec_type != codec
+                    {
+                        return HD_ERR_NOT_ALLOW;
+                    }
+                }
+                let rc = self.set_param_scalar(wire_out, AUDENC_PARAM_CODEC, codec);
+                if rc != HD_OK {
+                    return rc;
+                }
+                let rc = self.set_param_scalar(wire_out, AUDENC_PARAM_ENC_BUF_MS, buf_ms);
+                if rc != HD_OK {
+                    return rc;
+                }
+                let mut max_mem = KflowAudioencMaxMem {
+                    unit_codec: codec,
+                    mode: 7,
+                };
+                let rc = self.set_param_struct(wire_out, AUDENC_PARAM_MAX_MEM, &mut max_mem);
+                if rc != HD_OK {
+                    return rc;
+                }
+                let ch_cnt = if mode == 1 { 1 } else { 2 };
+                let mut in_batch = [
+                    IsfParamPair {
+                        param_id: AUDENC_PARAM_SAMPLE_RATE,
+                        value: sr,
+                    },
+                    IsfParamPair {
+                        param_id: AUDENC_PARAM_CHANNELS,
+                        value: ch_cnt,
+                    },
+                    IsfParamPair {
+                        param_id: AUDENC_PARAM_SAMPLE_BIT,
+                        value: bit,
+                    },
+                ];
+                let rc = self.set_param_batch(wire_in, &mut in_batch);
+                if rc == HD_OK {
+                    let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                    st.adoenc_ch.entry(wire_out).or_default().codec_type = codec;
+                }
+                rc
+            }
+            HD_AUDIOENC_PARAM_IN => {
+                let cfg = unsafe { &*val.cast::<HdAudioencIn>() };
+                let ch_cnt = if cfg.mode == 1 { 1 } else { 2 };
+                let mut batch = [
+                    IsfParamPair {
+                        param_id: AUDENC_PARAM_SAMPLE_RATE,
+                        value: cfg.sample_rate,
+                    },
+                    IsfParamPair {
+                        param_id: AUDENC_PARAM_CHANNELS,
+                        value: ch_cnt,
+                    },
+                    IsfParamPair {
+                        param_id: AUDENC_PARAM_SAMPLE_BIT,
+                        value: cfg.sample_bit,
+                    },
+                ];
+                self.set_param_batch(wire_in, &mut batch)
+            }
+            HD_AUDIOENC_PARAM_OUT => {
+                let cfg = unsafe { &*val.cast::<HdAudioencOut>() };
+                if !matches!(
+                    cfg.codec_type,
+                    HD_AUDIO_CODEC_PCM
+                        | HD_AUDIO_CODEC_AAC
+                        | HD_AUDIO_CODEC_ULAW
+                        | HD_AUDIO_CODEC_ALAW
+                ) {
+                    return HD_ERR_FAIL;
+                }
+                {
+                    let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Some(ch) = st.adoenc_ch.get(&wire_out)
+                        && ch.started
+                        && ch.codec_type != 0
+                        && ch.codec_type != cfg.codec_type
+                    {
+                        return HD_ERR_NOT_ALLOW;
+                    }
+                }
+                let mut batch = [
+                    IsfParamPair {
+                        param_id: AUDENC_PARAM_CODEC,
+                        value: cfg.codec_type,
+                    },
+                    IsfParamPair {
+                        param_id: AUDENC_PARAM_AAC_ADTS,
+                        value: cfg.aac_adts,
+                    },
+                    IsfParamPair {
+                        param_id: AUDENC_PARAM_REC_FORMAT,
+                        value: 7,
+                    },
+                    IsfParamPair {
+                        param_id: AUDENC_PARAM_PULL_QUEUE_MODE,
+                        value: 1,
+                    },
+                ];
+                let rc = self.set_param_batch(wire_out, &mut batch);
+                if rc == HD_OK {
+                    let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                    st.adoenc_ch.entry(wire_out).or_default().codec_type = cfg.codec_type;
+                }
+                rc
+            }
+            _ => -34,
+        }
     }
-    unsafe fn audioenc_get(
-        &self,
-        _path_id: HdPathId,
-        _param_id: u32,
-        _val: *mut c_void,
-    ) -> HdResult {
-        HD_ERR_FAIL
+
+    unsafe fn audioenc_get(&self, path_id: HdPathId, param_id: u32, val: *mut c_void) -> HdResult {
+        if val.is_null() {
+            return -37;
+        }
+        let Some(wire_out) = hdal_path_to_wire_out(path_id) else {
+            return HD_ERR_EINVAL;
+        };
+        match param_id {
+            HD_AUDIOENC_PARAM_BUFINFO => {
+                let started = self
+                    .state
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .adoenc_ch
+                    .get(&wire_out)
+                    .is_some_and(|ch| ch.started);
+                if !started {
+                    return HD_ERR_NOT_START;
+                }
+                let phy_addr = match self.get_param_scalar(wire_out, AUDENC_PARAM_BUFINFO_PHY_ADDR)
+                {
+                    Ok(v) => v,
+                    Err(e) => return e,
+                };
+                let buf_size = match self.get_param_scalar(wire_out, AUDENC_PARAM_BUFINFO_BUF_SIZE)
+                {
+                    Ok(v) => v,
+                    Err(e) => return e,
+                };
+                unsafe {
+                    *val.cast::<HdAudioencBufInfo>() = HdAudioencBufInfo { phy_addr, buf_size };
+                }
+                HD_OK
+            }
+            _ => -34,
+        }
     }
-    fn audioenc_bind(&self, _out_id: HdPathId, _dest_in_id: HdPathId) -> HdResult {
-        HD_ERR_FAIL
+
+    fn audioenc_bind(&self, out_id: HdPathId, dest_in_id: HdPathId) -> HdResult {
+        let (Some(src), Some(dst)) = (
+            hdal_path_to_wire_out(out_id),
+            hdal_path_to_wire_in(dest_in_id),
+        ) else {
+            return HD_ERR_EINVAL;
+        };
+        self.set_bind(src, dst)
     }
-    fn audioenc_unbind(&self, _out_id: HdPathId) -> HdResult {
-        HD_ERR_FAIL
+
+    fn audioenc_unbind(&self, out_id: HdPathId) -> HdResult {
+        let Some(src) = hdal_path_to_wire_out(out_id) else {
+            return HD_ERR_EINVAL;
+        };
+        self.set_bind(src, ISF_PORT_UNBIND)
     }
-    fn audioenc_start(&self, _path_id: HdPathId) -> HdResult {
-        HD_ERR_FAIL
+
+    fn audioenc_start(&self, path_id: HdPathId) -> HdResult {
+        let Some(wire_out) = hdal_path_to_wire_out(path_id) else {
+            return HD_ERR_EINVAL;
+        };
+        let rc = self.set_state(wire_out, ISF_STATE_CMD_START);
+        if rc == HD_OK {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.adoenc_ch.entry(wire_out).or_default().started = true;
+        }
+        rc
     }
-    fn audioenc_stop(&self, _path_id: HdPathId) -> HdResult {
-        HD_ERR_FAIL
+
+    fn audioenc_stop(&self, path_id: HdPathId) -> HdResult {
+        let Some(wire_out) = hdal_path_to_wire_out(path_id) else {
+            return HD_ERR_EINVAL;
+        };
+        let rc = self.set_state(wire_out, ISF_STATE_CMD_STOP);
+        if rc == HD_OK {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(ch) = st.adoenc_ch.get_mut(&wire_out) {
+                ch.started = false;
+            }
+        }
+        rc
     }
+
     fn audioenc_pull_out_buf(
         &self,
-        _path_id: HdPathId,
-        _bs: &mut HdAudioBs,
-        _wait_ms: i32,
+        path_id: HdPathId,
+        bs: &mut HdAudioBs,
+        wait_ms: i32,
     ) -> HdResult {
-        HD_ERR_TIMEDOUT
+        let Some(wire_out) = hdal_path_to_wire_out(path_id) else {
+            return HD_ERR_EINVAL;
+        };
+        let mut blob = IsfDataBlob::zeroed();
+        let rc = self.transport.flow_data_ioctl(
+            ISF_FLOW_IOC_PULL_DATA,
+            wire_out,
+            &mut blob,
+            wait_ms as u32,
+        );
+        if rc != HD_OK {
+            return rc;
+        }
+        match isf_data_to_audioenc_bs(&blob) {
+            Ok(converted) => {
+                *bs = converted;
+                HD_OK
+            }
+            Err(e) => {
+                let mut rel = IsfDataBlob::for_audioenc_release(audioenc_hdata_to_blk(blob.blk));
+                let _ = self.transport.flow_data_ioctl(
+                    ISF_FLOW_IOC_RELEASE_DATA,
+                    wire_out,
+                    &mut rel,
+                    0,
+                );
+                e
+            }
+        }
     }
-    fn audioenc_release_out_buf(&self, _path_id: HdPathId, _bs: &HdAudioBs) -> HdResult {
-        HD_ERR_FAIL
+
+    fn audioenc_release_out_buf(&self, path_id: HdPathId, bs: &HdAudioBs) -> HdResult {
+        let Some(wire_out) = hdal_path_to_wire_out(path_id) else {
+            return HD_ERR_EINVAL;
+        };
+        let mut blob = IsfDataBlob::for_audioenc_release(bs.blk);
+        self.transport
+            .flow_data_ioctl(ISF_FLOW_IOC_RELEASE_DATA, wire_out, &mut blob, 0)
     }
 }
 
@@ -2299,6 +2846,25 @@ impl MockKernelTransport {
         blob.set_timestamp(ts_us);
         st.pull_queues.entry(wire_out).or_default().push_back(blob);
     }
+    /// Enqueues a synthetic 16 kHz mono AAC-LC frame into kernel audioenc wire channel `wire_out`.
+    pub fn enqueue_aac_frame(&self, wire_out: u32, count: u32, ts_us: u32) {
+        let mut st = self.state.lock().unwrap();
+        let payload = crate::mock::MOCK_AAC_RAW_PAYLOAD;
+        let pa = st.write_to_ring(wire_out, payload);
+        let h_data = 0x0001_0000 | (st.next_blk & 0xffff);
+        st.next_blk += 1;
+
+        let mut blob = IsfDataBlob::zeroed();
+        blob.sign = ISF_DATA_SIGN;
+        blob.blk = h_data;
+        blob.data_sign = ISF_DATA_AUDENC_SIGN;
+        blob.set_audio_unit_codec(HD_AUDIO_CODEC_AAC);
+        blob.set_audio_phy_addr(pa);
+        blob.set_audio_size(payload.len() as u32);
+        blob.set_audio_timestamp(ts_us);
+        blob.set_audio_count(count);
+        st.pull_queues.entry(wire_out).or_default().push_back(blob);
+    }
 }
 
 impl Default for MockKernelTransport {
@@ -2353,7 +2919,7 @@ impl KernelIoctlTransport for MockKernelTransport {
                 let next = match (cur, arg) {
                     (0, ISF_STATE_CMD_OPEN) => Ok(1),
                     (1, ISF_STATE_CMD_START) | (2, ISF_STATE_CMD_START) => {
-                        if (path >> 16) == ISF_UNIT_VIDEOENC {
+                        if (path >> 16) == ISF_UNIT_VIDEOENC || (path >> 16) == ISF_UNIT_AUDIOENC {
                             let _ = st.ensure_ring(path);
                         }
                         Ok(2)
@@ -2396,10 +2962,10 @@ impl KernelIoctlTransport for MockKernelTransport {
                 rec_path = u32::from_le_bytes(payload[4..8].try_into().unwrap());
                 rec_param = u32::from_le_bytes(payload[8..12].try_into().unwrap());
                 let val = match rec_param {
-                    VDOENC_PARAM_BUFINFO_PHY_ADDR => {
+                    VDOENC_PARAM_BUFINFO_PHY_ADDR | AUDENC_PARAM_BUFINFO_PHY_ADDR => {
                         st.rings.get(&rec_path).map_or(0, |r| r.phy_addr)
                     }
-                    VDOENC_PARAM_BUFINFO_BUF_SIZE => {
+                    VDOENC_PARAM_BUFINFO_BUF_SIZE | AUDENC_PARAM_BUFINFO_BUF_SIZE => {
                         st.rings.get(&rec_path).map_or(0, |r| r.buf.len() as u32)
                     }
                     VDOENC_PARAM_TRIG_SNAPSHOT => *st.last_snap_size.get(&rec_path).unwrap_or(&0),
@@ -2492,7 +3058,11 @@ impl KernelIoctlTransport for MockKernelTransport {
                 }
             }
             ISF_FLOW_IOC_RELEASE_DATA => {
-                if data.sign != ISF_DATA_SIGN || data.data_sign != ISF_DATA_VDOENC_SIGN {
+                let valid_sign = data.sign == ISF_DATA_SIGN
+                    && (data.data_sign == ISF_DATA_VDOENC_SIGN
+                        || data.data_sign == ISF_DATA_AUDENC_SIGN
+                        || data.data_sign == HD_AUDIO_BS_SIGN);
+                if !valid_sign {
                     HD_ERR_EINVAL
                 } else if st.held_blks.remove(&data.blk).is_some() {
                     HD_OK
@@ -2522,6 +3092,7 @@ impl KernelIoctlTransport for MockKernelTransport {
                 payload[0x284..0x288].copy_from_slice(&0i32.to_le_bytes());
             }
             NVTMPP_IOC_VB_GET_BLOCK if payload.len() == 16 => {
+                // `04` §4 [V]: +0x00 pool (i32), +0x04 blk_size (u32), +0x08 ddr_id (u32), +0x0c out_blk (u32).
                 let blk_size = u32::from_le_bytes(payload[4..8].try_into().unwrap()) as usize;
                 let blk = 0xc000_0000 | st.next_blk;
                 st.next_blk += 1;
@@ -2536,8 +3107,7 @@ impl KernelIoctlTransport for MockKernelTransport {
                         mapped: false,
                     },
                 );
-                payload[8..12].copy_from_slice(&blk.to_le_bytes());
-                payload[12..16].copy_from_slice(&0i32.to_le_bytes());
+                payload[12..16].copy_from_slice(&blk.to_le_bytes());
             }
             NVTMPP_IOC_VB_BLK2PA if payload.len() == 8 => {
                 let blk = u32::from_le_bytes(payload[0..4].try_into().unwrap());
@@ -3080,5 +3650,107 @@ mod tests {
         assert_eq!(backend.videoenc_uninit(), HD_OK);
         assert_eq!(backend.common_mem_uninit(), HD_OK);
         assert_eq!(backend.common_uninit(), HD_OK);
+    }
+
+    #[test]
+    fn direct_backend_audio_aac_16k_mono_bringup_pull_timeout_release_and_teardown() {
+        use crate::audio::{AudioCap, AudioEnc, AudioPreset};
+        use crate::error::HdalError;
+        use nvt_hdal_sys::{
+            HD_AUDIOCAP_0_CTRL, HD_AUDIOCAP_0_IN_0, HD_AUDIOCAP_0_OUT_0, HD_AUDIOENC_0_IN_0,
+            HD_AUDIOENC_0_OUT_0, audioenc_blk_to_hdata,
+        };
+
+        let transport = MockKernelTransport::new();
+        let backend = DirectIoctlBackend::new(transport.clone());
+
+        // Enqueue one 16 kHz mono AAC frame on audioenc wire channel 0 (`0x012f_0000`).
+        transport.enqueue_aac_frame(0x012f_0000, 1, 64_000);
+        let preset = AudioPreset::default_aac_16k_mono(false);
+
+        {
+            let ctx = HdalContext::init(std::sync::Arc::new(backend)).unwrap();
+            let pool_cfg = dual_stream_pools_for_sensor("nvt_sen_gc8613", None).unwrap();
+            let _mem = MemPools::init(&ctx, &pool_cfg).unwrap();
+
+            let acap = AudioCap::init(&ctx).unwrap();
+            let aenc = AudioEnc::init(&ctx).unwrap();
+
+            let cap_ctrl = acap.open_ctrl(HD_AUDIOCAP_0_CTRL).unwrap();
+            cap_ctrl.set_dev_config(&preset.cap_dev_cfg).unwrap();
+            cap_ctrl.set_drv_config(&preset.cap_drv_cfg).unwrap();
+
+            let cap_path = acap
+                .open_path(HD_AUDIOCAP_0_IN_0, HD_AUDIOCAP_0_OUT_0)
+                .unwrap();
+            cap_path.set_in(&preset.cap_in).unwrap();
+            cap_path.set_out_anr(&preset.cap_anr).unwrap();
+
+            let enc_path = aenc
+                .open_path(HD_AUDIOENC_0_IN_0, HD_AUDIOENC_0_OUT_0)
+                .unwrap();
+            enc_path.set_path_config(&preset.enc_path_cfg).unwrap();
+            enc_path.set_in(&preset.enc_in).unwrap();
+            enc_path.set_out(&preset.enc_out).unwrap();
+            cap_ctrl.set_volume(&preset.cap_volume).unwrap();
+
+            let _bind = acap.bind(HD_AUDIOCAP_0_OUT_0, HD_AUDIOENC_0_IN_0).unwrap();
+            let _rcap = cap_path.start().unwrap();
+            let renc = enc_path.start_and_mmap().unwrap();
+
+            // Pull the AAC frame and verify payload, codec, timestamp, and blk encoding.
+            let g = renc.pull_frame(500).unwrap();
+            assert_eq!(g.codec(), HD_AUDIO_CODEC_AAC);
+            assert_eq!(g.timestamp_us(), 64_000);
+            assert_eq!(
+                g.data().unwrap().as_slices().0,
+                crate::mock::MOCK_AAC_RAW_PAYLOAD
+            );
+            let pulled_blk = g.raw().blk;
+            assert_eq!(pulled_blk >> 16, 0x1201);
+            assert_eq!(audioenc_blk_to_hdata(pulled_blk) >> 16, 0x0001);
+            drop(g);
+
+            // Second pull with empty queue returns -15 -> `HdalError::TimedOut`.
+            let err = renc
+                .pull_frame(10)
+                .err()
+                .expect("second pull must time out");
+            assert!(matches!(err, HdalError::TimedOut));
+        }
+
+        // Teardown verified: zero leaked blocks or mmaps.
+        assert_eq!(transport.held_block_count(), 0);
+        assert_eq!(transport.active_mmap_count(), 0);
+
+        let recs = transport.records();
+        // Verify `0xc014_4921` unit init: audiocap `0x012b_ffff` p1=2, audioenc `0x012f_ffff` p1=4.
+        assert!(recs.iter().any(|r| {
+            r.cmd == ISF_FLOW_IOC_CMD
+                && r.path_id == 0x012b_ffff
+                && u32::from_le_bytes(r.payload[4..8].try_into().unwrap()) == ISF_CMD_UNIT_INIT
+                && u32::from_le_bytes(r.payload[12..16].try_into().unwrap()) == 2
+        }));
+        assert!(recs.iter().any(|r| {
+            r.cmd == ISF_FLOW_IOC_CMD
+                && r.path_id == 0x012f_ffff
+                && u32::from_le_bytes(r.payload[4..8].try_into().unwrap()) == ISF_CMD_UNIT_INIT
+                && u32::from_le_bytes(r.payload[12..16].try_into().unwrap()) == 4
+        }));
+        // Verify `0x1020` (`ISF_AUD_PARAM_MAX_FRAME`, 16 B) sent on `0x012b_0080`.
+        assert!(recs.iter().any(|r| {
+            r.path_id == 0x012b_0080
+                && r.param_id == ISF_PARAM_AUD_MAX_FRAME
+                && r.payload.len() == 16
+                && u32::from_le_bytes(r.payload[12..16].try_into().unwrap()) == 16_000
+        }));
+        // Verify `0xc018_490a` release echoed `"ISFD"` + raw `h_data` + `"AENC"`.
+        assert!(recs.iter().any(|r| {
+            r.cmd == ISF_FLOW_IOC_RELEASE_DATA
+                && r.path_id == 0x012f_0000
+                && u32::from_le_bytes(r.payload[0..4].try_into().unwrap()) == ISF_DATA_SIGN
+                && u32::from_le_bytes(r.payload[0x18..0x1c].try_into().unwrap())
+                    == ISF_DATA_AUDENC_SIGN
+        }));
     }
 }

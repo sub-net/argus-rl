@@ -37,6 +37,7 @@ CAM_WATCHDOG="0"
 CAM_IR_MODE="auto"
 CAM_IR_LED_PERCENT="100"
 CAM_USE_SD_BIN="0"
+CAM_DIRECT_IOCTL="0"
 
 is_valid_mac() {
     case "$1" in
@@ -222,7 +223,7 @@ load_env_file() {
         key="${line%%=*}"
         raw_val="${line#*=}"
         case "$key" in
-            CAM_IP|CAM_NETMASK|CAM_GW|CAM_MAC|CAM_DHCP|CAM_AUTH_USER|ARGUS_RL_USER|ARGUS_RL_PASS|CAM_NO_AUDIO|CAM_WATCHDOG|CAM_IR_MODE|CAM_IR_LED_PERCENT|CAM_USE_SD_BIN)
+            CAM_IP|CAM_NETMASK|CAM_GW|CAM_MAC|CAM_DHCP|CAM_AUTH_USER|ARGUS_RL_USER|ARGUS_RL_PASS|CAM_NO_AUDIO|CAM_WATCHDOG|CAM_IR_MODE|CAM_IR_LED_PERCENT|CAM_USE_SD_BIN|CAM_DIRECT_IOCTL)
                 unquote_env_value "$raw_val"
                 case "$key" in
                     CAM_IP)             CAM_IP="$UNQUOTED_VAL" ;;
@@ -238,6 +239,7 @@ load_env_file() {
                     CAM_IR_MODE)        CAM_IR_MODE="$UNQUOTED_VAL" ;;
                     CAM_IR_LED_PERCENT) CAM_IR_LED_PERCENT="$UNQUOTED_VAL" ;;
                     CAM_USE_SD_BIN)     CAM_USE_SD_BIN="$UNQUOTED_VAL" ;;
+                    CAM_DIRECT_IOCTL)   CAM_DIRECT_IOCTL="$UNQUOTED_VAL" ;;
                 esac
                 ;;
             *)
@@ -386,6 +388,9 @@ fi
         fi
         if [ "$CAM_WATCHDOG" = "1" ]; then
             set -- "$@" --watchdog
+        fi
+        if [ "$CAM_DIRECT_IOCTL" = "1" ]; then
+            set -- "$@" --direct-ioctl
         fi
 
         printf '[vg_boot] starting %s\n' "$BIN" >> "$LOG_FILE" 2>&1
