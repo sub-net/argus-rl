@@ -10,6 +10,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
+use crate::af::{ISPT_ITEM_VA_DATA_GET, ISPT_ITEM_VA_INDEP_DATA_GET, IsptVaData, IsptVaIndepData};
 use crate::md::{ISPT_ITEM_MD_DATA, ISPT_ITEM_MD_STA, IsptMdData, IsptMdSta, MD_GRID_BLOCKS};
 use crate::sensor::IspProfile;
 use crate::{BoardError, BoardPaths, Result};
@@ -552,6 +553,8 @@ pub trait IspControl {
     fn poll_md_sta(&self, isp_id: u32) -> Result<IsptMdSta>;
     fn get_image_settings(&self, isp_id: u32) -> Result<ImageSettings>;
     fn apply_image_settings(&self, isp_id: u32, settings: &ImageSettings) -> Result<()>;
+    fn get_va_data(&self, isp_id: u32) -> Result<IsptVaData>;
+    fn get_va_indep_data(&self, isp_id: u32) -> Result<IsptVaIndepData>;
 }
 
 impl<T: IspControl + ?Sized> IspControl for Box<T> {
@@ -582,6 +585,14 @@ impl<T: IspControl + ?Sized> IspControl for Box<T> {
     fn apply_image_settings(&self, isp_id: u32, settings: &ImageSettings) -> Result<()> {
         (**self).apply_image_settings(isp_id, settings)
     }
+
+    fn get_va_data(&self, isp_id: u32) -> Result<IsptVaData> {
+        (**self).get_va_data(isp_id)
+    }
+
+    fn get_va_indep_data(&self, isp_id: u32) -> Result<IsptVaIndepData> {
+        (**self).get_va_indep_data(isp_id)
+    }
 }
 
 impl<T: IspControl + ?Sized> IspControl for std::sync::Arc<T> {
@@ -611,6 +622,52 @@ impl<T: IspControl + ?Sized> IspControl for std::sync::Arc<T> {
 
     fn apply_image_settings(&self, isp_id: u32, settings: &ImageSettings) -> Result<()> {
         (**self).apply_image_settings(isp_id, settings)
+    }
+
+    fn get_va_data(&self, isp_id: u32) -> Result<IsptVaData> {
+        (**self).get_va_data(isp_id)
+    }
+
+    fn get_va_indep_data(&self, isp_id: u32) -> Result<IsptVaIndepData> {
+        (**self).get_va_indep_data(isp_id)
+    }
+}
+
+impl<T: IspControl + ?Sized> IspControl for &T {
+    fn reload_profile(&self, isp_id: u32, profile: &IspProfile) -> Result<()> {
+        (**self).reload_profile(isp_id, profile)
+    }
+
+    fn set_night_mode(&self, isp_id: u32, night: bool) -> Result<()> {
+        (**self).set_night_mode(isp_id, night)
+    }
+
+    fn set_saturation(&self, isp_id: u32, level: u32) -> Result<()> {
+        (**self).set_saturation(isp_id, level)
+    }
+
+    fn poll_ae_status(&self, isp_id: u32) -> Result<AetStatusRaw> {
+        (**self).poll_ae_status(isp_id)
+    }
+
+    fn poll_md_sta(&self, isp_id: u32) -> Result<IsptMdSta> {
+        (**self).poll_md_sta(isp_id)
+    }
+
+    fn get_image_settings(&self, isp_id: u32) -> Result<ImageSettings> {
+        (**self).get_image_settings(isp_id)
+    }
+
+    fn apply_image_settings(&self, isp_id: u32, settings: &ImageSettings) -> Result<()> {
+        (**self).apply_image_settings(isp_id, settings)
+    }
+
+    fn get_va_data(&self, isp_id: u32) -> Result<IsptVaData> {
+        (**self).get_va_data(isp_id)
+    }
+
+    fn get_va_indep_data(&self, isp_id: u32) -> Result<IsptVaIndepData> {
+        (**self).get_va_indep_data(isp_id)
     }
 }
 
@@ -708,6 +765,20 @@ impl IspDevice {
         let mut data = IsptMdData::zeroed(isp_id);
         self.ioctl_raw(ISPT_ITEM_MD_DATA, (&raw mut data).cast())?;
         Ok(data)
+    }
+
+    /// Read `ISPT_ITEM_VA_DATA` (`0xc004631e`, 2052 B) hardware contrast-AF VA grid (`12` §6.3).
+    pub fn get_va_data(&self, isp_id: u32) -> Result<IsptVaData> {
+        let mut va = IsptVaData::zeroed(isp_id);
+        self.ioctl_raw(ISPT_ITEM_VA_DATA_GET, (&raw mut va).cast())?;
+        Ok(va)
+    }
+
+    /// Read `ISPT_ITEM_VA_INDEP_DATA` (`0xc004631f`, 164 B) 5 independent VA ROI windows (`12` §6.3).
+    pub fn get_va_indep_data(&self, isp_id: u32) -> Result<IsptVaIndepData> {
+        let mut indep = IsptVaIndepData::zeroed(isp_id);
+        self.ioctl_raw(ISPT_ITEM_VA_INDEP_DATA_GET, (&raw mut indep).cast())?;
+        Ok(indep)
     }
 
     /// Read a scalar 8-byte `{ id, val }` ISP parameter.
@@ -982,6 +1053,14 @@ impl IspControl for IspDevice {
     fn apply_image_settings(&self, isp_id: u32, settings: &ImageSettings) -> Result<()> {
         IspDevice::apply_image_settings(self, isp_id, settings)
     }
+
+    fn get_va_data(&self, isp_id: u32) -> Result<IsptVaData> {
+        IspDevice::get_va_data(self, isp_id)
+    }
+
+    fn get_va_indep_data(&self, isp_id: u32) -> Result<IsptVaIndepData> {
+        IspDevice::get_va_indep_data(self, isp_id)
+    }
 }
 
 /// Recorded operation on [`MockIspControl`].
@@ -993,12 +1072,16 @@ pub enum MockIspOp {
     PollAeStatus(u32),
     PollMdSta(u32),
     ApplyImageSettings(u32, ImageSettings),
+    GetVaData(u32),
+    GetVaIndepData(u32),
 }
 
 #[derive(Debug)]
 struct MockIspState {
     ae_status: AetStatusRaw,
     md_sta: IsptMdSta,
+    va_data: IsptVaData,
+    va_indep_data: IsptVaIndepData,
     image_settings: ImageSettings,
     ops: Vec<MockIspOp>,
 }
@@ -1028,10 +1111,25 @@ impl MockIspControl {
             state: Mutex::new(MockIspState {
                 ae_status,
                 md_sta,
+                va_data: IsptVaData::zeroed(0),
+                va_indep_data: IsptVaIndepData::zeroed(0),
                 image_settings: ImageSettings::default(),
                 ops: Vec::new(),
             }),
         }
+    }
+
+    /// Replace the simulated [`IsptVaData`] returned by `get_va_data`.
+    pub fn set_va_data(&self, va: IsptVaData) {
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).va_data = va;
+    }
+
+    /// Replace the simulated [`IsptVaIndepData`] returned by `get_va_indep_data`.
+    pub fn set_va_indep_data(&self, indep: IsptVaIndepData) {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .va_indep_data = indep;
     }
 
     /// Update the simulated micro-LV returned by `poll_ae_status`.
@@ -1133,6 +1231,22 @@ impl IspControl for MockIspControl {
         st.ops
             .push(MockIspOp::ApplyImageSettings(isp_id, *settings));
         Ok(())
+    }
+
+    fn get_va_data(&self, isp_id: u32) -> Result<IsptVaData> {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.ops.push(MockIspOp::GetVaData(isp_id));
+        let mut copy = st.va_data;
+        copy.id = isp_id;
+        Ok(copy)
+    }
+
+    fn get_va_indep_data(&self, isp_id: u32) -> Result<IsptVaIndepData> {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.ops.push(MockIspOp::GetVaIndepData(isp_id));
+        let mut copy = st.va_indep_data;
+        copy.id = isp_id;
+        Ok(copy)
     }
 }
 

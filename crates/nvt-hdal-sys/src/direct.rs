@@ -216,12 +216,16 @@ pub const NVTMPP_IOC_VB_CONF: u32 = 0xc288_5000;
 pub const NVTMPP_IOC_VB_INIT: u32 = 0x8004_5002;
 pub const NVTMPP_IOC_VB_EXIT: u32 = 0x8004_5003;
 pub const NVTMPP_IOC_VB_ALLOC: u32 = 0xc028_5004;
+pub const NVTMPP_IOC_VB_CREATE_POOL: u32 = NVTMPP_IOC_VB_ALLOC;
 pub const NVTMPP_IOC_VB_FREE_BLK: u32 = 0xc008_5005;
+pub const NVTMPP_IOC_VB_DESTROY_POOL: u32 = NVTMPP_IOC_VB_FREE_BLK;
 pub const NVTMPP_IOC_VB_GET_BLOCK: u32 = 0xc010_5006;
 pub const NVTMPP_IOC_VB_REL_BLOCK: u32 = 0xc008_5007;
 pub const NVTMPP_IOC_VB_BLK2PA: u32 = 0xc008_5008;
 pub const NVTMPP_IOC_VB_CACHE_SYNC: u32 = 0xc010_5009;
 pub const NVTMPP_IOC_VB_FREE: u32 = 0xc00c_500a;
+pub const NVTMPP_IOC_VB_PA2VA: u32 = 0xc008_500b;
+pub const NVTMPP_IOC_VB_VA2PA: u32 = 0xc008_5011;
 
 // AArch64 LP64 `/dev/nvtmpp` ioctl commands (`NS02302` / `IPC_NT18`; `[V-NT18-REF]`)
 pub const NVTMPP_IOC_VB_SET_CONF_64: u32 = 0xcc10_5000;
@@ -693,6 +697,35 @@ pub struct NvtmppBlk2PaIoctl {
     pub out_pa: u32,
 }
 
+/// 40-byte (`0x28`) `VB_CREATE_POOL` record for `NVTMPP_IOC_VB_ALLOC` (`0xc028_5004`; `04` §4). `[V]`
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct NvtmppCreatePoolIoctl32 {
+    pub pool_name: [u8; 24],
+    pub blk_size: u32,
+    pub blk_cnt: u32,
+    pub ddr_id: u32,
+    /// OUT: created pool handle, or `-1` on failure.
+    pub out_pool: i32,
+}
+
+/// 8-byte `VB_DESTROY_POOL` record for `NVTMPP_IOC_VB_FREE_BLK` (`0xc008_5005`; `04` §4). `[V]`
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct NvtmppDestroyPoolIoctl32 {
+    pub pool: i32,
+    pub out_status: i32,
+}
+
+/// 12-byte `VB_PA_TO_POOL` record for `NVTMPP_IOC_VB_FREE` (`0xc00c_500a`; `04` §4). `[V]`
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct NvtmppPaToPoolIoctl32 {
+    pub phy_addr: u32,
+    pub out_pool: i32,
+    pub out_size: u32,
+}
+
 // ---------------------------------------------------------------------------
 // AArch64 LP64 `/dev/nvtmpp` & `/dev/isf_flow0` wire structs (`NS02302` `[V-NT18-REF]`)
 // ---------------------------------------------------------------------------
@@ -1022,6 +1055,15 @@ impl IsfDataBlob {
         b.sign = ISF_DATA_SIGN;
         b.blk = blk;
         b.data_sign = ISF_DATA_VDOENC_SIGN;
+        b
+    }
+
+    /// Minimal `videoproc` NV12 frame release descriptor (`"ISFD"`, `blk`, `"VFRM"`; `10` §5). `[V]`
+    pub const fn for_videoproc_release(blk: u32) -> Self {
+        let mut b = Self::zeroed();
+        b.sign = ISF_DATA_SIGN;
+        b.blk = blk;
+        b.data_sign = crate::md::HD_VIDEO_FRAME_SIGN;
         b
     }
 
@@ -1535,6 +1577,19 @@ const _: () = {
     assert!(size_of::<NvtmppBlk2PaIoctl>() == 8);
     assert!(offset_of!(NvtmppBlk2PaIoctl, blk) == 0x00);
     assert!(offset_of!(NvtmppBlk2PaIoctl, out_pa) == 0x04);
+    assert!(size_of::<NvtmppCreatePoolIoctl32>() == 0x28);
+    assert!(offset_of!(NvtmppCreatePoolIoctl32, pool_name) == 0x00);
+    assert!(offset_of!(NvtmppCreatePoolIoctl32, blk_size) == 0x18);
+    assert!(offset_of!(NvtmppCreatePoolIoctl32, blk_cnt) == 0x1c);
+    assert!(offset_of!(NvtmppCreatePoolIoctl32, ddr_id) == 0x20);
+    assert!(offset_of!(NvtmppCreatePoolIoctl32, out_pool) == 0x24);
+    assert!(size_of::<NvtmppDestroyPoolIoctl32>() == 8);
+    assert!(offset_of!(NvtmppDestroyPoolIoctl32, pool) == 0x00);
+    assert!(offset_of!(NvtmppDestroyPoolIoctl32, out_status) == 0x04);
+    assert!(size_of::<NvtmppPaToPoolIoctl32>() == 12);
+    assert!(offset_of!(NvtmppPaToPoolIoctl32, phy_addr) == 0x00);
+    assert!(offset_of!(NvtmppPaToPoolIoctl32, out_pool) == 0x04);
+    assert!(offset_of!(NvtmppPaToPoolIoctl32, out_size) == 0x08);
 
     // `/dev/isf_flowN` structs (`03` §3, `11` §2)
     assert!(size_of::<IsfFlowInitIoctl>() == 20);

@@ -78,6 +78,10 @@ pub struct DaemonMetrics {
     ntp_offset_us: AtomicI64,
     soc_temp_valid: AtomicBool,
     soc_temp_mc: AtomicI32,
+    npu_loaded: AtomicBool,
+    npu_inferences_total: AtomicU64,
+    npu_last_infer_us: AtomicU64,
+    npu_detections_count: AtomicU64,
 }
 
 impl DaemonMetrics {
@@ -153,6 +157,10 @@ impl DaemonMetrics {
             ntp_offset_us: AtomicI64::new(0),
             soc_temp_valid: AtomicBool::new(false),
             soc_temp_mc: AtomicI32::new(0),
+            npu_loaded: AtomicBool::new(false),
+            npu_inferences_total: AtomicU64::new(0),
+            npu_last_infer_us: AtomicU64::new(0),
+            npu_detections_count: AtomicU64::new(0),
         }
     }
 
@@ -169,6 +177,20 @@ impl DaemonMetrics {
     pub fn set_ntp_sync(&self, offset_us: i64) {
         self.ntp_offset_us.store(offset_us, Ordering::Relaxed);
         self.ntp_synced.store(true, Ordering::Relaxed);
+    }
+
+    pub fn set_npu_loaded(&self, loaded: bool) {
+        self.npu_loaded.store(loaded, Ordering::Relaxed);
+        if !loaded {
+            self.npu_detections_count.store(0, Ordering::Relaxed);
+        }
+    }
+
+    pub fn record_npu_inference(&self, infer_us: u64, detections_count: u64) {
+        self.npu_inferences_total.fetch_add(1, Ordering::Relaxed);
+        self.npu_last_infer_us.store(infer_us, Ordering::Relaxed);
+        self.npu_detections_count
+            .store(detections_count, Ordering::Relaxed);
     }
 
     pub fn set_soc_temp_celsius(&self, temp: Option<f64>) {
@@ -518,6 +540,38 @@ impl DaemonMetrics {
             let _ = writeln!(out, "# TYPE argus_rl_soc_temp_celsius gauge");
             let _ = writeln!(out, "argus_rl_soc_temp_celsius {temp_c:.1}");
         }
+
+        let npu_loaded = u8::from(self.npu_loaded.load(Ordering::Relaxed));
+        let npu_inferences = self.npu_inferences_total.load(Ordering::Relaxed);
+        let npu_last_ms = self.npu_last_infer_us.load(Ordering::Relaxed) as f64 / 1_000.0;
+        let npu_dets = self.npu_detections_count.load(Ordering::Relaxed);
+        let _ = writeln!(
+            out,
+            "# HELP argus_rl_npu_loaded Whether an .nvtm NPU model is currently loaded (1 = loaded, 0 = unloaded)."
+        );
+        let _ = writeln!(out, "# TYPE argus_rl_npu_loaded gauge");
+        let _ = writeln!(out, "argus_rl_npu_loaded {npu_loaded}");
+
+        let _ = writeln!(
+            out,
+            "# HELP argus_rl_npu_inferences_total Total NPU inference runs completed."
+        );
+        let _ = writeln!(out, "# TYPE argus_rl_npu_inferences_total counter");
+        let _ = writeln!(out, "argus_rl_npu_inferences_total {npu_inferences}");
+
+        let _ = writeln!(
+            out,
+            "# HELP argus_rl_npu_last_infer_ms Duration of the latest NPU inference in milliseconds."
+        );
+        let _ = writeln!(out, "# TYPE argus_rl_npu_last_infer_ms gauge");
+        let _ = writeln!(out, "argus_rl_npu_last_infer_ms {npu_last_ms:.3}");
+
+        let _ = writeln!(
+            out,
+            "# HELP argus_rl_npu_detections_count Number of detections in the latest NPU frame."
+        );
+        let _ = writeln!(out, "# TYPE argus_rl_npu_detections_count gauge");
+        let _ = writeln!(out, "argus_rl_npu_detections_count {npu_dets}");
 
         out
     }

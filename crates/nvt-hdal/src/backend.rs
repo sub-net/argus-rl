@@ -7,7 +7,7 @@ use std::path::Path;
 
 use nvt_hdal_sys::{
     HdAudioBs, HdAudioFrame, HdCommonMemInitConfig, HdCommonMemVbBlk, HdPathId, HdResult,
-    HdVideoencBs, HdalApi,
+    HdVideoencBs, HdalApi, md::HdVideoFrame,
 };
 
 use crate::error::{HdalError, Result};
@@ -69,6 +69,13 @@ pub trait HdalBackend: Send + Sync + 'static {
     fn videoproc_unbind(&self, out_id: HdPathId) -> HdResult;
     fn videoproc_start(&self, path_id: HdPathId) -> HdResult;
     fn videoproc_stop(&self, path_id: HdPathId) -> HdResult;
+    fn videoproc_pull_out_buf(
+        &self,
+        path_id: HdPathId,
+        frame: &mut HdVideoFrame,
+        wait_ms: i32,
+    ) -> HdResult;
+    fn videoproc_release_out_buf(&self, path_id: HdPathId, frame: &HdVideoFrame) -> HdResult;
 
     fn videoenc_init(&self) -> HdResult;
     fn videoenc_uninit(&self) -> HdResult;
@@ -288,6 +295,17 @@ impl HdalBackend for LibHdalBackend {
     }
     fn videoproc_stop(&self, path_id: HdPathId) -> HdResult {
         unsafe { (self.api.hd_videoproc_stop)(path_id) }
+    }
+    fn videoproc_pull_out_buf(
+        &self,
+        path_id: HdPathId,
+        frame: &mut HdVideoFrame,
+        wait_ms: i32,
+    ) -> HdResult {
+        unsafe { (self.api.hd_videoproc_pull_out_buf)(path_id, frame as *mut _, wait_ms) }
+    }
+    fn videoproc_release_out_buf(&self, path_id: HdPathId, frame: &HdVideoFrame) -> HdResult {
+        unsafe { (self.api.hd_videoproc_release_out_buf)(path_id, frame as *const _) }
     }
 
     fn videoenc_init(&self) -> HdResult {

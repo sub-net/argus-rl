@@ -81,6 +81,36 @@ pub trait PanTiltDriver {
     fn home(&mut self) -> Result<()>;
 }
 
+impl<T: PanTiltDriver + ?Sized> PanTiltDriver for Box<T> {
+    fn capabilities(&self) -> PtzCapabilities {
+        (**self).capabilities()
+    }
+
+    fn position(&mut self) -> Result<PtzPosition> {
+        (**self).position()
+    }
+
+    fn is_busy(&mut self) -> Result<PtzBusy> {
+        (**self).is_busy()
+    }
+
+    fn move_to(&mut self, pan: u16, tilt: u16, speed: u8) -> Result<()> {
+        (**self).move_to(pan, tilt, speed)
+    }
+
+    fn move_continuous(&mut self, pan_dir: PanDir, tilt_dir: TiltDir, speed: u8) -> Result<()> {
+        (**self).move_continuous(pan_dir, tilt_dir, speed)
+    }
+
+    fn stop(&mut self) -> Result<()> {
+        (**self).stop()
+    }
+
+    fn home(&mut self) -> Result<()> {
+        (**self).home()
+    }
+}
+
 // ============================================================================
 // UART PTZ MCU Backend (`12-ptz-af-lighting.md` §3)
 // ============================================================================

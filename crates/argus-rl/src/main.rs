@@ -16,6 +16,8 @@ mod http;
 mod ir_json;
 mod metrics;
 mod net;
+mod npu_runner;
+mod onvif_bridge;
 mod ota;
 mod persist;
 mod ptz_json;

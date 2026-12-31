@@ -670,6 +670,14 @@ mod tests {
         ) -> Result<()> {
             settings.validate()
         }
+
+        fn get_va_data(&self, isp_id: u32) -> Result<crate::af::IsptVaData> {
+            Ok(crate::af::IsptVaData::zeroed(isp_id))
+        }
+
+        fn get_va_indep_data(&self, isp_id: u32) -> Result<crate::af::IsptVaIndepData> {
+            Ok(crate::af::IsptVaIndepData::zeroed(isp_id))
+        }
     }
 
     struct TraceIrCut {

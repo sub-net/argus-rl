@@ -3,7 +3,7 @@ name = "argus-rl"
 version.workspace = true
 edition.workspace = true
 authors.workspace = true
-license.workspace = true
+license-file.workspace = true
 publish.workspace = true
 repository.workspace = true
 description = "Lightweight Rust camera daemon for Argus (RTSP + hardware JPEG snapshot)"
@@ -13,4 +13,5 @@ libc.workspace = true
 nvt-board = { path = "../nvt-board" }
 nvt-hdal = { path = "../nvt-hdal" }
 nvt-pak = { path = "../nvt-pak" }
+onvif-lite = { path = "../onvif-lite" }
 rtsp-server = { path = "../rtsp-server" }

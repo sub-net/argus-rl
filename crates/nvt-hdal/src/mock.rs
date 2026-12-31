@@ -14,10 +14,11 @@ use nvt_hdal_sys::{
     HD_VIDEOENC_PARAM_OUT_ENC_PARAM, HD_VIDEOENC_PARAM_OUT_RATE_CONTROL,
     HD_VIDEOENC_PARAM_OUT_REQUEST_IFRAME, HD_VIDEOENC_PARAM_OUT_TRIG_SNAPSHOT,
     HD_VIDEOPROC_PARAM_IN_MASK_ATTR, HD_VIDEOPROC_PARAM_OUT_FRC, HdAudioBs, HdAudioFrame,
-    HdAudioencBufInfo, HdCommonMemInitConfig, HdCommonMemVbBlk, HdH26xEncRcCbr,
+    HdAudioencBufInfo, HdCommonMemInitConfig, HdCommonMemVbBlk, HdDim, HdH26xEncRcCbr,
     HdH26xEncRequestIframe, HdH26xEncTrigSnapshot, HdOsgMaskAttr, HdPathId, HdResult, HdVideoFrc,
     HdVideoencBs, HdVideoencBufInfo, HdVideoencOutH26x, HdVideoencPack, hd_path_id,
     is_hd_videoproc_mask_port,
+    md::{HD_VIDEO_FRAME_SIGN, HdVideoFrame},
 };
 
 /// Minimal valid raw AAC-LC mono silence frame payload (no ADTS header).
@@ -103,6 +104,8 @@ pub enum MockOp {
     VideoprocUnbind(HdPathId),
     VideoprocStart(HdPathId),
     VideoprocStop(HdPathId),
+    VideoprocPull(HdPathId),
+    VideoprocRelease(HdPathId, u32),
     VideoencInit,
     VideoencUninit,
     VideoencOpen(HdPathId),
@@ -334,6 +337,7 @@ struct MockState {
     ops: Vec<MockOp>,
     rings: BTreeMap<HdPathId, MockRing>,
     audio_rings: BTreeMap<HdPathId, MockAudioRing>,
+    vproc_frames: BTreeMap<HdPathId, VecDeque<HdVideoFrame>>,
     user_blocks: BTreeMap<HdCommonMemVbBlk, MockUserBlock>,
     in_flight_blks: BTreeMap<u32, HdPathId>,
     privacy_masks: BTreeMap<HdPathId, (HdOsgMaskAttr, bool)>,
@@ -352,6 +356,7 @@ impl MockState {
             ops: Vec::new(),
             rings: BTreeMap::new(),
             audio_rings: BTreeMap::new(),
+            vproc_frames: BTreeMap::new(),
             user_blocks: BTreeMap::new(),
             in_flight_blks: BTreeMap::new(),
             privacy_masks: BTreeMap::new(),
@@ -546,6 +551,83 @@ impl MockBackend {
     }
 
     /// Returns a snapshot of all recorded operations.
+    /// Enqueues a synthetic NV12 `HdVideoFrame` on a `videoproc` output path (e.g. `OUT_EX`).
+    pub fn enqueue_synthetic_nv12(
+        &self,
+        path_id: HdPathId,
+        width: u32,
+        height: u32,
+        timestamp_us: u64,
+        nv12_bytes: &[u8],
+    ) {
+        let phy_addr = {
+            let mut st = self.state.lock().unwrap();
+            let pa = st.next_phy_base;
+            let total = (width * height * 3 / 2) as usize;
+            st.next_phy_base += ((total as u32).saturating_add(0xffff) & !0xffff).max(0x10_0000);
+            pa
+        };
+        self.enqueue_synthetic_nv12_at_pa(
+            path_id,
+            phy_addr,
+            width,
+            height,
+            timestamp_us,
+            nv12_bytes,
+        );
+    }
+
+    /// Enqueues a synthetic NV12 `HdVideoFrame` at an explicit physical address `y_pa` (which may
+    /// be sub-page aligned, e.g. `0x2000_0800`, to test page-aligned `mmap` handling).
+    pub fn enqueue_synthetic_nv12_at_pa(
+        &self,
+        path_id: HdPathId,
+        y_pa: u32,
+        width: u32,
+        height: u32,
+        timestamp_us: u64,
+        nv12_bytes: &[u8],
+    ) {
+        let mut st = self.state.lock().unwrap();
+        let blk = 0xc000_0000 | st.next_blk;
+        st.next_blk += 1;
+        let y_bytes = width * height;
+        let total = (y_bytes + y_bytes / 2) as usize;
+        assert!(nv12_bytes.len() >= total);
+        let map_base_pa = y_pa & !0xfff;
+        let page_off = (y_pa - map_base_pa) as usize;
+        let mut backing = vec![0u8; page_off + total];
+        backing[page_off..page_off + total].copy_from_slice(&nv12_bytes[..total]);
+        st.user_blocks.insert(
+            blk,
+            MockUserBlock {
+                phy_addr: map_base_pa,
+                buf: backing.into_boxed_slice(),
+                mapped: false,
+            },
+        );
+        let frame = HdVideoFrame {
+            sign: HD_VIDEO_FRAME_SIGN,
+            p_next: 0,
+            ddr_id: 0,
+            pxlfmt: nvt_hdal_sys::HD_VIDEO_PXLFMT_YUV420,
+            dim: HdDim {
+                w: width,
+                h: height,
+            },
+            count: u64::from(st.next_blk),
+            timestamp: timestamp_us,
+            pw: [width, width, 0, 0],
+            ph: [height, height / 2, 0, 0],
+            loff: [width, width, 0, 0],
+            phy_addr: [y_pa, y_pa + y_bytes, 0, 0],
+            reserved: [0; 8],
+            blk,
+            pad: 0,
+        };
+        st.vproc_frames.entry(path_id).or_default().push_back(frame);
+    }
+
     pub fn ops(&self) -> Vec<MockOp> {
         self.state.lock().unwrap().ops.clone()
     }
@@ -648,6 +730,10 @@ impl HdalBackend for MockBackend {
     fn common_mem_mmap(&self, _mem_type: i32, phy_addr: u32, size: usize) -> *mut c_void {
         let mut st = self.state.lock().unwrap();
         st.ops.push(MockOp::MemMmap(phy_addr, size));
+        // Mirror live `/dev/nvtmpp` `mmap`: physical offset must be 4 KiB page-aligned (`04` §4).
+        if (phy_addr & 0xfff) != 0 || size == 0 {
+            return core::ptr::null_mut();
+        }
         for ring in st.rings.values_mut() {
             if ring.phy_base == phy_addr && ring.buf.len() == size {
                 ring.mapped = true;
@@ -661,7 +747,7 @@ impl HdalBackend for MockBackend {
             }
         }
         for ub in st.user_blocks.values_mut() {
-            if ub.phy_addr == phy_addr && ub.buf.len() == size {
+            if ub.phy_addr == phy_addr && size <= ub.buf.len() {
                 ub.mapped = true;
                 return ub.buf.as_mut_ptr().cast::<c_void>();
             }
@@ -689,7 +775,7 @@ impl HdalBackend for MockBackend {
         }
         if found_phy.is_none() {
             for ub in st.user_blocks.values_mut() {
-                if ub.buf.as_mut_ptr().cast::<c_void>() == vir_addr && ub.buf.len() == size {
+                if ub.buf.as_mut_ptr().cast::<c_void>() == vir_addr && size <= ub.buf.len() {
                     ub.mapped = false;
                     found_phy = Some(ub.phy_addr);
                     break;
@@ -924,6 +1010,34 @@ impl HdalBackend for MockBackend {
         if let Some(entry) = st.privacy_masks.get_mut(&path_id) {
             entry.1 = false;
         }
+        HD_OK
+    }
+    fn videoproc_pull_out_buf(
+        &self,
+        path_id: HdPathId,
+        frame: &mut HdVideoFrame,
+        _wait_ms: i32,
+    ) -> HdResult {
+        let mut st = self.state.lock().unwrap();
+        st.ops.push(MockOp::VideoprocPull(path_id));
+        if let Some(f) = st
+            .vproc_frames
+            .get_mut(&path_id)
+            .and_then(|q| q.pop_front())
+        {
+            let blk = f.blk;
+            *frame = f;
+            st.in_flight_blks.insert(blk, path_id);
+            HD_OK
+        } else {
+            HD_ERR_TIMEDOUT
+        }
+    }
+    fn videoproc_release_out_buf(&self, path_id: HdPathId, frame: &HdVideoFrame) -> HdResult {
+        let mut st = self.state.lock().unwrap();
+        st.ops.push(MockOp::VideoprocRelease(path_id, frame.blk));
+        st.in_flight_blks.remove(&frame.blk);
+        st.user_blocks.remove(&frame.blk);
         HD_OK
     }
 

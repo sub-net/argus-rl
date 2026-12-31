@@ -9,16 +9,19 @@ use std::fs;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 use nvt_board::{
-    AntiFlicker, BoardError, BoardPaths, DEFAULT_ISP_DTB_PATH, DEFAULT_RESET_HOLD_DURATION,
-    DayNightConfig, DayNightController, DayNightStatus, IR_LED_PWM_CHANNEL, ImageSettings,
-    IrCutController, IrLedPwm, IrMode, IrState, IspControl, LensMotor, LiveDayNightController,
-    MockIspControl, MockLensMotor, MockPanTilt, MockSpotlight, MotionConfig, MotionDetector,
-    PanTiltDriver, RESET_BUTTON_GPIO, ResetButton, ResetButtonEvent, SAR_ADC_IIO_REL, SarAdc,
-    SpotlightPwm, THERMAL_ZONE0_TEMP_REL, Watchdog, detect_sensor, try_read_soc_temp_celsius,
+    AfCoordinatorState, AfPtzCoordinator, AfSweepOutcome, AntiFlicker, BoardError, BoardPaths,
+    ContrastAfConfig, DEFAULT_IR_AF_SETTLE_DELAY, DEFAULT_ISP_DTB_PATH,
+    DEFAULT_RESET_HOLD_DURATION, DayNightConfig, DayNightController, DayNightStatus,
+    FocusScoreSource, IR_LED_PWM_CHANNEL, ImageSettings, IrCutController, IrLedPwm, IrMode,
+    IrState, IspControl, LensMotor, LiveDayNightController, MockIspControl, MockLensMotor,
+    MockPanTilt, MockSpotlight, MotionConfig, MotionDetector, NvtIspVaStats, PanDir, PanTiltDriver,
+    PtzBusy, PtzCapabilities, PtzPosition, RESET_BUTTON_GPIO, ResetButton, ResetButtonEvent,
+    SAR_ADC_IIO_REL, SarAdc, SpotlightPwm, THERMAL_ZONE0_TEMP_REL, TiltDir, VaFocusMetrics,
+    Watchdog, detect_sensor, try_read_soc_temp_celsius,
 };
 use nvt_hdal::sys::{
     H264_NALU_IDR, H265_NALU_IDR_N_LP, H265_NALU_IDR_W_RADL, HD_AUDIOCAP_0_CTRL,
@@ -33,7 +36,7 @@ use nvt_hdal::sys::{
     HD_VIDEOPROC_CTRL_FUNC_3DNR, HD_VIDEOPROC_PIPE_RAWALL, HdDim, HdH26xEncRcCbr, HdVideocapCtrl,
     HdVideocapDrvConfig, HdVideocapFuncConfig, HdVideocapIn, HdVideocapOut, HdVideoencIn,
     HdVideoencOutH26x, HdVideoencPathConfig, HdVideoprocCtrl, HdVideoprocDevConfig,
-    HdVideoprocFuncConfigCtrl, HdVideoprocOut, hd_video_frc_ratio,
+    HdVideoprocFuncConfigCtrl, HdVideoprocOut, POOL_BLK_YUV420_640X360, hd_video_frc_ratio,
 };
 use nvt_hdal::{
     AudioCap, AudioEnc, AudioPreset, DEFAULT_SNAPSHOT_QUALITY, HdalBackend, HdalContext,
@@ -41,6 +44,7 @@ use nvt_hdal::{
     StartedAudioEnc, StartedVideoEnc, VideoCap, VideoEnc, VideoEncControl, VideoProc,
     VideoProcControl, dual_stream_pools_for_sensor,
 };
+use onvif_lite::{OnvifCredentials, OnvifRequest, OnvifResponse, OnvifService};
 use rtsp_server::{
     AudioCodec, AudioTrackHandle, BasicAuth, Codec, DEFAULT_CLIENT_QUEUE_CAPACITY,
     DEFAULT_MAX_CLIENTS, DEFAULT_MTU, RtspConfig, RtspMetrics, RtspServer, TrackHandle,
@@ -52,9 +56,15 @@ use crate::api_json::{
 };
 use crate::cli::{CliArgs, DEFAULT_PULL_TIMEOUT_MS, IrModeArg};
 use crate::diag::{DiagPaths, collect_diagnostics};
-use crate::http::{CapabilityError, HttpHooks, HttpServerHandle, IrStatusView};
+use crate::http::{
+    AfSweepView, CapabilityError, FocusStatsView, HttpHooks, HttpServerHandle, IrStatusView,
+};
 use crate::ir_json::IrUpdate;
 use crate::metrics::{DaemonMetrics, HardwareCapabilities, StreamCounters};
+use crate::npu_runner::{
+    MAX_NPU_MODEL_BYTES, NpuBackendMode, NpuLoadError, NpuRunner, NpuSnapshot, fetch_nvtm_over_http,
+};
+use crate::onvif_bridge::DaemonOnvifBackend;
 use crate::persist::{
     DEFAULT_AUTH_ENV_PATH, DEFAULT_CONF_PATH, MAX_PRIVACY_MASKS, PersistedConfig, PersistedMask,
     factory_reset_wipe, write_auth_env_atomic,
@@ -108,50 +118,208 @@ const AUDIO_FRAME_STEP_US: u64 = 64_000;
 /// Injectable reboot callback (live default runs `sync()` + `libc::reboot(RB_AUTOBOOT)`).
 pub type RebootHook = Arc<dyn Fn() + Send + Sync>;
 
-/// Optional shared Pan/Tilt PTZ driver handle.
-pub type PtzHandle = Arc<Mutex<Box<dyn PanTiltDriver + Send>>>;
+/// Single-mutex Pan/Tilt + Lens/AF coordinator shared between HTTP REST, ONVIF PTZ,
+/// and the day/night background thread.
+pub struct AfPtzHandle {
+    coord: AfPtzCoordinator<Box<dyn PanTiltDriver + Send>, Box<dyn LensMotor + Send>>,
+    has_ptz: bool,
+    has_lens: bool,
+}
 
-/// Optional shared motorized optical zoom/AF lens handle.
-pub type LensHandle = Arc<Mutex<Box<dyn LensMotor + Send>>>;
+impl AfPtzHandle {
+    pub fn new(
+        ptz: Option<Box<dyn PanTiltDriver + Send>>,
+        lens: Option<Box<dyn LensMotor + Send>>,
+    ) -> Self {
+        let has_ptz = ptz.is_some();
+        let has_lens = lens.is_some();
+        Self {
+            coord: AfPtzCoordinator::new(ptz, lens),
+            has_ptz,
+            has_lens,
+        }
+    }
+
+    pub fn none() -> Self {
+        Self::new(None, None)
+    }
+
+    #[inline]
+    pub fn has_ptz(&self) -> bool {
+        self.has_ptz
+    }
+
+    #[inline]
+    pub fn has_lens(&self) -> bool {
+        self.has_lens
+    }
+
+    pub fn af_state_str(&self) -> &'static str {
+        match self.coord.af_state() {
+            AfCoordinatorState::Idle => "idle",
+            AfCoordinatorState::Sweeping => "sweeping",
+            AfCoordinatorState::Converged { .. } => "converged",
+            AfCoordinatorState::Preempted => "preempted",
+        }
+    }
+
+    pub fn notify_day_night_transition(&self, now: Instant, settle_delay: Duration) {
+        self.coord.notify_day_night_transition(now, settle_delay);
+    }
+
+    pub fn take_deferred_af_due(&self, now: Instant) -> bool {
+        self.coord.take_deferred_af_due(now)
+    }
+
+    pub fn ptz_capabilities(&self) -> Result<PtzCapabilities, BoardError> {
+        self.coord
+            .ptz_capabilities()
+            .ok_or_else(|| BoardError::InvalidArgument("PTZ driver not present".to_owned()))
+    }
+
+    pub fn ptz_position(&self) -> Result<PtzPosition, BoardError> {
+        self.coord
+            .ptz_position()?
+            .ok_or_else(|| BoardError::InvalidArgument("PTZ driver not present".to_owned()))
+    }
+
+    pub fn ptz_is_busy(&self) -> Result<PtzBusy, BoardError> {
+        self.coord
+            .ptz_is_busy()?
+            .ok_or_else(|| BoardError::InvalidArgument("PTZ driver not present".to_owned()))
+    }
+
+    pub fn ptz_move_to(&self, pan: u16, tilt: u16, speed: u8) -> Result<(), BoardError> {
+        self.coord.ptz_move_to(pan, tilt, speed)
+    }
+
+    pub fn ptz_move_continuous(
+        &self,
+        pan_dir: PanDir,
+        tilt_dir: TiltDir,
+        speed: u8,
+    ) -> Result<(), BoardError> {
+        self.coord.ptz_move_continuous(pan_dir, tilt_dir, speed)
+    }
+
+    pub fn ptz_home(&self) -> Result<(), BoardError> {
+        self.coord.ptz_home()
+    }
+
+    pub fn stop_all(&self) -> Result<(), BoardError> {
+        self.coord.stop_all()
+    }
+
+    pub fn zoom_pos(&self) -> Result<u16, BoardError> {
+        self.coord
+            .zoom_pos()?
+            .ok_or_else(|| BoardError::InvalidArgument("lens motor not present".to_owned()))
+    }
+
+    pub fn focus_pos(&self) -> Result<u16, BoardError> {
+        self.coord
+            .focus_pos()?
+            .ok_or_else(|| BoardError::InvalidArgument("lens motor not present".to_owned()))
+    }
+
+    pub fn is_zoom_busy(&self) -> Result<bool, BoardError> {
+        if !self.has_lens {
+            return Err(BoardError::InvalidArgument(
+                "lens motor not present".to_owned(),
+            ));
+        }
+        Ok(false)
+    }
+
+    pub fn is_focus_busy(&self) -> Result<bool, BoardError> {
+        if !self.has_lens {
+            return Err(BoardError::InvalidArgument(
+                "lens motor not present".to_owned(),
+            ));
+        }
+        Ok(matches!(
+            self.coord.af_state(),
+            AfCoordinatorState::Sweeping
+        ))
+    }
+
+    pub fn zoom_to(&self, pos: u16) -> Result<(), BoardError> {
+        self.coord.zoom_to(pos)
+    }
+
+    pub fn zoom_step(&self, delta: i32) -> Result<u16, BoardError> {
+        self.coord.zoom_step(delta)
+    }
+
+    pub fn focus_to(&self, pos: u16) -> Result<(), BoardError> {
+        self.coord.focus_to(pos)
+    }
+
+    pub fn focus_step(&self, delta: i32) -> Result<u16, BoardError> {
+        self.coord.focus_step(delta)
+    }
+
+    pub fn trigger_hardware_af(&self) -> Result<(), BoardError> {
+        self.coord.trigger_hardware_af()
+    }
+
+    pub fn run_contrast_af<S: FocusScoreSource>(
+        &self,
+        score_src: &S,
+        cfg: &ContrastAfConfig,
+    ) -> Result<AfSweepOutcome, BoardError> {
+        self.coord.run_contrast_af(score_src, cfg)
+    }
+}
 
 /// Optional shared warm-white spotlight PWM handle.
 pub type SpotlightHandle = Arc<Mutex<Box<dyn SpotlightPwm + Send>>>;
 
 /// Optional board-specific peripheral capabilities attached to the daemon.
 ///
-/// Fixed cameras leave all fields `None` (zero threads, zero memory overhead;
-/// `/api/v1/{ptz,zoom,light}` return `501 Not Implemented`).
-#[derive(Clone, Default)]
+/// Fixed cameras leave `af_ptz` empty and `spotlight: None` (zero threads, zero overhead;
+/// `/api/v1/{ptz,zoom,light,af/sweep}` return `501 Not Implemented`).
+#[derive(Clone)]
 pub struct BoardCapabilities {
-    pub ptz: Option<PtzHandle>,
-    pub lens: Option<LensHandle>,
+    pub af_ptz: Arc<AfPtzHandle>,
     pub spotlight: Option<SpotlightHandle>,
+}
+
+impl Default for BoardCapabilities {
+    fn default() -> Self {
+        Self::none()
+    }
 }
 
 impl BoardCapabilities {
     pub fn none() -> Self {
-        Self::default()
+        Self {
+            af_ptz: Arc::new(AfPtzHandle::none()),
+            spotlight: None,
+        }
     }
 
     /// Construct deterministic mock PTZ, zoom/AF, and spotlight handles (`--dry-run-mock` / `--mock-ptz`).
     pub fn mock_all() -> Self {
         Self {
-            ptz: Some(Arc::new(Mutex::new(Box::new(MockPanTilt::default())))),
-            lens: Some(Arc::new(Mutex::new(Box::new(MockLensMotor::default())))),
+            af_ptz: Arc::new(AfPtzHandle::new(
+                Some(Box::new(MockPanTilt::default())),
+                Some(Box::new(MockLensMotor::default())),
+            )),
             spotlight: Some(Arc::new(Mutex::new(Box::new(MockSpotlight::default())))),
         }
     }
 
     pub fn summary(&self) -> HardwareCapabilities {
         HardwareCapabilities {
-            ptz: self.ptz.is_some(),
-            zoom: self.lens.is_some(),
+            ptz: self.af_ptz.has_ptz(),
+            zoom: self.af_ptz.has_lens(),
             light: self.spotlight.is_some(),
         }
     }
 
     /// Best-effort hardware safety teardown on graceful daemon shutdown:
-    /// turns spotlight off and stops any active PTZ movement.
+    /// turns spotlight off and stops any active PTZ/lens movement.
     pub fn shutdown(&self) {
         if let Some(ref light) = self.spotlight {
             let mut guard = light.lock().unwrap_or_else(|e| e.into_inner());
@@ -159,11 +327,10 @@ impl BoardCapabilities {
                 eprintln!("argus-rl: spotlight shutdown warning: {err}");
             }
         }
-        if let Some(ref ptz) = self.ptz {
-            let mut guard = ptz.lock().unwrap_or_else(|e| e.into_inner());
-            if let Err(err) = guard.stop() {
-                eprintln!("argus-rl: ptz stop warning: {err}");
-            }
+        if (self.af_ptz.has_ptz() || self.af_ptz.has_lens())
+            && let Err(err) = self.af_ptz.stop_all()
+        {
+            eprintln!("argus-rl: ptz/lens stop warning: {err}");
         }
     }
 }
@@ -196,6 +363,7 @@ pub struct DaemonRuntime {
     pub reset_hold_duration: Duration,
     pub fast_ir_delays: bool,
     pub mock_ircut_pulse: Duration,
+    pub contrast_af_cfg: ContrastAfConfig,
     pub reboot_hook: Option<RebootHook>,
     #[cfg(test)]
     pub use_file_ota_test_sink: bool,
@@ -218,6 +386,7 @@ impl Default for DaemonRuntime {
             reset_hold_duration: DEFAULT_RESET_HOLD_DURATION,
             fast_ir_delays: false,
             mock_ircut_pulse: Duration::from_millis(1),
+            contrast_af_cfg: ContrastAfConfig::default(),
             reboot_hook: None,
             #[cfg(test)]
             use_file_ota_test_sink: false,
@@ -292,12 +461,14 @@ struct IrBridge<I: IspControl + Send> {
     wake_lock: Mutex<()>,
     wake_cvar: Condvar,
     metrics: Arc<DaemonMetrics>,
+    af_ptz: Arc<AfPtzHandle>,
 }
 
 impl<I: IspControl + Send> IrBridge<I> {
     fn new(
         ctrl: DayNightController<I, IrCutController, IrLedPwm, Option<SarAdc>>,
         metrics: Arc<DaemonMetrics>,
+        af_ptz: Arc<AfPtzHandle>,
     ) -> Self {
         let initial = ctrl.status();
         sync_ir_metrics(&metrics, initial);
@@ -306,6 +477,7 @@ impl<I: IspControl + Send> IrBridge<I> {
             wake_lock: Mutex::new(()),
             wake_cvar: Condvar::new(),
             metrics,
+            af_ptz,
         }
     }
 
@@ -317,36 +489,59 @@ impl<I: IspControl + Send> IrBridge<I> {
     }
 
     fn apply_update(&self, update: IrUpdate) -> Result<IrStatusView, String> {
-        let mut guard = self.ctrl.lock().unwrap_or_else(|e| e.into_inner());
-        // Apply LED brightness before switching to Night so PWM starts directly at requested level.
-        if let Some(pct) = update.led_percent {
-            guard.set_led_percent(pct).map_err(|e| e.to_string())?;
+        let (st, transitioned) = {
+            let mut guard = self.ctrl.lock().unwrap_or_else(|e| e.into_inner());
+            let prev_state = guard.status().state;
+            // Apply LED brightness before switching to Night so PWM starts directly at requested level.
+            if let Some(pct) = update.led_percent {
+                guard.set_led_percent(pct).map_err(|e| e.to_string())?;
+            }
+            if let Some(mode) = update.mode {
+                guard
+                    .set_mode(to_board_ir_mode(mode))
+                    .map_err(|e| e.to_string())?;
+            }
+            let st = guard.status();
+            sync_ir_metrics(&self.metrics, st);
+            (st, st.state != prev_state)
+        };
+        if transitioned && self.af_ptz.has_lens() {
+            self.af_ptz
+                .notify_day_night_transition(Instant::now(), DEFAULT_IR_AF_SETTLE_DELAY);
         }
-        if let Some(mode) = update.mode {
-            guard
-                .set_mode(to_board_ir_mode(mode))
-                .map_err(|e| e.to_string())?;
-        }
-        let st = guard.status();
-        sync_ir_metrics(&self.metrics, st);
         self.notify();
         Ok(status_to_view(st))
     }
 
     fn poll_ir_once(&self) {
-        let mut guard = self.ctrl.lock().unwrap_or_else(|e| e.into_inner());
-        if guard.mode() == IrMode::Auto {
-            if let Err(err) = guard.poll() {
-                eprintln!("argus-rl: day/night poll warning: {err}");
+        let transitioned = {
+            let mut guard = self.ctrl.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.mode() == IrMode::Auto {
+                let prev_state = guard.status().state;
+                if let Err(err) = guard.poll() {
+                    eprintln!("argus-rl: day/night poll warning: {err}");
+                }
+                let st = guard.status();
+                sync_ir_metrics(&self.metrics, st);
+                st.state != prev_state
+            } else {
+                false
             }
-            let st = guard.status();
-            sync_ir_metrics(&self.metrics, st);
+        };
+        if transitioned && self.af_ptz.has_lens() {
+            self.af_ptz
+                .notify_day_night_transition(Instant::now(), DEFAULT_IR_AF_SETTLE_DELAY);
         }
     }
 
     fn poll_motion_with(&self, motion: &MotionBridge) {
         let guard = self.ctrl.lock().unwrap_or_else(|e| e.into_inner());
         motion.poll_with(guard.isp(), &self.metrics);
+    }
+
+    fn measure_focus_stats(&self) -> Result<VaFocusMetrics, BoardError> {
+        let guard = self.ctrl.lock().unwrap_or_else(|e| e.into_inner());
+        NvtIspVaStats::new(guard.isp(), 0).measure_focus_score()
     }
 
     fn get_image_settings(&self) -> Result<ImageSettings, String> {
@@ -386,6 +581,14 @@ impl<I: IspControl + Send> IrBridge<I> {
     }
 }
 
+struct IrBridgeFocusScore<'a, I: IspControl + Send>(&'a IrBridge<I>);
+
+impl<I: IspControl + Send> FocusScoreSource for IrBridgeFocusScore<'_, I> {
+    fn measure_score(&self) -> nvt_board::Result<u64> {
+        Ok(self.0.measure_focus_stats()?.weighted_score)
+    }
+}
+
 fn map_board_cap_err(err: BoardError) -> CapabilityError {
     match err {
         BoardError::InvalidArgument(msg) => CapabilityError::InvalidInput(msg),
@@ -393,10 +596,10 @@ fn map_board_cap_err(err: BoardError) -> CapabilityError {
     }
 }
 
-fn read_ptz_view(drv: &mut dyn PanTiltDriver) -> Result<PtzStatusView, CapabilityError> {
-    let caps = drv.capabilities();
-    let pos = drv.position().map_err(map_board_cap_err)?;
-    let busy = drv.is_busy().map_err(map_board_cap_err)?;
+fn read_ptz_view(af_ptz: &AfPtzHandle) -> Result<PtzStatusView, CapabilityError> {
+    let caps = af_ptz.ptz_capabilities().map_err(map_board_cap_err)?;
+    let pos = af_ptz.ptz_position().map_err(map_board_cap_err)?;
+    let busy = af_ptz.ptz_is_busy().map_err(map_board_cap_err)?;
     Ok(PtzStatusView {
         pan: pos.pan,
         tilt: pos.tilt,
@@ -407,11 +610,11 @@ fn read_ptz_view(drv: &mut dyn PanTiltDriver) -> Result<PtzStatusView, Capabilit
     })
 }
 
-fn read_zoom_view(drv: &dyn LensMotor) -> Result<ZoomStatusView, CapabilityError> {
-    let zoom = drv.zoom_pos().map_err(map_board_cap_err)?;
-    let focus = drv.focus_pos().map_err(map_board_cap_err)?;
-    let zoom_busy = drv.is_zoom_busy().map_err(map_board_cap_err)?;
-    let focus_busy = drv.is_focus_busy().map_err(map_board_cap_err)?;
+fn read_zoom_view(af_ptz: &AfPtzHandle) -> Result<ZoomStatusView, CapabilityError> {
+    let zoom = af_ptz.zoom_pos().map_err(map_board_cap_err)?;
+    let focus = af_ptz.focus_pos().map_err(map_board_cap_err)?;
+    let zoom_busy = af_ptz.is_zoom_busy().map_err(map_board_cap_err)?;
+    let focus_busy = af_ptz.is_focus_busy().map_err(map_board_cap_err)?;
     Ok(ZoomStatusView {
         zoom,
         focus,
@@ -589,14 +792,19 @@ fn store_image_to_persisted(dst: &mut PersistedConfig, st: &ImageSettings) {
     dst.image_wdr_level = st.wdr_strength;
 }
 
-struct DaemonHttpHooks<B: HdalBackend, I: IspControl + Send + 'static> {
+struct DaemonHttpHooks<B: HdalBackend + 'static, I: IspControl + Send + 'static> {
     snapshot_ctrl: VideoEncControl<B>,
     snapshot_cfg: SnapshotConfig,
     main_enc_ctrl: VideoEncControl<B>,
     sub_enc_ctrl: VideoEncControl<B>,
     sub_proc_ctrl: VideoProcControl<B>,
-    video_state: Mutex<VideoConfigView>,
+    video_state: Arc<Mutex<VideoConfigView>>,
     masks: PrivacyMaskController<B>,
+    npu: Arc<NpuRunner<B>>,
+    onvif: Option<Arc<OnvifService<DaemonOnvifBackend>>>,
+    onvif_creds: Arc<RwLock<Option<OnvifCredentials>>>,
+    onvif_pending_reboot: Arc<AtomicBool>,
+    contrast_af_cfg: ContrastAfConfig,
     rtsp_metrics: Arc<RtspMetrics>,
     ir: Arc<IrBridge<I>>,
     motion: Arc<MotionBridge>,
@@ -614,7 +822,7 @@ struct DaemonHttpHooks<B: HdalBackend, I: IspControl + Send + 'static> {
     reboot_requested: Arc<AtomicBool>,
 }
 
-impl<B: HdalBackend, I: IspControl + Send + 'static> HttpHooks for DaemonHttpHooks<B, I> {
+impl<B: HdalBackend + 'static, I: IspControl + Send + 'static> HttpHooks for DaemonHttpHooks<B, I> {
     fn capture_snapshot(&self, quality: u32) -> Result<Vec<u8>, String> {
         let cfg = self
             .snapshot_cfg
@@ -837,6 +1045,69 @@ impl<B: HdalBackend, I: IspControl + Send + 'static> HttpHooks for DaemonHttpHoo
         Ok(view)
     }
 
+    fn load_npu_model(&self, name: String, bytes: &[u8]) -> Result<NpuSnapshot, NpuLoadError> {
+        self.npu.load_model_bytes(name, bytes)
+    }
+
+    fn unload_npu_model(&self) -> Result<(), String> {
+        self.npu.unload();
+        Ok(())
+    }
+
+    fn get_npu_detections(&self) -> NpuSnapshot {
+        self.npu.snapshot()
+    }
+
+    fn get_focus_stats(&self) -> Result<FocusStatsView, String> {
+        let stats = self.ir.measure_focus_stats().map_err(|e| e.to_string())?;
+        Ok(FocusStatsView {
+            weighted_score: stats.weighted_score,
+            total_score: stats.total_score,
+            peak_cell: stats.peak_cell,
+            af_state: self.capabilities.af_ptz.af_state_str(),
+        })
+    }
+
+    fn trigger_af_sweep(&self) -> Result<AfSweepView, CapabilityError> {
+        if !self.capabilities.af_ptz.has_lens() {
+            return Err(CapabilityError::NotSupported);
+        }
+        let score_src = IrBridgeFocusScore(&self.ir);
+        let outcome = self
+            .capabilities
+            .af_ptz
+            .run_contrast_af(&score_src, &self.contrast_af_cfg)
+            .map_err(map_board_cap_err)?;
+        Ok(match outcome {
+            AfSweepOutcome::Converged {
+                focus_pos,
+                best_score,
+                steps_taken,
+            } => AfSweepView {
+                outcome: "converged",
+                best_pos: focus_pos,
+                best_score,
+                steps: steps_taken,
+            },
+            AfSweepOutcome::Preempted {
+                last_best_pos,
+                steps_taken,
+            } => AfSweepView {
+                outcome: "preempted",
+                best_pos: last_best_pos,
+                best_score: 0,
+                steps: steps_taken,
+            },
+        })
+    }
+
+    fn handle_onvif(&self, req: &OnvifRequest<'_>) -> Option<(OnvifResponse, bool)> {
+        let svc = self.onvif.as_ref()?;
+        let resp = svc.handle_http(req);
+        let reboot = self.onvif_pending_reboot.swap(false, Ordering::AcqRel);
+        Some((resp, reboot))
+    }
+
     fn rotate_auth(&self, update: AuthUpdate) -> Result<(String, BasicAuth), String> {
         let mut user_guard = self
             .current_auth_user
@@ -846,79 +1117,110 @@ impl<B: HdalBackend, I: IspControl + Send + 'static> HttpHooks for DaemonHttpHoo
         write_auth_env_atomic(&self.auth_env_path, &user, &update.pass)
             .map_err(|e| format!("failed persisting {}: {e}", self.auth_env_path.display()))?;
         *user_guard = user.clone();
+        *self.onvif_creds.write().unwrap_or_else(|e| e.into_inner()) = Some(OnvifCredentials {
+            username: user.clone(),
+            password: update.pass.clone(),
+        });
         let new_auth = BasicAuth::new(&user, &update.pass);
         Ok((user, new_auth))
     }
 
     fn has_ptz(&self) -> bool {
-        self.capabilities.ptz.is_some()
+        self.capabilities.af_ptz.has_ptz()
     }
 
     fn get_ptz(&self) -> Result<PtzStatusView, CapabilityError> {
-        let Some(ref ptz) = self.capabilities.ptz else {
+        if !self.capabilities.af_ptz.has_ptz() {
             return Err(CapabilityError::NotSupported);
-        };
-        let mut guard = ptz.lock().unwrap_or_else(|e| e.into_inner());
-        read_ptz_view(&mut **guard)
+        }
+        read_ptz_view(&self.capabilities.af_ptz)
     }
 
     fn apply_ptz(&self, cmd: PtzCommand) -> Result<PtzStatusView, CapabilityError> {
-        let Some(ref ptz) = self.capabilities.ptz else {
+        if !self.capabilities.af_ptz.has_ptz() {
             return Err(CapabilityError::NotSupported);
-        };
-        let mut guard = ptz.lock().unwrap_or_else(|e| e.into_inner());
+        }
         match cmd {
-            PtzCommand::Stop => guard.stop().map_err(map_board_cap_err)?,
-            PtzCommand::Home => guard.home().map_err(map_board_cap_err)?,
-            PtzCommand::Goto { pan, tilt, speed } => {
-                guard.move_to(pan, tilt, speed).map_err(map_board_cap_err)?;
-            }
+            PtzCommand::Stop => self
+                .capabilities
+                .af_ptz
+                .stop_all()
+                .map_err(map_board_cap_err)?,
+            PtzCommand::Home => self
+                .capabilities
+                .af_ptz
+                .ptz_home()
+                .map_err(map_board_cap_err)?,
+            PtzCommand::Goto { pan, tilt, speed } => self
+                .capabilities
+                .af_ptz
+                .ptz_move_to(pan, tilt, speed)
+                .map_err(map_board_cap_err)?,
             PtzCommand::Move {
                 pan_dir,
                 tilt_dir,
                 speed,
-            } => {
-                guard
-                    .move_continuous(pan_dir, tilt_dir, speed)
-                    .map_err(map_board_cap_err)?;
-            }
+            } => self
+                .capabilities
+                .af_ptz
+                .ptz_move_continuous(pan_dir, tilt_dir, speed)
+                .map_err(map_board_cap_err)?,
         }
-        read_ptz_view(&mut **guard)
+        read_ptz_view(&self.capabilities.af_ptz)
     }
 
     fn has_zoom(&self) -> bool {
-        self.capabilities.lens.is_some()
+        self.capabilities.af_ptz.has_lens()
     }
 
     fn get_zoom(&self) -> Result<ZoomStatusView, CapabilityError> {
-        let Some(ref lens) = self.capabilities.lens else {
+        if !self.capabilities.af_ptz.has_lens() {
             return Err(CapabilityError::NotSupported);
-        };
-        let guard = lens.lock().unwrap_or_else(|e| e.into_inner());
-        read_zoom_view(&**guard)
+        }
+        read_zoom_view(&self.capabilities.af_ptz)
     }
 
     fn apply_zoom(&self, cmd: ZoomCommand) -> Result<ZoomStatusView, CapabilityError> {
-        let Some(ref lens) = self.capabilities.lens else {
+        if !self.capabilities.af_ptz.has_lens() {
             return Err(CapabilityError::NotSupported);
-        };
-        let guard = lens.lock().unwrap_or_else(|e| e.into_inner());
-        match cmd {
-            ZoomCommand::ZoomTo { pos } => guard.zoom_to(pos).map_err(map_board_cap_err)?,
-            ZoomCommand::ZoomStep { delta } => {
-                let _ = guard.zoom_step(delta).map_err(map_board_cap_err)?;
-            }
-            ZoomCommand::FocusTo { pos } => guard.focus_to(pos).map_err(map_board_cap_err)?,
-            ZoomCommand::FocusStep { delta } => {
-                let _ = guard.focus_step(delta).map_err(map_board_cap_err)?;
-            }
-            ZoomCommand::Autofocus => guard.trigger_autofocus().map_err(map_board_cap_err)?,
-            ZoomCommand::Stop => {
-                guard.stop_zoom().map_err(map_board_cap_err)?;
-                guard.stop_focus().map_err(map_board_cap_err)?;
-            }
         }
-        read_zoom_view(&**guard)
+        match cmd {
+            ZoomCommand::ZoomTo { pos } => self
+                .capabilities
+                .af_ptz
+                .zoom_to(pos)
+                .map_err(map_board_cap_err)?,
+            ZoomCommand::ZoomStep { delta } => {
+                let _ = self
+                    .capabilities
+                    .af_ptz
+                    .zoom_step(delta)
+                    .map_err(map_board_cap_err)?;
+            }
+            ZoomCommand::FocusTo { pos } => self
+                .capabilities
+                .af_ptz
+                .focus_to(pos)
+                .map_err(map_board_cap_err)?,
+            ZoomCommand::FocusStep { delta } => {
+                let _ = self
+                    .capabilities
+                    .af_ptz
+                    .focus_step(delta)
+                    .map_err(map_board_cap_err)?;
+            }
+            ZoomCommand::Autofocus => self
+                .capabilities
+                .af_ptz
+                .trigger_hardware_af()
+                .map_err(map_board_cap_err)?,
+            ZoomCommand::Stop => self
+                .capabilities
+                .af_ptz
+                .stop_all()
+                .map_err(map_board_cap_err)?,
+        }
+        read_zoom_view(&self.capabilities.af_ptz)
     }
 
     fn has_light(&self) -> bool {
@@ -1349,15 +1651,22 @@ where
     // stop -> munmap -> unbind -> close -> uninit -> mem_uninit -> common_uninit.
     let ctx = HdalContext::init(backend).map_err(|e| e.to_string())?;
     let snap_cfg = SnapshotConfig::for_dimensions(MAIN_WIDTH, MAIN_HEIGHT, SNAPSHOT_JPEG_QUALITY);
-    let pool_cfg = dual_stream_pools_for_sensor(&sensor.driver_name, Some(snap_cfg.buf_size))
+    let mut pool_cfg = dual_stream_pools_for_sensor(&sensor.driver_name, Some(snap_cfg.buf_size))
         .map_err(|e| e.to_string())?;
+    // Reserve +2 blk_cnt headroom on the 640x360 YUV420 sub pool so opt-in VIDEOPROC
+    // OUT_5 (NPU inference) never starves `/sub` H.264 when a model is loaded.
+    for pool in &mut pool_cfg.pool_info {
+        if pool.blk_size == POOL_BLK_YUV420_640X360 && pool.blk_cnt > 0 {
+            pool.blk_cnt = pool.blk_cnt.saturating_add(2);
+        }
+    }
     let _mem = MemPools::init(&ctx, &pool_cfg).map_err(|e| e.to_string())?;
 
     // -----------------------------------------------------------------------
     // 2. Module init (video + optional audio)
     // -----------------------------------------------------------------------
     let cap = VideoCap::init(&ctx).map_err(|e| e.to_string())?;
-    let proc = VideoProc::init(&ctx).map_err(|e| e.to_string())?;
+    let proc = Arc::new(VideoProc::init(&ctx).map_err(|e| e.to_string())?);
     let enc = VideoEnc::init(&ctx).map_err(|e| e.to_string())?;
 
     let audio_enabled = !args.no_audio;
@@ -1397,7 +1706,11 @@ where
         ir_cfg = ir_cfg.with_fast_delays();
     }
     let ir_ctrl = open_ir(&runtime.board_paths, ir_cfg)?;
-    let ir_bridge = Arc::new(IrBridge::new(ir_ctrl, Arc::clone(&metrics)));
+    let ir_bridge = Arc::new(IrBridge::new(
+        ir_ctrl,
+        Arc::clone(&metrics),
+        Arc::clone(&runtime.capabilities.af_ptz),
+    ));
 
     // Restore persisted ISP image controls AFTER initial day/night `.cfg` load.
     {
@@ -1895,14 +2208,104 @@ where
     let rtsp_addr = rtsp_handle.local_addr();
     let rtsp_metrics = rtsp_handle.metrics();
 
+    // Opt-in NPU runner: zero threads, zero OUT_5, and zero CMA pool unless a `.nvtm`
+    // model is loaded via `--npu-model`, `--npu-model-url`, or `POST /api/v1/npu/model`.
+    let npu_mode = if args.dry_run_mock {
+        NpuBackendMode::Mock
+    } else {
+        NpuBackendMode::LinuxHardware
+    };
+    let npu_runner = Arc::new(NpuRunner::new(
+        Arc::clone(&proc),
+        Arc::clone(&metrics),
+        npu_mode,
+        args.npu_fps(),
+    ));
+    if let Some(ref model_path) = args.npu_model {
+        match fs::metadata(model_path) {
+            Ok(meta) if meta.len() > MAX_NPU_MODEL_BYTES as u64 => {
+                eprintln!(
+                    "argus-rl: warning: --npu-model {} exceeds {} bytes (skipping)",
+                    model_path.display(),
+                    MAX_NPU_MODEL_BYTES
+                );
+            }
+            Ok(_) => match fs::read(model_path) {
+                Ok(bytes) => {
+                    let name = model_path
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| "model.nvtm".to_owned());
+                    if let Err(err) = npu_runner.load_model_bytes(name, &bytes) {
+                        eprintln!(
+                            "argus-rl: warning: failed loading --npu-model {}: {err:?}",
+                            model_path.display()
+                        );
+                    }
+                }
+                Err(err) => {
+                    eprintln!(
+                        "argus-rl: warning: failed reading --npu-model {}: {err}",
+                        model_path.display()
+                    );
+                }
+            },
+            Err(err) => {
+                eprintln!(
+                    "argus-rl: warning: failed stating --npu-model {}: {err}",
+                    model_path.display()
+                );
+            }
+        }
+    } else if let Some(ref url) = args.npu_model_url {
+        match fetch_nvtm_over_http(url) {
+            Ok((name, bytes)) => {
+                if let Err(err) = npu_runner.load_model_bytes(name, &bytes) {
+                    eprintln!("argus-rl: warning: failed loading --npu-model-url {url}: {err:?}");
+                }
+            }
+            Err(err) => {
+                eprintln!("argus-rl: warning: failed fetching --npu-model-url {url}: {err}");
+            }
+        }
+    }
+
+    let video_state = Arc::new(Mutex::new(initial_video_view));
+    let onvif_creds = Arc::new(RwLock::new(args.auth_pass.as_ref().map(|pass| {
+        OnvifCredentials {
+            username: args.auth_user.clone(),
+            password: pass.clone(),
+        }
+    })));
+    let onvif_pending_reboot = Arc::new(AtomicBool::new(false));
+    let onvif_service = if args.onvif_enabled {
+        Some(DaemonOnvifBackend::new(
+            Arc::clone(&onvif_creds),
+            sensor.driver_name.clone(),
+            runtime.board_paths.sys_root.clone(),
+            rtsp_addr.port(),
+            audio_enabled,
+            Arc::clone(&video_state),
+            Arc::clone(&runtime.capabilities.af_ptz),
+            Arc::clone(&onvif_pending_reboot),
+        ))
+    } else {
+        None
+    };
+
     let http_hooks = Arc::new(DaemonHttpHooks {
         snapshot_ctrl: main_ctrl.clone(),
         snapshot_cfg: snap_cfg,
         main_enc_ctrl: main_ctrl,
         sub_enc_ctrl: sub_ctrl,
         sub_proc_ctrl,
-        video_state: Mutex::new(initial_video_view),
+        video_state,
         masks,
+        npu: Arc::clone(&npu_runner),
+        onvif: onvif_service,
+        onvif_creds,
+        onvif_pending_reboot,
+        contrast_af_cfg: runtime.contrast_af_cfg,
         rtsp_metrics,
         ir: Arc::clone(&ir_bridge),
         motion: Arc::clone(&motion_bridge),
@@ -2050,6 +2453,15 @@ where
                 if !shutdown.load(Ordering::Relaxed) {
                     if last_motion_poll.elapsed() >= motion_poll_interval {
                         ir_bridge.poll_motion_with(&motion_bridge);
+                        if runtime.capabilities.af_ptz.has_lens()
+                            && runtime
+                                .capabilities
+                                .af_ptz
+                                .take_deferred_af_due(Instant::now())
+                            && let Err(err) = runtime.capabilities.af_ptz.trigger_hardware_af()
+                        {
+                            eprintln!("argus-rl: deferred post-IR AF warning: {err}");
+                        }
                         if let Some(btn) = reset_btn.as_mut() {
                             match btn.poll() {
                                 Ok(ResetButtonEvent::Triggered) => {
@@ -2145,10 +2557,12 @@ where
     });
 
     // -----------------------------------------------------------------------
-    // 10. Guaranteed watchdog magic-close `'V'` + IR & spotlight/PTZ safety shutdown
-    //     (spotlight off, PTZ stop, LED off + IR-cut (0, 0)), followed by exact
-    //     reverse-order RAII HDAL teardown on return.
+    // 10. Unload opt-in NPU worker (stop/close OUT_5 + destroy CMA pool BEFORE
+    //     HDAL module teardown), disarm watchdog with `'V'`, and run IR/PTZ/light
+    //     safety shutdown before exact reverse-order RAII HDAL teardown on return.
     // -----------------------------------------------------------------------
+    npu_runner.unload();
+    drop(npu_runner);
     if let Some(mut wdt) = watchdog
         && let Err(err) = wdt.disarm()
     {
@@ -2902,6 +3316,10 @@ mod e2e_tests {
             allow_unauthenticated_admin: false,
             mock_ptz: false,
             dry_run_mock: true,
+            npu_model: None,
+            npu_model_url: None,
+            npu_fps_tenths: crate::cli::DEFAULT_NPU_FPS_TENTHS,
+            onvif_enabled: true,
         };
         let runtime = DaemonRuntime {
             board_paths: board.board_paths().clone(),
@@ -3271,6 +3689,10 @@ mod e2e_tests {
             allow_unauthenticated_admin: false,
             mock_ptz: false,
             dry_run_mock: true,
+            npu_model: None,
+            npu_model_url: None,
+            npu_fps_tenths: crate::cli::DEFAULT_NPU_FPS_TENTHS,
+            onvif_enabled: true,
         };
         let runtime = DaemonRuntime {
             board_paths: board.board_paths().clone(),
@@ -3381,6 +3803,10 @@ mod e2e_tests {
             allow_unauthenticated_admin: false,
             mock_ptz: false,
             dry_run_mock: false,
+            npu_model: None,
+            npu_model_url: None,
+            npu_fps_tenths: crate::cli::DEFAULT_NPU_FPS_TENTHS,
+            onvif_enabled: true,
         };
         let runtime = DaemonRuntime {
             board_paths: board.board_paths().clone(),
@@ -3598,6 +4024,10 @@ mod e2e_tests {
             allow_unauthenticated_admin: true,
             mock_ptz: false,
             dry_run_mock: true,
+            npu_model: None,
+            npu_model_url: None,
+            npu_fps_tenths: crate::cli::DEFAULT_NPU_FPS_TENTHS,
+            onvif_enabled: true,
         };
         let runtime = DaemonRuntime {
             board_paths: board.board_paths().clone(),
@@ -4295,5 +4725,453 @@ mod e2e_tests {
         );
         assert!(!conf_path.exists(), "factory reset must wipe argus-rl.conf");
         assert!(!auth_env_path.exists(), "factory reset must wipe auth.env");
+    }
+
+    #[test]
+    fn e2e_npu_upload_infer_metrics_unload_and_clean_teardown() {
+        let board = MockBoardDir::create("e2e-npu-v060", "nvt_sen_imx415").unwrap();
+        let mock = MockBackend::with_synthetic_dual_stream(4);
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let (ready_tx, ready_rx) = mpsc::channel();
+
+        let args = CliArgs {
+            rtsp_bind: "127.0.0.1:0".parse().unwrap(),
+            http_bind: "127.0.0.1:0".parse().unwrap(),
+            auth_user: "admin".to_owned(),
+            auth_pass: Some("testpass".to_owned()),
+            npu_fps_tenths: 100, // 10.0 fps for fast test inference
+            dry_run_mock: true,
+            ..CliArgs::default()
+        };
+        let runtime = DaemonRuntime {
+            board_paths: board.board_paths().clone(),
+            diag_paths: board.diag_paths().clone(),
+            conf_path: board.conf_path(),
+            auth_env_path: board.auth_env_path(),
+            pull_timeout_ms: 50,
+            ir_poll_interval: Duration::from_millis(50),
+            motion_poll_interval: Duration::from_millis(50),
+            watchdog_pet_interval: Duration::from_millis(50),
+            fast_ir_delays: true,
+            mock_ircut_pulse: Duration::from_millis(1),
+            ..DaemonRuntime::default()
+        };
+
+        let mock_run = mock.clone();
+        let shutdown_run = Arc::clone(&shutdown);
+        let daemon_thread = std::thread::spawn(move || {
+            run_mock_isp_daemon(mock_run, &args, &runtime, shutdown_run, None, move |ep| {
+                let _ = ready_tx.send(ep);
+            })
+        });
+
+        let endpoints = ready_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        let addr = endpoints.http_addr;
+        let auth_hdr = "Basic YWRtaW46dGVzdHBhc3M=";
+
+        // 1. Default idle state: zero OUT_5, loaded=false, metric=0.
+        let (code, _, body) = http_req(
+            addr,
+            &format!(
+                "GET /api/v1/npu/detections HTTP/1.1\r\nHost: localhost\r\nAuthorization: {auth_hdr}\r\n\r\n"
+            ),
+        );
+        assert_eq!(code, 200);
+        assert!(
+            String::from_utf8(body)
+                .unwrap()
+                .contains("\"loaded\":false"),
+            "expected unloaded default"
+        );
+        let (code, _, prom_bytes) =
+            http_req(addr, "GET /metrics HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        assert_eq!(code, 200);
+        let prom = String::from_utf8(prom_bytes).unwrap();
+        assert!(prom.contains("argus_rl_npu_loaded 0\n"), "{prom}");
+        assert!(prom.contains("argus_rl_npu_inferences_total 0\n"), "{prom}");
+
+        // 2. Auth enforcement & invalid `.nvtm` rejection -> 401 / 400.
+        let (code, _, _) = http_req(
+            addr,
+            "POST /api/v1/npu/model HTTP/1.1\r\nHost: localhost\r\nContent-Length: 4\r\n\r\nNOPE",
+        );
+        assert_eq!(code, 401);
+
+        let (code, _, _) = http_req(
+            addr,
+            &format!(
+                "POST /api/v1/npu/model HTTP/1.1\r\nHost: localhost\r\nAuthorization: {auth_hdr}\r\nContent-Length: 8\r\n\r\nBADMAGIC"
+            ),
+        );
+        assert_eq!(code, 400);
+
+        // 3. Valid `.nvtm` upload with Expect: 100-continue -> 100 Continue + 200 loaded=true.
+        let nvtm = crate::npu_runner::tests::build_synthetic_nvtm();
+        {
+            let mut s = TcpStream::connect(addr).unwrap();
+            s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            s.set_write_timeout(Some(Duration::from_secs(5))).unwrap();
+            let req_head = format!(
+                "POST /api/v1/npu/model HTTP/1.1\r\nHost: localhost\r\nAuthorization: {auth_hdr}\r\nExpect: 100-continue\r\nContent-Length: {}\r\n\r\n",
+                nvtm.len()
+            );
+            s.write_all(req_head.as_bytes()).unwrap();
+            s.flush().unwrap();
+
+            let mut cont = [0u8; 25];
+            s.read_exact(&mut cont).unwrap();
+            assert_eq!(&cont, b"HTTP/1.1 100 Continue\r\n\r\n");
+
+            s.write_all(&nvtm).unwrap();
+            s.flush().unwrap();
+            let mut resp = Vec::new();
+            s.read_to_end(&mut resp).unwrap();
+            let split = resp.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+            let head = String::from_utf8(resp[..split].to_vec()).unwrap();
+            let json = String::from_utf8(resp[split + 4..].to_vec()).unwrap();
+            assert!(head.starts_with("HTTP/1.1 200 OK"), "{head}");
+            assert!(json.contains("\"loaded\":true"), "{json}");
+            assert!(json.contains("\"input_w\":32"), "{json}");
+            assert!(json.contains("\"arena_bytes\":131072"), "{json}");
+        }
+
+        // 4. Push synthetic 640x360 NV12 frame onto OUT_5 and verify worker infers + updates metrics.
+        let out5_path_id = hd_path_id(nvt_hdal::sys::HD_DAL_VIDEOPROC_BASE, 0, 0, 5);
+        let nv12 = vec![128u8; (SUB_WIDTH * SUB_HEIGHT * 3 / 2) as usize];
+        mock.enqueue_synthetic_nv12(out5_path_id, SUB_WIDTH, SUB_HEIGHT, 1_000_000, &nv12);
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let mut det_json = String::new();
+        while Instant::now() < deadline {
+            let (code, _, body) = http_req(
+                addr,
+                &format!(
+                    "GET /api/v1/npu/detections HTTP/1.1\r\nHost: localhost\r\nAuthorization: {auth_hdr}\r\n\r\n"
+                ),
+            );
+            assert_eq!(code, 200);
+            det_json = String::from_utf8(body).unwrap();
+            if !det_json.contains("\"frame_ts_ms\":0") {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(det_json.contains("\"loaded\":true"), "{det_json}");
+        assert!(!det_json.contains("\"frame_ts_ms\":0"), "{det_json}");
+
+        let (code, _, prom_bytes) =
+            http_req(addr, "GET /metrics HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        assert_eq!(code, 200);
+        let prom = String::from_utf8(prom_bytes).unwrap();
+        assert!(prom.contains("argus_rl_npu_loaded 1\n"), "{prom}");
+        assert!(
+            !prom.contains("argus_rl_npu_inferences_total 0\n"),
+            "expected >= 1 inference: {prom}"
+        );
+
+        // 5. Unload model -> 200 loaded=false, metric=0, OUT_5 stopped & closed.
+        let (code, _, body) = http_req(
+            addr,
+            &format!(
+                "DELETE /api/v1/npu/model HTTP/1.1\r\nHost: localhost\r\nAuthorization: {auth_hdr}\r\n\r\n"
+            ),
+        );
+        assert_eq!(code, 200);
+        assert_eq!(String::from_utf8(body).unwrap(), "{\"loaded\":false}");
+
+        let (code, _, prom_bytes) =
+            http_req(addr, "GET /metrics HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        assert_eq!(code, 200);
+        let prom = String::from_utf8(prom_bytes).unwrap();
+        assert!(prom.contains("argus_rl_npu_loaded 0\n"), "{prom}");
+
+        shutdown.store(true, Ordering::SeqCst);
+        daemon_thread.join().unwrap().unwrap();
+
+        assert_eq!(mock.unreleased_blocks(), 0);
+        assert_eq!(mock.active_mmap_count(), 0);
+        let ops = mock.ops();
+        let stop_out5 = ops
+            .iter()
+            .position(|op| *op == MockOp::VideoprocStop(out5_path_id))
+            .expect("OUT_5 stop");
+        let close_out5 = ops
+            .iter()
+            .position(|op| *op == MockOp::VideoprocClose(out5_path_id))
+            .expect("OUT_5 close");
+        let uninit_proc = ops
+            .iter()
+            .position(|op| *op == MockOp::VideoprocUninit)
+            .expect("VideoprocUninit");
+        assert!(stop_out5 < close_out5 && close_out5 < uninit_proc);
+    }
+
+    #[test]
+    fn e2e_va_focus_stats_af_sweep_and_onvif_profile_s() {
+        // Part A: Fixed camera -> VA focus stats work, AF sweep returns 501, ONVIF Device+Media work, PTZ returns ActionNotSupported.
+        {
+            let board = MockBoardDir::create("e2e-onvif-fixed", "nvt_sen_imx415").unwrap();
+            let mock = MockBackend::with_synthetic_dual_stream(4);
+            let mock_isp = Arc::new(MockIspControl::default());
+            let mut va = nvt_board::IsptVaData::zeroed(0);
+            va.g1_h[27] = 1000;
+            mock_isp.set_va_data(va);
+
+            let shutdown = Arc::new(AtomicBool::new(false));
+            let (ready_tx, ready_rx) = mpsc::channel();
+            let args = CliArgs {
+                rtsp_bind: "127.0.0.1:0".parse().unwrap(),
+                http_bind: "127.0.0.1:0".parse().unwrap(),
+                auth_user: "admin".to_owned(),
+                auth_pass: Some("testpass".to_owned()),
+                dry_run_mock: true,
+                ..CliArgs::default()
+            };
+            let runtime = DaemonRuntime {
+                board_paths: board.board_paths().clone(),
+                diag_paths: board.diag_paths().clone(),
+                conf_path: board.conf_path(),
+                auth_env_path: board.auth_env_path(),
+                capabilities: BoardCapabilities::none(),
+                pull_timeout_ms: 50,
+                ir_poll_interval: Duration::from_millis(50),
+                motion_poll_interval: Duration::from_millis(50),
+                watchdog_pet_interval: Duration::from_millis(50),
+                fast_ir_delays: true,
+                mock_ircut_pulse: Duration::from_millis(1),
+                ..DaemonRuntime::default()
+            };
+            let shutdown_run = Arc::clone(&shutdown);
+            let daemon_thread = std::thread::spawn(move || {
+                run_mock_isp_daemon_with_isp(
+                    mock,
+                    mock_isp,
+                    &args,
+                    &runtime,
+                    shutdown_run,
+                    None,
+                    move |ep| {
+                        let _ = ready_tx.send(ep);
+                    },
+                )
+            });
+
+            let endpoints = ready_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            let addr = endpoints.http_addr;
+            let auth_hdr = "Basic YWRtaW46dGVzdHBhc3M=";
+
+            // VA focus stats work on fixed camera
+            let (code, _, body) = http_req(
+                addr,
+                &format!(
+                    "GET /api/v1/focus/stats HTTP/1.1\r\nHost: localhost\r\nAuthorization: {auth_hdr}\r\n\r\n"
+                ),
+            );
+            assert_eq!(code, 200);
+            let stats = String::from_utf8(body).unwrap();
+            assert!(stats.contains("\"weighted_score\":4000"), "{stats}");
+            assert!(stats.contains("\"total_score\":1000"), "{stats}");
+            assert!(stats.contains("\"peak_cell\":1000"), "{stats}");
+            assert!(stats.contains("\"af_state\":\"idle\""), "{stats}");
+
+            // AF sweep returns 501 on fixed camera
+            let (code, _, _) = http_req(
+                addr,
+                &format!(
+                    "POST /api/v1/af/sweep HTTP/1.1\r\nHost: localhost\r\nAuthorization: {auth_hdr}\r\nContent-Length: 0\r\n\r\n"
+                ),
+            );
+            assert_eq!(code, 501);
+
+            let soap_post = |path: &str, auth: Option<&str>, xml: &str| {
+                let auth_line = auth
+                    .map(|a| format!("Authorization: {a}\r\n"))
+                    .unwrap_or_default();
+                http_req(
+                    addr,
+                    &format!(
+                        "POST {path} HTTP/1.1\r\nHost: 127.0.0.1:8080\r\nContent-Type: application/soap+xml; charset=utf-8\r\n{auth_line}Content-Length: {}\r\n\r\n{xml}",
+                        xml.len()
+                    ),
+                )
+            };
+
+            // ONVIF GetSystemDateAndTime works UNAUTHENTICATED
+            let dt_xml = r#"<s:Envelope xmlns:s="http://www.w3.org/2003/05/soap-envelope"><s:Body><tds:GetSystemDateAndTime xmlns:tds="http://www.onvif.org/ver10/device/wsdl"/></s:Body></s:Envelope>"#;
+            let (code, _, body) = soap_post("/onvif/device_service", None, dt_xml);
+            assert_eq!(code, 200);
+            let dt_resp = String::from_utf8(body).unwrap();
+            assert!(
+                dt_resp.contains("GetSystemDateAndTimeResponse"),
+                "{dt_resp}"
+            );
+
+            // ONVIF GetDeviceInformation requires auth (401 without, 200 with Basic)
+            let dev_xml = r#"<s:Envelope xmlns:s="http://www.w3.org/2003/05/soap-envelope"><s:Body><tds:GetDeviceInformation xmlns:tds="http://www.onvif.org/ver10/device/wsdl"/></s:Body></s:Envelope>"#;
+            let (code, _, _) = soap_post("/onvif/device_service", None, dev_xml);
+            assert_eq!(code, 401);
+            let (code, _, body) = soap_post("/onvif/device_service", Some(auth_hdr), dev_xml);
+            assert_eq!(code, 200);
+            let dev_resp = String::from_utf8(body).unwrap();
+            assert!(dev_resp.contains("nvt_sen_imx415"), "{dev_resp}");
+
+            // ONVIF Media GetProfiles + GetStreamUri
+            let prof_xml = r#"<s:Envelope xmlns:s="http://www.w3.org/2003/05/soap-envelope"><s:Body><trt:GetProfiles xmlns:trt="http://www.onvif.org/ver10/media/wsdl"/></s:Body></s:Envelope>"#;
+            let (code, _, body) = soap_post("/onvif/media_service", Some(auth_hdr), prof_xml);
+            assert_eq!(code, 200);
+            let prof_resp = String::from_utf8(body).unwrap();
+            assert!(
+                prof_resp.contains("profile_main") && prof_resp.contains("profile_sub"),
+                "{prof_resp}"
+            );
+
+            let uri_xml = r#"<s:Envelope xmlns:s="http://www.w3.org/2003/05/soap-envelope"><s:Body><trt:GetStreamUri xmlns:trt="http://www.onvif.org/ver10/media/wsdl"><trt:ProfileToken>profile_main</trt:ProfileToken></trt:GetStreamUri></s:Body></s:Envelope>"#;
+            let (code, _, body) = soap_post("/onvif/media_service", Some(auth_hdr), uri_xml);
+            assert_eq!(code, 200);
+            let uri_resp = String::from_utf8(body).unwrap();
+            assert!(uri_resp.contains("/main"), "{uri_resp}");
+
+            // ONVIF PTZ on fixed camera returns ActionNotSupported SOAP Fault
+            let ptz_xml = r#"<s:Envelope xmlns:s="http://www.w3.org/2003/05/soap-envelope"><s:Body><tptz:GetStatus xmlns:tptz="http://www.onvif.org/ver20/ptz/wsdl"><tptz:ProfileToken>profile_main</tptz:ProfileToken></tptz:GetStatus></s:Body></s:Envelope>"#;
+            let (code, _, body) = soap_post("/onvif/ptz_service", Some(auth_hdr), ptz_xml);
+            assert_eq!(code, 400);
+            assert!(
+                String::from_utf8(body)
+                    .unwrap()
+                    .contains("ActionNotSupported")
+            );
+
+            shutdown.store(true, Ordering::SeqCst);
+            daemon_thread.join().unwrap().unwrap();
+        }
+
+        // Part B: Mock-PTZ/AF camera -> contrast AF sweep converges, ONVIF PTZ works,
+        // live auth rotation updates ONVIF creds, and ONVIF SystemReboot flushes 200 before reboot hook.
+        {
+            let board = MockBoardDir::create("e2e-onvif-ptz", "nvt_sen_imx415").unwrap();
+            let mock = MockBackend::with_synthetic_dual_stream(4);
+            let mock_isp = Arc::new(MockIspControl::default());
+            let mut va = nvt_board::IsptVaData::zeroed(0);
+            va.g1_h[27] = 500;
+            mock_isp.set_va_data(va);
+
+            let shutdown = Arc::new(AtomicBool::new(false));
+            let reboot_called = Arc::new(AtomicBool::new(false));
+            let reboot_flag = Arc::clone(&reboot_called);
+            let (ready_tx, ready_rx) = mpsc::channel();
+            let args = CliArgs {
+                rtsp_bind: "127.0.0.1:0".parse().unwrap(),
+                http_bind: "127.0.0.1:0".parse().unwrap(),
+                auth_user: "admin".to_owned(),
+                auth_pass: Some("testpass".to_owned()),
+                mock_ptz: true,
+                dry_run_mock: true,
+                ..CliArgs::default()
+            };
+            let runtime = DaemonRuntime {
+                board_paths: board.board_paths().clone(),
+                diag_paths: board.diag_paths().clone(),
+                conf_path: board.conf_path(),
+                auth_env_path: board.auth_env_path(),
+                capabilities: BoardCapabilities::mock_all(),
+                contrast_af_cfg: ContrastAfConfig {
+                    settle_delay: Duration::ZERO,
+                    ..ContrastAfConfig::default()
+                },
+                pull_timeout_ms: 50,
+                ir_poll_interval: Duration::from_millis(50),
+                motion_poll_interval: Duration::from_millis(50),
+                watchdog_pet_interval: Duration::from_millis(50),
+                fast_ir_delays: true,
+                mock_ircut_pulse: Duration::from_millis(1),
+                reboot_hook: Some(Arc::new(move || {
+                    reboot_flag.store(true, Ordering::SeqCst);
+                })),
+                ..DaemonRuntime::default()
+            };
+            let shutdown_run = Arc::clone(&shutdown);
+            let daemon_thread = std::thread::spawn(move || {
+                run_mock_isp_daemon_with_isp(
+                    mock,
+                    mock_isp,
+                    &args,
+                    &runtime,
+                    shutdown_run,
+                    None,
+                    move |ep| {
+                        let _ = ready_tx.send(ep);
+                    },
+                )
+            });
+
+            let endpoints = ready_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            let addr = endpoints.http_addr;
+            let old_auth = "Basic YWRtaW46dGVzdHBhc3M=";
+            let new_auth = "Basic YWRtaW46bmV3cGFzcw==";
+
+            // Contrast-AF sweep converges cleanly
+            let (code, _, body) = http_req(
+                addr,
+                &format!(
+                    "POST /api/v1/af/sweep HTTP/1.1\r\nHost: localhost\r\nAuthorization: {old_auth}\r\nContent-Length: 0\r\n\r\n"
+                ),
+            );
+            assert_eq!(code, 200);
+            let af_json = String::from_utf8(body).unwrap();
+            assert!(af_json.contains("\"outcome\":\"converged\""), "{af_json}");
+
+            // Rotate password live and confirm ONVIF follows immediately
+            let rot_body = r#"{"pass":"newpass"}"#;
+            let (code, _, _) = http_req(
+                addr,
+                &format!(
+                    "POST /api/v1/auth HTTP/1.1\r\nHost: localhost\r\nAuthorization: {old_auth}\r\nContent-Length: {}\r\n\r\n{rot_body}",
+                    rot_body.len()
+                ),
+            );
+            assert_eq!(code, 200);
+
+            let ptz_xml = r#"<s:Envelope xmlns:s="http://www.w3.org/2003/05/soap-envelope"><s:Body><tptz:GetStatus xmlns:tptz="http://www.onvif.org/ver20/ptz/wsdl"><tptz:ProfileToken>profile_main</tptz:ProfileToken></tptz:GetStatus></s:Body></s:Envelope>"#;
+            let (code, _, _) = http_req(
+                addr,
+                &format!(
+                    "POST /onvif/ptz_service HTTP/1.1\r\nHost: localhost\r\nAuthorization: {old_auth}\r\nContent-Length: {}\r\n\r\n{ptz_xml}",
+                    ptz_xml.len()
+                ),
+            );
+            assert_eq!(code, 401);
+            let (code, _, body) = http_req(
+                addr,
+                &format!(
+                    "POST /onvif/ptz_service HTTP/1.1\r\nHost: localhost\r\nAuthorization: {new_auth}\r\nContent-Length: {}\r\n\r\n{ptz_xml}",
+                    ptz_xml.len()
+                ),
+            );
+            assert_eq!(code, 200);
+            assert!(
+                String::from_utf8(body)
+                    .unwrap()
+                    .contains("GetStatusResponse")
+            );
+
+            // ONVIF SystemReboot returns 200 SOAP response and triggers clean reboot hook
+            let reb_xml = r#"<s:Envelope xmlns:s="http://www.w3.org/2003/05/soap-envelope"><s:Body><tds:SystemReboot xmlns:tds="http://www.onvif.org/ver10/device/wsdl"/></s:Body></s:Envelope>"#;
+            let (code, _, body) = http_req(
+                addr,
+                &format!(
+                    "POST /onvif/device_service HTTP/1.1\r\nHost: localhost\r\nAuthorization: {new_auth}\r\nContent-Length: {}\r\n\r\n{reb_xml}",
+                    reb_xml.len()
+                ),
+            );
+            assert_eq!(code, 200);
+            assert!(
+                String::from_utf8(body)
+                    .unwrap()
+                    .contains("SystemRebootResponse")
+            );
+
+            daemon_thread.join().unwrap().unwrap();
+            assert!(reboot_called.load(Ordering::SeqCst));
+        }
     }
 }

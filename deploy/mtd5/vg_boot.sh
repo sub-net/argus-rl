@@ -42,6 +42,10 @@ CAM_IR_LED_PERCENT="100"
 CAM_USE_SD_BIN="0"
 CAM_DIRECT_IOCTL="1"
 CAM_NTP_SERVER=""
+CAM_NPU_MODEL=""
+CAM_NPU_MODEL_URL=""
+CAM_NPU_FPS=""
+CAM_ONVIF="1"
 
 is_valid_mac() {
     case "$1" in
@@ -227,7 +231,7 @@ load_env_file() {
         key="${line%%=*}"
         raw_val="${line#*=}"
         case "$key" in
-            CAM_IP|CAM_NETMASK|CAM_GW|CAM_MAC|CAM_DHCP|CAM_AUTH_USER|ARGUS_RL_USER|ARGUS_RL_PASS|CAM_NO_AUDIO|CAM_WATCHDOG|CAM_IR_MODE|CAM_IR_LED_PERCENT|CAM_USE_SD_BIN|CAM_DIRECT_IOCTL|CAM_NTP_SERVER)
+            CAM_IP|CAM_NETMASK|CAM_GW|CAM_MAC|CAM_DHCP|CAM_AUTH_USER|ARGUS_RL_USER|ARGUS_RL_PASS|CAM_NO_AUDIO|CAM_WATCHDOG|CAM_IR_MODE|CAM_IR_LED_PERCENT|CAM_USE_SD_BIN|CAM_DIRECT_IOCTL|CAM_NTP_SERVER|CAM_NPU_MODEL|CAM_NPU_MODEL_URL|CAM_NPU_FPS|CAM_ONVIF)
                 unquote_env_value "$raw_val"
                 case "$key" in
                     CAM_IP)             CAM_IP="$UNQUOTED_VAL" ;;
@@ -245,6 +249,10 @@ load_env_file() {
                     CAM_USE_SD_BIN)     CAM_USE_SD_BIN="$UNQUOTED_VAL" ;;
                     CAM_DIRECT_IOCTL)   CAM_DIRECT_IOCTL="$UNQUOTED_VAL" ;;
                     CAM_NTP_SERVER)     CAM_NTP_SERVER="$UNQUOTED_VAL" ;;
+                    CAM_NPU_MODEL)      CAM_NPU_MODEL="$UNQUOTED_VAL" ;;
+                    CAM_NPU_MODEL_URL)  CAM_NPU_MODEL_URL="$UNQUOTED_VAL" ;;
+                    CAM_NPU_FPS)        CAM_NPU_FPS="$UNQUOTED_VAL" ;;
+                    CAM_ONVIF)          CAM_ONVIF="$UNQUOTED_VAL" ;;
                 esac
                 ;;
             *)
@@ -443,6 +451,19 @@ fi
         else
             set -- "$@" --direct-ioctl
         fi
+        if [ -n "$CAM_NPU_MODEL" ]; then
+            set -- "$@" --npu-model "$CAM_NPU_MODEL"
+        elif [ -n "$CAM_NPU_MODEL_URL" ]; then
+            set -- "$@" --npu-model-url "$CAM_NPU_MODEL_URL"
+        fi
+        if [ -n "$CAM_NPU_FPS" ]; then
+            set -- "$@" --npu-fps "$CAM_NPU_FPS"
+        fi
+        case "$CAM_ONVIF" in
+            0|false|FALSE|no|NO|off|OFF)
+                set -- "$@" --no-onvif
+                ;;
+        esac
 
         printf '[vg_boot] starting %s\n' "$BIN" >> "$LOG_FILE" 2>&1
         CAM_NTP_SERVER="$EFFECTIVE_NTP_SERVER" "$@" >> "$LOG_FILE" 2>&1

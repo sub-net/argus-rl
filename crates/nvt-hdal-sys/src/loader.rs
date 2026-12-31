@@ -4,6 +4,7 @@ use core::ffi::{CStr, c_void};
 use core::fmt;
 
 use crate::audio::{HdAudioBs, HdAudioFrame};
+use crate::md::HdVideoFrame;
 use crate::types::{
     DEFAULT_HDAL_LIB_PATH, FALLBACK_HDAL_LIB_NAME, HdCommonMemInitConfig, HdCommonMemVbBlk,
     HdPathId, HdResult, HdVideoencBs,
@@ -88,6 +89,11 @@ pub type FnHdPathUnbind = unsafe extern "C" fn(src_out_id: HdPathId) -> HdResult
 pub type FnHdPathStart = unsafe extern "C" fn(path_id: HdPathId) -> HdResult;
 pub type FnHdPathStop = unsafe extern "C" fn(path_id: HdPathId) -> HdResult;
 
+pub type FnHdVideoprocPullOutBuf =
+    unsafe extern "C" fn(path_id: HdPathId, frame: *mut HdVideoFrame, wait_ms: i32) -> HdResult;
+pub type FnHdVideoprocReleaseOutBuf =
+    unsafe extern "C" fn(path_id: HdPathId, frame: *const HdVideoFrame) -> HdResult;
+
 pub type FnHdVideoencPullOutBuf =
     unsafe extern "C" fn(path_id: HdPathId, bs: *mut HdVideoencBs, wait_ms: i32) -> HdResult;
 pub type FnHdVideoencReleaseOutBuf =
@@ -151,6 +157,8 @@ pub struct HdalApi {
     pub hd_videoproc_unbind: FnHdPathUnbind,
     pub hd_videoproc_start: FnHdPathStart,
     pub hd_videoproc_stop: FnHdPathStop,
+    pub hd_videoproc_pull_out_buf: FnHdVideoprocPullOutBuf,
+    pub hd_videoproc_release_out_buf: FnHdVideoprocReleaseOutBuf,
 
     // Videoenc
     pub hd_videoenc_init: FnHdModInit,
@@ -355,6 +363,8 @@ impl HdalApi {
                 hd_videoproc_unbind: load_sym(h, c"hd_videoproc_unbind")?,
                 hd_videoproc_start: load_sym(h, c"hd_videoproc_start")?,
                 hd_videoproc_stop: load_sym(h, c"hd_videoproc_stop")?,
+                hd_videoproc_pull_out_buf: load_sym(h, c"hd_videoproc_pull_out_buf")?,
+                hd_videoproc_release_out_buf: load_sym(h, c"hd_videoproc_release_out_buf")?,
 
                 hd_videoenc_init: load_sym(h, c"hd_videoenc_init")?,
                 hd_videoenc_uninit: load_sym(h, c"hd_videoenc_uninit")?,

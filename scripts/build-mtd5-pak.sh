@@ -17,7 +17,7 @@ REPO_ROOT="$(CDPATH='' cd -- "$SCRIPT_DIR/.." && pwd)"
 
 BIN_DIR="$REPO_ROOT/target/armv7-unknown-linux-gnueabihf/release"
 NVT_PAK="$REPO_ROOT/target/release/nvt-pak"
-VERSION="v0.5.1"
+VERSION="v0.6.0"
 OUT_DIR="$REPO_ROOT/target/pak"
 BOARD_VER="0x4002"
 AUTH_ENV=""
@@ -35,7 +35,7 @@ Build and verify an mtd5-only v1 .pak firmware image for IPC_56064M8MP.
 Options:
   --bin-dir DIR     Directory with ARMv7 argus-rl and hdal-smoke
   --nvt-pak PATH    Path to host nvt-pak CLI binary
-  --version VER     Version string (default: v0.5.1)
+  --version VER     Version string (default: v0.6.0)
   --out-dir DIR     Output directory (default: target/pak)
   --auth-env PATH   Optional auth.env to bake into /mnt/app/auth.env (0600)
   -h, --help        Show this help

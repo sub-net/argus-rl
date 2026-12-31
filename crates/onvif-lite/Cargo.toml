@@ -1,0 +1,11 @@
+[package]
+name = "onvif-lite"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license-file.workspace = true
+publish.workspace = true
+repository.workspace = true
+description = "Lightweight pure-std ONVIF Profile S SOAP library (Device, Media, capability-gated PTZ)"
+
+[dependencies]

@@ -7,6 +7,7 @@ pub mod backend;
 pub mod direct;
 pub mod error;
 pub mod mock;
+pub mod npu;
 pub mod pipeline;
 pub mod ring;
 
@@ -19,18 +20,26 @@ pub use audio::{
 pub use backend::{HdalBackend, LibHdalBackend};
 pub use direct::{
     DirectIoctlBackend, KernelDev, KernelIoctlRecord, KernelIoctlTransport, LinuxKernelTransport,
-    MockKernelTransport, isf_data_to_audioenc_bs, isf_data_to_videoenc_bs,
+    MockKernelTransport, isf_data_to_audioenc_bs, isf_data_to_video_frame, isf_data_to_videoenc_bs,
     translate_mem_init_config, translate_mem_init_config_64,
 };
 pub use error::{HdalError, Result};
 pub use mock::{MOCK_AAC_RAW_PAYLOAD, MOCK_JPEG_BYTES, MockBackend, MockOp, build_mock_adts_frame};
+pub use npu::{
+    DEFAULT_NPU_TIMEOUT_MS, Detection, LetterboxTransform, LinuxNpuTransport, MockNpuOp,
+    MockNpuTransport, NVTM_MAX_ARENA_SIZE, NpuArena, NpuEngine, NpuError, NpuResult, NpuTransport,
+    NvtmBlob, NvtmInputFormat, NvtmModel, NvtmReloc, NvtmTensor, OutputTensorData,
+    YoloV8DecodeConfig, apply_nvtm_relocations, decode_yolov8_outputs, nv12_to_planar_rgb_u8,
+    nv12_to_planar_yuv_i8,
+};
 pub use pipeline::{
-    BitstreamGuard, DEFAULT_SNAPSHOT_QUALITY, HdalContext, LiveRateControl, MemPoolBuilder,
-    MemPools, PrivacyMaskController, PrivacyMaskRect, SnapshotConfig, StartedVideoCap,
-    StartedVideoEnc, StartedVideoProc, VideoCap, VideoCapBind, VideoCapCtrl, VideoCapPath,
-    VideoEnc, VideoEncBind, VideoEncControl, VideoEncPath, VideoProc, VideoProcBind,
-    VideoProcControl, VideoProcCtrl, VideoProcPath, default_dual_stream_pools,
-    default_dual_stream_with_snapshot_pools, dual_stream_pools_for_sensor, raw_blk_cnt_for_sensor,
+    BitstreamGuard, DEFAULT_SNAPSHOT_QUALITY, HdalContext, LiveRateControl, MappedNv12Frame,
+    MemPoolBuilder, MemPools, PrivacyMaskController, PrivacyMaskRect, SnapshotConfig,
+    StartedVideoCap, StartedVideoEnc, StartedVideoProc, VideoCap, VideoCapBind, VideoCapCtrl,
+    VideoCapPath, VideoEnc, VideoEncBind, VideoEncControl, VideoEncPath, VideoFrameGuard,
+    VideoProc, VideoProcBind, VideoProcControl, VideoProcCtrl, VideoProcPath,
+    default_dual_stream_pools, default_dual_stream_with_snapshot_pools,
+    dual_stream_pools_for_sensor, raw_blk_cnt_for_sensor,
 };
 pub use ring::PackData;
 
@@ -689,5 +698,108 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    #[test]
+    fn videoproc_out_ex_nv12_pull_maps_and_releases_before_drop() {
+        use nvt_hdal_sys::{
+            HD_VIDEO_PXLFMT_YUV420, HD_VIDEOPROC_0_OUT_6, HdDim, hd_video_frc_ratio,
+            md::HdVideoprocOutEx,
+        };
+
+        let mock = MockBackend::new();
+        let ctx = HdalContext::init(mock.clone()).unwrap();
+        let proc = VideoProc::init(&ctx).unwrap();
+        let out_ex = proc
+            .open_path(HD_VIDEOPROC_0_IN_0, HD_VIDEOPROC_0_OUT_6)
+            .unwrap();
+        out_ex
+            .set_out_ex(&HdVideoprocOutEx {
+                src_path: HD_VIDEOPROC_0_OUT_0,
+                dim: HdDim { w: 16, h: 16 },
+                pxlfmt: HD_VIDEO_PXLFMT_YUV420,
+                dir: 0,
+                frc: hd_video_frc_ratio(5, 25),
+                depth: 1,
+            })
+            .unwrap();
+
+        let mut nv12 = vec![128u8; 16 * 16 + 16 * 8];
+        nv12[..16 * 16].fill(200);
+        mock.enqueue_synthetic_nv12(out_ex.path_id(), 16, 16, 123_456, &nv12);
+
+        let started = out_ex.start().unwrap();
+        {
+            let guard = started.pull_frame(100).unwrap();
+            assert_eq!(guard.width(), 16);
+            assert_eq!(guard.height(), 16);
+            assert_eq!(guard.timestamp_us(), 123_456);
+            {
+                let mapped = guard.map_nv12().unwrap();
+                assert_eq!(mock.active_mmap_count(), 1);
+                let mut rgb = vec![0u8; 3 * 8 * 8];
+                let tf = nv12_to_planar_rgb_u8(
+                    mapped.y_plane().unwrap(),
+                    mapped.uv_plane().unwrap(),
+                    mapped.width(),
+                    mapped.height(),
+                    mapped.y_stride(),
+                    mapped.uv_stride(),
+                    8,
+                    8,
+                    &mut rgb,
+                )
+                .unwrap();
+                assert_eq!(tf.scaled_w, 8);
+                assert_eq!(rgb[0], 200); // Y=200, U=V=128 -> R=G=B=200
+            }
+            // MappedNv12Frame dropped -> munmap already ran while VideoFrameGuard still alive.
+            assert_eq!(mock.active_mmap_count(), 0);
+        }
+        assert_eq!(mock.unreleased_blocks(), 0);
+    }
+
+    #[test]
+    fn videoproc_out_ex_nv12_pull_maps_unaligned_phy_addr_cleanly() {
+        use nvt_hdal_sys::HD_VIDEOPROC_0_OUT_5;
+
+        let mock = MockBackend::new();
+        let ctx = HdalContext::init(mock.clone()).unwrap();
+        let proc = VideoProc::init(&ctx).unwrap();
+        let out_ex = proc
+            .open_path(HD_VIDEOPROC_0_IN_0, HD_VIDEOPROC_0_OUT_5)
+            .unwrap();
+
+        // Sub-page aligned `y_pa = 0x2000_0800` (e.g. `POOL_BLK_YUV420_640X360 = 0x54800`).
+        let mut nv12 = vec![0u8; 16 * 16 + 16 * 8];
+        for (i, b) in nv12[..16 * 16].iter_mut().enumerate() {
+            *b = (i as u8).wrapping_add(17);
+        }
+        nv12[16 * 16..].fill(0x9a);
+        mock.enqueue_synthetic_nv12_at_pa(out_ex.path_id(), 0x2000_0800, 16, 16, 777_000, &nv12);
+
+        let started = out_ex.start().unwrap();
+        {
+            let guard = started.pull_frame(100).unwrap();
+            assert_eq!(guard.raw().phy_addr[0], 0x2000_0800);
+            {
+                let mapped = guard.map_nv12().unwrap();
+                assert_eq!(mock.active_mmap_count(), 1);
+                let y = mapped.y_plane().unwrap();
+                let uv = mapped.uv_plane().unwrap();
+                assert_eq!(y.len(), 16 * 16);
+                assert_eq!(uv.len(), 16 * 8);
+                assert_eq!(y[0], 17);
+                assert_eq!(y[255], 16);
+                assert!(uv.iter().all(|&b| b == 0x9a));
+            }
+            assert_eq!(mock.active_mmap_count(), 0);
+        }
+        assert_eq!(mock.unreleased_blocks(), 0);
+
+        let ops = mock.ops();
+        let expected_len = 0x800 + (16 * 16 + 16 * 8);
+        assert!(ops.contains(&MockOp::MemMmap(0x2000_0000, expected_len)));
+        assert!(ops.contains(&MockOp::MemMunmap(0x2000_0000, expected_len)));
     }
 }

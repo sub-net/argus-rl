@@ -25,16 +25,18 @@ use nvt_hdal_sys::{
     HD_VIDEOENC_PARAM_OUT_REQUEST_IFRAME, HD_VIDEOENC_PARAM_OUT_TRIG_SNAPSHOT,
     HD_VIDEOENC_PARAM_PATH_CONFIG, HD_VIDEOPROC_MAX_HW_MASKS, HD_VIDEOPROC_PARAM_CTRL,
     HD_VIDEOPROC_PARAM_DEV_CONFIG, HD_VIDEOPROC_PARAM_FUNC_CONFIG, HD_VIDEOPROC_PARAM_IN,
-    HD_VIDEOPROC_PARAM_IN_MASK_ATTR, HD_VIDEOPROC_PARAM_OUT, HD_VIDEOPROC_PARAM_OUT_FRC,
-    HDAL_MEDIA_BUDGET_BYTES, HdCommonMemInitConfig, HdCommonMemPoolInfo, HdCommonMemVbBlk,
-    HdH26xEncRcCbr, HdH26xEncRcFixQp, HdH26xEncRcVbr, HdH26xEncRequestIframe,
-    HdH26xEncTrigSnapshot, HdOsgMaskAttr, HdPathId, HdVideoFrc, HdVideocapCrop, HdVideocapCtrl,
-    HdVideocapDrvConfig, HdVideocapFuncConfig, HdVideocapIn, HdVideocapOut, HdVideoencBs,
-    HdVideoencBufInfo, HdVideoencFuncConfig, HdVideoencIn, HdVideoencOutH26x, HdVideoencOutJpeg,
-    HdVideoencPathConfig, HdVideoprocCtrl, HdVideoprocDevConfig, HdVideoprocFuncConfigCtrl,
-    HdVideoprocFuncConfigPath, HdVideoprocIn, HdVideoprocOut, POOL_BLK_AUDIO_SMALL,
-    POOL_BLK_RAW12_4K, POOL_BLK_YUV420_4K, POOL_BLK_YUV420_640X360,
-    hd_videoenc_min_snapshot_buf_size, hd_videoproc_in, hd_videoproc_in_mask, is_invalid_vb_blk,
+    HD_VIDEOPROC_PARAM_IN_MASK_ATTR, HD_VIDEOPROC_PARAM_OUT, HD_VIDEOPROC_PARAM_OUT_EX,
+    HD_VIDEOPROC_PARAM_OUT_FRC, HDAL_MEDIA_BUDGET_BYTES, HdCommonMemInitConfig,
+    HdCommonMemPoolInfo, HdCommonMemVbBlk, HdH26xEncRcCbr, HdH26xEncRcFixQp, HdH26xEncRcVbr,
+    HdH26xEncRequestIframe, HdH26xEncTrigSnapshot, HdOsgMaskAttr, HdPathId, HdVideoFrc,
+    HdVideocapCrop, HdVideocapCtrl, HdVideocapDrvConfig, HdVideocapFuncConfig, HdVideocapIn,
+    HdVideocapOut, HdVideoencBs, HdVideoencBufInfo, HdVideoencFuncConfig, HdVideoencIn,
+    HdVideoencOutH26x, HdVideoencOutJpeg, HdVideoencPathConfig, HdVideoprocCtrl,
+    HdVideoprocDevConfig, HdVideoprocFuncConfigCtrl, HdVideoprocFuncConfigPath, HdVideoprocIn,
+    HdVideoprocOut, POOL_BLK_AUDIO_SMALL, POOL_BLK_RAW12_4K, POOL_BLK_YUV420_4K,
+    POOL_BLK_YUV420_640X360, hd_videoenc_min_snapshot_buf_size, hd_videoproc_in,
+    hd_videoproc_in_mask, is_invalid_vb_blk,
+    md::{HD_VIDEO_FRAME_SIGN, HdVideoFrame, HdVideoprocOutEx},
 };
 
 use crate::backend::HdalBackend;
@@ -904,6 +906,18 @@ impl<B: HdalBackend> VideoProcPath<B> {
         check("hd_videoproc_set(OUT)", rc)
     }
 
+    /// Configures an extended scaler output path (`HD_VIDEOPROC_PARAM_OUT_EX`, id 13; `10` §5 `[V]`).
+    pub fn set_out_ex(&self, cfg: &HdVideoprocOutEx) -> Result<()> {
+        let rc = unsafe {
+            self.backend.videoproc_set(
+                self.path_id,
+                HD_VIDEOPROC_PARAM_OUT_EX,
+                (cfg as *const HdVideoprocOutEx).cast::<c_void>(),
+            )
+        };
+        check("hd_videoproc_set(OUT_EX)", rc)
+    }
+
     pub fn set_func_config(&self, cfg: &HdVideoprocFuncConfigPath) -> Result<()> {
         let rc = unsafe {
             self.backend.videoproc_set(
@@ -1047,6 +1061,233 @@ impl<B: HdalBackend> StartedVideoProc<'_, B> {
     /// Updates output FPS decimation live (`OUT_FRC` + `start()` flush; `05` §4 `[V]`).
     pub fn update_out_frc(&self, dst_fps: u32, src_fps: u32) -> Result<()> {
         self.control_handle().update_out_frc(dst_fps, src_fps)
+    }
+
+    /// Pulls a decoded YUV frame (e.g. NV12 from an `OUT_EX` path with `depth >= 1`; `10` §5 `[V]`).
+    ///
+    /// Returned [`VideoFrameGuard`] guarantees `hd_videoproc_release_out_buf` on `Drop`.
+    pub fn pull_frame(&self, wait_ms: i32) -> Result<VideoFrameGuard<'_, B>> {
+        let mut frame = HdVideoFrame::default();
+        check(
+            "hd_videoproc_pull_out_buf",
+            self.path
+                .backend
+                .videoproc_pull_out_buf(self.path.path_id, &mut frame, wait_ms),
+        )?;
+        let guard = VideoFrameGuard {
+            backend: Arc::clone(&self.path.backend),
+            path_id: self.path.path_id,
+            frame,
+            released: false,
+            _marker: core::marker::PhantomData,
+        };
+        if guard.frame.sign != HD_VIDEO_FRAME_SIGN {
+            return Err(HdalError::InvalidBitstream(
+                "unexpected HD_VIDEO_FRAME sign",
+            ));
+        }
+        Ok(guard)
+    }
+}
+
+/// RAII guard for a pulled `HdVideoFrame` (`10` §5 `[V]`). Always releases via
+/// `hd_videoproc_release_out_buf` on drop.
+pub struct VideoFrameGuard<'a, B: HdalBackend> {
+    backend: Arc<B>,
+    path_id: HdPathId,
+    frame: HdVideoFrame,
+    released: bool,
+    _marker: core::marker::PhantomData<&'a ()>,
+}
+
+impl<'a, B: HdalBackend> VideoFrameGuard<'a, B> {
+    #[inline]
+    pub fn raw(&self) -> &HdVideoFrame {
+        &self.frame
+    }
+
+    #[inline]
+    pub fn width(&self) -> u32 {
+        self.frame.dim.w
+    }
+
+    #[inline]
+    pub fn height(&self) -> u32 {
+        self.frame.dim.h
+    }
+
+    #[inline]
+    pub fn pxlfmt(&self) -> u32 {
+        self.frame.pxlfmt
+    }
+
+    #[inline]
+    pub fn timestamp_us(&self) -> u64 {
+        self.frame.timestamp
+    }
+
+    /// Maps the pulled NV12 (`HD_VIDEO_PXLFMT_YUV420`) Y+UV planes into userspace for CPU read
+    /// and flushes CPU cache (`04` §4, `10` §5).
+    ///
+    /// Returned [`MappedNv12Frame`] borrows `self`, guaranteeing `munmap` runs strictly BEFORE
+    /// `hd_videoproc_release_out_buf`.
+    pub fn map_nv12(&self) -> Result<MappedNv12Frame<'_, B>> {
+        if self.frame.pxlfmt != nvt_hdal_sys::HD_VIDEO_PXLFMT_YUV420 {
+            return Err(HdalError::InvalidConfig(
+                "VideoFrameGuard::map_nv12 requires HD_VIDEO_PXLFMT_YUV420 (NV12)",
+            ));
+        }
+        let w = self.frame.dim.w;
+        let h = self.frame.dim.h;
+        if w == 0 || h == 0 || (h & 1) != 0 {
+            return Err(HdalError::InvalidBitstream("invalid NV12 frame dimensions"));
+        }
+        let y_pa = self.frame.phy_addr[0];
+        let uv_pa = self.frame.phy_addr[1];
+        let y_stride = if self.frame.loff[0] >= w {
+            self.frame.loff[0]
+        } else {
+            w
+        };
+        let uv_stride = if self.frame.loff[1] >= w {
+            self.frame.loff[1]
+        } else {
+            w
+        };
+        if y_pa == 0 || uv_pa < y_pa {
+            return Err(HdalError::InvalidBitstream(
+                "invalid NV12 physical plane addresses",
+            ));
+        }
+        let uv_off = (uv_pa - y_pa) as usize;
+        let y_len = (y_stride as usize)
+            .checked_mul(h as usize)
+            .ok_or(HdalError::InvalidBitstream("NV12 Y plane overflow"))?;
+        let uv_len = (uv_stride as usize)
+            .checked_mul((h / 2) as usize)
+            .ok_or(HdalError::InvalidBitstream("NV12 UV plane overflow"))?;
+        let total_len = uv_off
+            .checked_add(uv_len)
+            .ok_or(HdalError::InvalidBitstream("NV12 total size overflow"))?
+            .max(y_len);
+        let total_u32 = u32::try_from(total_len)
+            .map_err(|_| HdalError::InvalidBitstream("NV12 frame exceeds u32"))?;
+
+        // `/dev/nvtmpp` `mmap()` requires a 4 KiB page-aligned physical offset (`04` §4 `[V]`).
+        // Pulled `HD_VIDEO_FRAME.phy_addr[0]` can sit at a sub-page offset (e.g. `0x800` inside
+        // `POOL_BLK_YUV420_640X360` or after a `nvtmpp` frame header), so align the map base
+        // down to the page boundary; `MmapRingBuf::slice` indexes relative to `map_base_pa`.
+        let map_base_pa = y_pa & !0xfff;
+        let page_off = (y_pa - map_base_pa) as usize;
+        let map_len = page_off
+            .checked_add(total_len)
+            .ok_or(HdalError::InvalidBitstream(
+                "NV12 page-aligned length overflow",
+            ))?;
+        let map_len_u32 = u32::try_from(map_len)
+            .map_err(|_| HdalError::InvalidBitstream("NV12 mapped length exceeds u32"))?;
+
+        let mapped = MmapRingBuf::map(
+            Arc::clone(&self.backend),
+            HdVideoencBufInfo {
+                phy_addr: map_base_pa,
+                buf_size: map_len_u32,
+            },
+        )?;
+        let flush_pa = y_pa & !63;
+        let flush_start_off = flush_pa - map_base_pa;
+        let flush_end_off = ((y_pa - map_base_pa)
+            .saturating_add(total_u32)
+            .saturating_add(63)
+            & !63)
+            .min(map_len_u32);
+        let flush_len = flush_end_off.saturating_sub(flush_start_off);
+        if flush_len > 0 {
+            let _ = mapped.flush_cache_range(flush_pa, flush_len);
+        }
+
+        Ok(MappedNv12Frame {
+            mapped,
+            y_pa,
+            uv_pa,
+            width: w,
+            height: h,
+            y_stride,
+            uv_stride,
+            y_len,
+            uv_len,
+            _guard: self,
+        })
+    }
+
+    /// Explicitly releases the video frame back to `videoproc`.
+    pub fn release(mut self) -> Result<()> {
+        self.released = true;
+        check(
+            "hd_videoproc_release_out_buf",
+            self.backend
+                .videoproc_release_out_buf(self.path_id, &self.frame),
+        )
+    }
+}
+
+impl<B: HdalBackend> Drop for VideoFrameGuard<'_, B> {
+    fn drop(&mut self) {
+        if !self.released {
+            self.released = true;
+            let _ = self
+                .backend
+                .videoproc_release_out_buf(self.path_id, &self.frame);
+        }
+    }
+}
+
+/// Temporarily `mmap`'d NV12 frame borrowed from [`VideoFrameGuard`].
+pub struct MappedNv12Frame<'a, B: HdalBackend> {
+    mapped: MmapRingBuf<B>,
+    y_pa: u32,
+    uv_pa: u32,
+    width: u32,
+    height: u32,
+    y_stride: u32,
+    uv_stride: u32,
+    y_len: usize,
+    uv_len: usize,
+    _guard: &'a VideoFrameGuard<'a, B>,
+}
+
+impl<B: HdalBackend> MappedNv12Frame<'_, B> {
+    #[inline]
+    pub fn width(&self) -> u32 {
+        self.width
+    }
+    #[inline]
+    pub fn height(&self) -> u32 {
+        self.height
+    }
+    #[inline]
+    pub fn y_stride(&self) -> u32 {
+        self.y_stride
+    }
+    #[inline]
+    pub fn uv_stride(&self) -> u32 {
+        self.uv_stride
+    }
+    pub fn y_plane(&self) -> Result<&[u8]> {
+        let data = self.mapped.slice(self.y_pa, self.y_len as u32)?;
+        let (first, second) = data.as_slices();
+        if !second.is_empty() {
+            return Err(HdalError::InvalidBitstream("unexpected NV12 wrap"));
+        }
+        Ok(first)
+    }
+    pub fn uv_plane(&self) -> Result<&[u8]> {
+        let data = self.mapped.slice(self.uv_pa, self.uv_len as u32)?;
+        let (first, second) = data.as_slices();
+        if !second.is_empty() {
+            return Err(HdalError::InvalidBitstream("unexpected NV12 UV wrap"));
+        }
+        Ok(first)
     }
 }
 

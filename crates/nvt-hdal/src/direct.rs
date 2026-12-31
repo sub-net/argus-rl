@@ -49,55 +49,58 @@ use nvt_hdal_sys::{
     HD_VIDEOENC_PARAM_PATH_CONFIG, HD_VIDEOPROC_MAX_HW_MASKS, HD_VIDEOPROC_PARAM_CTRL,
     HD_VIDEOPROC_PARAM_DEV_CONFIG, HD_VIDEOPROC_PARAM_FUNC_CONFIG, HD_VIDEOPROC_PARAM_IN,
     HD_VIDEOPROC_PARAM_IN_FRC, HD_VIDEOPROC_PARAM_IN_MASK_ATTR, HD_VIDEOPROC_PARAM_OUT,
-    HD_VIDEOPROC_PARAM_OUT_FRC, HdAudioBs, HdAudioFrame, HdAudiocapBufInfo, HdAudiocapDevConfig,
-    HdAudiocapDrvConfig, HdAudiocapIn, HdAudiocapOut, HdAudiocapOutAec, HdAudiocapOutAnr,
-    HdAudiocapVolume, HdAudioencBufInfo, HdAudioencIn, HdAudioencOut, HdAudioencPathConfig,
-    HdAudioencPathConfig2, HdCommonMemInitConfig, HdCommonMemVbBlk, HdDim, HdH26xEncRcCbr,
-    HdH26xEncRcFixQp, HdH26xEncRcVbr, HdH26xEncRequestIframe, HdH26xEncTrigSnapshot, HdOsgMaskAttr,
-    HdPathId, HdResult, HdVideoFrc, HdVideocapCrop, HdVideocapCtrl, HdVideocapDrvConfig,
-    HdVideocapFuncConfig, HdVideocapIn, HdVideocapOut, HdVideoencBs, HdVideoencBufInfo,
-    HdVideoencFuncConfig, HdVideoencIn, HdVideoencOutH26x, HdVideoencOutJpeg, HdVideoencPack,
-    HdVideoencPathConfig, HdVideoprocCtrl, HdVideoprocDevConfig, HdVideoprocFuncConfigCtrl,
-    HdVideoprocFuncConfigPath, HdVideoprocIn, HdVideoprocOut, ISF_CMD_UNIT_INIT,
-    ISF_CMD_UNIT_UNINIT, ISF_DATA_AUDENC_SIGN, ISF_DATA_SIGN, ISF_DATA_VDOENC_SIGN,
-    ISF_FLOW_IOC_CMD, ISF_FLOW_IOC_EXIT, ISF_FLOW_IOC_GET_MAXPATH, ISF_FLOW_IOC_GET_PARAM,
-    ISF_FLOW_IOC_INIT, ISF_FLOW_IOC_PULL_DATA, ISF_FLOW_IOC_RELEASE_DATA, ISF_FLOW_IOC_SET_BIND,
-    ISF_FLOW_IOC_SET_PARAM, ISF_FLOW_IOC_SET_STATE, ISF_PARAM_AUD_FPS, ISF_PARAM_AUD_FRAME,
-    ISF_PARAM_AUD_MAX_FRAME, ISF_PARAM_DDR_ID, ISF_PARAM_MULTI_BATCH, ISF_PARAM_VDO_FPS,
-    ISF_PARAM_VDO_INFO, ISF_PARAM_VDO_MAX, ISF_PARAM_VDO_WIN, ISF_PORT_CTRL, ISF_PORT_IN_BASE,
-    ISF_PORT_UNBIND, ISF_STATE_CMD_CLOSE, ISF_STATE_CMD_OPEN, ISF_STATE_CMD_START,
-    ISF_STATE_CMD_STOP, ISF_UNIT_AUDIOCAP_BASE, ISF_UNIT_AUDIOENC, ISF_UNIT_VIDEOCAP_BASE,
-    ISF_UNIT_VIDEOENC, ISF_UNIT_VIDEOPROC_BASE, IsfAudFps, IsfAudFrame, IsfAudMaxFrame,
-    IsfDataBlob, IsfFlowBindStateIoctl, IsfFlowCmdIoctl, IsfFlowInitIoctl, IsfFlowMaxPathIoctl,
-    IsfFlowParamIoctl32, IsfParamPair, IsfVdoFps, IsfVdoInfo, IsfVdoMax, IsfVdoWin,
-    KflowAudioencMaxMem, KflowVideocapDrvConfig, KflowVideoencLtr, KflowVideoencPathConfig,
-    KflowVideoencRcCbr, KflowVideoencRcFixQp, KflowVideoencRcVbr, KflowVideoencTrigSnapshot,
-    NVTMPP_CACHE_SYNC_BIDIR, NVTMPP_IOC_VB_BLK2PA, NVTMPP_IOC_VB_CONF, NVTMPP_IOC_VB_EXIT,
-    NVTMPP_IOC_VB_GET_BLOCK, NVTMPP_IOC_VB_INIT, NVTMPP_IOC_VB_REL_BLOCK, NvtmppBlk2PaIoctl,
-    NvtmppGetBlockIoctl, NvtmppRelBlockIoctl, NvtmppWireInitConfig, NvtmppWireInitConfig64,
-    NvtmppWirePool, NvtmppWirePool64, VDOCAP_PARAM_CROP_ALIGN, VDOCAP_PARAM_CTRL_FUNC,
-    VDOCAP_PARAM_DRV_CONFIG, VDOCAP_PARAM_FLOW_MODE, VDOCAP_PARAM_IN_CONFIG, VDOCAP_PARAM_ONEBUF,
-    VDOCAP_PARAM_OUT_DEPTH, VDOCAP_PARAM_SHDR_MAP, VDOCAP_PARAM_SHDR_ROLE, VDOCAP_PARAM_SYSCAPS,
-    VDOCAP_PARAM_SYSINFO, VDOENC_PARAM_ALLOC_SNAPSHOT_BUF, VDOENC_PARAM_BUFINFO_BUF_SIZE,
-    VDOENC_PARAM_BUFINFO_PHY_ADDR, VDOENC_PARAM_CBR, VDOENC_PARAM_CODEC, VDOENC_PARAM_COLMV_EN,
-    VDOENC_PARAM_ENC_BUF_MS, VDOENC_PARAM_ENTROPY, VDOENC_PARAM_FIXQP, VDOENC_PARAM_FUNC,
-    VDOENC_PARAM_GOP_NUM, VDOENC_PARAM_GOP_ONSTART, VDOENC_PARAM_GOP_TYPE, VDOENC_PARAM_GRAY_EN,
-    VDOENC_PARAM_ISP_ID, VDOENC_PARAM_JPG_BITRATE, VDOENC_PARAM_JPG_FRAMERATE,
-    VDOENC_PARAM_JPG_QUALITY, VDOENC_PARAM_JPG_RESTART_INTERVAL, VDOENC_PARAM_JPG_VBR_MODE,
-    VDOENC_PARAM_LEVEL_IDC, VDOENC_PARAM_LTR, VDOENC_PARAM_MAX_MEM, VDOENC_PARAM_MIN_I_RATIO,
-    VDOENC_PARAM_MIN_P_RATIO, VDOENC_PARAM_MULTI_TEMP_LAYER, VDOENC_PARAM_PROFILE,
-    VDOENC_PARAM_REC_FORMAT, VDOENC_PARAM_RESET_IFRAME, VDOENC_PARAM_SVC_LAYER,
-    VDOENC_PARAM_TIMER_TRIG_COMP, VDOENC_PARAM_TRIG_SNAPSHOT, VDOENC_PARAM_VBR,
-    VDOENC_REC_FORMAT_LIVEVIEW, VDOPRC_PARAM_CTRL_FUNC, VDOPRC_PARAM_CTRL_MAX_FUNC,
-    VDOPRC_PARAM_IN_FUNC, VDOPRC_PARAM_INIT_CAPS, VDOPRC_PARAM_ISP_ID, VDOPRC_PARAM_OUT_FUNC,
-    VDOPRC_PARAM_OUT_ORDER, VDOPRC_PARAM_PIPE, VDOPRC_PARAM_REF_3DNR, VDS_CFG_MAX_DEFAULT,
-    VDS_PHASE_IME_MASK, VDS_USER_CMD_CFG_MAX, VDS_USER_CMD_CLOSE, VDS_USER_CMD_OPEN,
-    VDS_USER_CMD_RESET, VDS_USER_CMD_SET_MASK_ATTR, VDS_USER_CMD_START, VDS_USER_CMD_STOP,
-    VDS_USER_MAGIC, VdsUserIoctl, audioenc_hdata_to_blk, hd_videoenc_min_snapshot_buf_size,
+    HD_VIDEOPROC_PARAM_OUT_EX, HD_VIDEOPROC_PARAM_OUT_FRC, HdAudioBs, HdAudioFrame,
+    HdAudiocapBufInfo, HdAudiocapDevConfig, HdAudiocapDrvConfig, HdAudiocapIn, HdAudiocapOut,
+    HdAudiocapOutAec, HdAudiocapOutAnr, HdAudiocapVolume, HdAudioencBufInfo, HdAudioencIn,
+    HdAudioencOut, HdAudioencPathConfig, HdAudioencPathConfig2, HdCommonMemInitConfig,
+    HdCommonMemVbBlk, HdDim, HdH26xEncRcCbr, HdH26xEncRcFixQp, HdH26xEncRcVbr,
+    HdH26xEncRequestIframe, HdH26xEncTrigSnapshot, HdOsgMaskAttr, HdPathId, HdResult, HdVideoFrc,
+    HdVideocapCrop, HdVideocapCtrl, HdVideocapDrvConfig, HdVideocapFuncConfig, HdVideocapIn,
+    HdVideocapOut, HdVideoencBs, HdVideoencBufInfo, HdVideoencFuncConfig, HdVideoencIn,
+    HdVideoencOutH26x, HdVideoencOutJpeg, HdVideoencPack, HdVideoencPathConfig, HdVideoprocCtrl,
+    HdVideoprocDevConfig, HdVideoprocFuncConfigCtrl, HdVideoprocFuncConfigPath, HdVideoprocIn,
+    HdVideoprocOut, ISF_CMD_UNIT_INIT, ISF_CMD_UNIT_UNINIT, ISF_DATA_AUDENC_SIGN, ISF_DATA_SIGN,
+    ISF_DATA_VDOENC_SIGN, ISF_FLOW_IOC_CMD, ISF_FLOW_IOC_EXIT, ISF_FLOW_IOC_GET_MAXPATH,
+    ISF_FLOW_IOC_GET_PARAM, ISF_FLOW_IOC_INIT, ISF_FLOW_IOC_PULL_DATA, ISF_FLOW_IOC_RELEASE_DATA,
+    ISF_FLOW_IOC_SET_BIND, ISF_FLOW_IOC_SET_PARAM, ISF_FLOW_IOC_SET_STATE, ISF_PARAM_AUD_FPS,
+    ISF_PARAM_AUD_FRAME, ISF_PARAM_AUD_MAX_FRAME, ISF_PARAM_DDR_ID, ISF_PARAM_MULTI_BATCH,
+    ISF_PARAM_VDO_FPS, ISF_PARAM_VDO_INFO, ISF_PARAM_VDO_MAX, ISF_PARAM_VDO_SRC, ISF_PARAM_VDO_WIN,
+    ISF_PORT_CTRL, ISF_PORT_IN_BASE, ISF_PORT_UNBIND, ISF_STATE_CMD_CLOSE, ISF_STATE_CMD_OPEN,
+    ISF_STATE_CMD_START, ISF_STATE_CMD_STOP, ISF_UNIT_AUDIOCAP_BASE, ISF_UNIT_AUDIOENC,
+    ISF_UNIT_VIDEOCAP_BASE, ISF_UNIT_VIDEOENC, ISF_UNIT_VIDEOPROC_BASE, IsfAudFps, IsfAudFrame,
+    IsfAudMaxFrame, IsfDataBlob, IsfFlowBindStateIoctl, IsfFlowCmdIoctl, IsfFlowInitIoctl,
+    IsfFlowMaxPathIoctl, IsfFlowParamIoctl32, IsfParamPair, IsfVdoFps, IsfVdoInfo, IsfVdoMax,
+    IsfVdoWin, KflowAudioencMaxMem, KflowVideocapDrvConfig, KflowVideoencLtr,
+    KflowVideoencPathConfig, KflowVideoencRcCbr, KflowVideoencRcFixQp, KflowVideoencRcVbr,
+    KflowVideoencTrigSnapshot, NVTMPP_CACHE_SYNC_BIDIR, NVTMPP_IOC_VB_BLK2PA, NVTMPP_IOC_VB_CONF,
+    NVTMPP_IOC_VB_EXIT, NVTMPP_IOC_VB_GET_BLOCK, NVTMPP_IOC_VB_INIT, NVTMPP_IOC_VB_REL_BLOCK,
+    NvtmppBlk2PaIoctl, NvtmppGetBlockIoctl, NvtmppRelBlockIoctl, NvtmppWireInitConfig,
+    NvtmppWireInitConfig64, NvtmppWirePool, NvtmppWirePool64, VDOCAP_PARAM_CROP_ALIGN,
+    VDOCAP_PARAM_CTRL_FUNC, VDOCAP_PARAM_DRV_CONFIG, VDOCAP_PARAM_FLOW_MODE,
+    VDOCAP_PARAM_IN_CONFIG, VDOCAP_PARAM_ONEBUF, VDOCAP_PARAM_OUT_DEPTH, VDOCAP_PARAM_SHDR_MAP,
+    VDOCAP_PARAM_SHDR_ROLE, VDOCAP_PARAM_SYSCAPS, VDOCAP_PARAM_SYSINFO,
+    VDOENC_PARAM_ALLOC_SNAPSHOT_BUF, VDOENC_PARAM_BUFINFO_BUF_SIZE, VDOENC_PARAM_BUFINFO_PHY_ADDR,
+    VDOENC_PARAM_CBR, VDOENC_PARAM_CODEC, VDOENC_PARAM_COLMV_EN, VDOENC_PARAM_ENC_BUF_MS,
+    VDOENC_PARAM_ENTROPY, VDOENC_PARAM_FIXQP, VDOENC_PARAM_FUNC, VDOENC_PARAM_GOP_NUM,
+    VDOENC_PARAM_GOP_ONSTART, VDOENC_PARAM_GOP_TYPE, VDOENC_PARAM_GRAY_EN, VDOENC_PARAM_ISP_ID,
+    VDOENC_PARAM_JPG_BITRATE, VDOENC_PARAM_JPG_FRAMERATE, VDOENC_PARAM_JPG_QUALITY,
+    VDOENC_PARAM_JPG_RESTART_INTERVAL, VDOENC_PARAM_JPG_VBR_MODE, VDOENC_PARAM_LEVEL_IDC,
+    VDOENC_PARAM_LTR, VDOENC_PARAM_MAX_MEM, VDOENC_PARAM_MIN_I_RATIO, VDOENC_PARAM_MIN_P_RATIO,
+    VDOENC_PARAM_MULTI_TEMP_LAYER, VDOENC_PARAM_PROFILE, VDOENC_PARAM_REC_FORMAT,
+    VDOENC_PARAM_RESET_IFRAME, VDOENC_PARAM_SVC_LAYER, VDOENC_PARAM_TIMER_TRIG_COMP,
+    VDOENC_PARAM_TRIG_SNAPSHOT, VDOENC_PARAM_VBR, VDOENC_REC_FORMAT_LIVEVIEW,
+    VDOPRC_PARAM_CTRL_FUNC, VDOPRC_PARAM_CTRL_MAX_FUNC, VDOPRC_PARAM_IN_FUNC,
+    VDOPRC_PARAM_INIT_CAPS, VDOPRC_PARAM_ISP_ID, VDOPRC_PARAM_OUT_FUNC, VDOPRC_PARAM_OUT_ORDER,
+    VDOPRC_PARAM_PIPE, VDOPRC_PARAM_REF_3DNR, VDS_CFG_MAX_DEFAULT, VDS_PHASE_IME_MASK,
+    VDS_USER_CMD_CFG_MAX, VDS_USER_CMD_CLOSE, VDS_USER_CMD_OPEN, VDS_USER_CMD_RESET,
+    VDS_USER_CMD_SET_MASK_ATTR, VDS_USER_CMD_START, VDS_USER_CMD_STOP, VDS_USER_MAGIC,
+    VdsUserIoctl, audioenc_hdata_to_blk, hd_videoenc_min_snapshot_buf_size,
     hd_videoproc_mask_vid_rgn, hdal_path_to_wire_ctrl, hdal_path_to_wire_in, hdal_path_to_wire_out,
-    is_hd_videoproc_mask_port, is_hdal_ctrl_path, isf_wire_path, videoenc_codec_hdal2unit,
-    videoenc_codec_unit2hdal, videoenc_entropy_hdal2unit, videoenc_frametype_unit2hdal,
-    videoenc_profile_hdal2unit, videoenc_svc_hdal2unit, videoproc_func_hdal2unit,
+    is_hd_videoproc_mask_port, is_hdal_ctrl_path, isf_wire_path,
+    md::{HD_VIDEO_FRAME_SIGN, HdVideoFrame, HdVideoprocOutEx},
+    videoenc_codec_hdal2unit, videoenc_codec_unit2hdal, videoenc_entropy_hdal2unit,
+    videoenc_frametype_unit2hdal, videoenc_profile_hdal2unit, videoenc_svc_hdal2unit,
+    videoproc_func_hdal2unit,
 };
 
 #[cfg(any(target_pointer_width = "32", target_pointer_width = "64"))]
@@ -854,6 +857,32 @@ pub fn isf_data_to_audioenc_bs(blob: &IsfDataBlob) -> std::result::Result<HdAudi
         ddr_id: 0,
         phy_addr: blob.audio_phy_addr(),
         blk: audioenc_hdata_to_blk(blob.blk),
+    })
+}
+
+/// Converts a pulled 176-byte kernel `IsfDataBlob` (`10` §5 `[V]`) into an HDAL `HdVideoFrame`
+/// (`sign == "VFRM"`, `pxlfmt`, `dim`, `count`, `timestamp`, `pw/ph/loff/phy_addr`, `blk`).
+pub fn isf_data_to_video_frame(blob: &IsfDataBlob) -> std::result::Result<HdVideoFrame, HdResult> {
+    // SAFETY: `IsfDataBlob` is 176 bytes of 44 contiguous `u32` fields with no padding.
+    let w: &[u32; 44] = unsafe { &*(blob as *const IsfDataBlob).cast::<[u32; 44]>() };
+    if w[6] != HD_VIDEO_FRAME_SIGN {
+        return Err(HD_ERR_FAIL);
+    }
+    Ok(HdVideoFrame {
+        sign: w[6],
+        p_next: w[7],
+        ddr_id: 0,
+        pxlfmt: w[9],
+        dim: HdDim { w: w[10], h: w[11] },
+        count: u64::from(w[12]) | (u64::from(w[13]) << 32),
+        timestamp: u64::from(w[14]) | (u64::from(w[15]) << 32),
+        pw: [w[16], w[17], w[18], w[19]],
+        ph: [w[20], w[21], w[22], w[23]],
+        loff: [w[24], w[25], w[26], w[27]],
+        phy_addr: [w[32], w[33], w[34], w[35]],
+        reserved: [w[36], w[37], w[38], w[39], w[40], w[41], w[42], w[43]],
+        blk: w[2],
+        pad: 0,
     })
 }
 
@@ -1770,6 +1799,40 @@ impl<T: KernelIoctlTransport> HdalBackend for DirectIoctlBackend<T> {
                 let mut fps = IsfVdoFps { frc: cfg.frc };
                 self.set_param_struct(wire_out, ISF_PARAM_VDO_FPS, &mut fps)
             }
+            HD_VIDEOPROC_PARAM_OUT_EX => {
+                let Some(wire_out) = hdal_path_to_wire_out(path_id) else {
+                    return HD_ERR_EINVAL;
+                };
+                let cfg = unsafe { &*val.cast::<HdVideoprocOutEx>() };
+                let src_idx = (cfg.src_path & 0xff).saturating_sub(1);
+                let mut src = [src_idx, 0u32];
+                let rc = self.set_param_struct(wire_out, ISF_PARAM_VDO_SRC, &mut src);
+                if rc != HD_OK {
+                    return rc;
+                }
+                let mut max = IsfVdoMax {
+                    max_frame: cfg.depth.min(15),
+                    max_pxlfmt: 0,
+                    max_w: 0,
+                    max_h: 0,
+                };
+                let rc = self.set_param_struct(wire_out, ISF_PARAM_VDO_MAX, &mut max);
+                if rc != HD_OK {
+                    return rc;
+                }
+                let mut info = IsfVdoInfo {
+                    dir: cfg.dir,
+                    pxlfmt: cfg.pxlfmt,
+                    w: cfg.dim.w,
+                    h: cfg.dim.h,
+                };
+                let rc = self.set_param_struct(wire_out, ISF_PARAM_VDO_INFO, &mut info);
+                if rc != HD_OK {
+                    return rc;
+                }
+                let mut fps = IsfVdoFps { frc: cfg.frc };
+                self.set_param_struct(wire_out, ISF_PARAM_VDO_FPS, &mut fps)
+            }
             HD_VIDEOPROC_PARAM_IN_MASK_ATTR => {
                 let Some((vid, rgn)) = hd_videoproc_mask_vid_rgn(path_id) else {
                     return HD_ERR_EINVAL;
@@ -1843,6 +1906,52 @@ impl<T: KernelIoctlTransport> HdalBackend for DirectIoctlBackend<T> {
             return HD_ERR_EINVAL;
         };
         self.set_state(wire_out, ISF_STATE_CMD_STOP)
+    }
+
+    fn videoproc_pull_out_buf(
+        &self,
+        path_id: HdPathId,
+        frame: &mut HdVideoFrame,
+        wait_ms: i32,
+    ) -> HdResult {
+        let Some(wire_out) = hdal_path_to_wire_out(path_id) else {
+            return HD_ERR_EINVAL;
+        };
+        let mut blob = IsfDataBlob::zeroed();
+        let rc = self.transport.flow_data_ioctl(
+            ISF_FLOW_IOC_PULL_DATA,
+            wire_out,
+            &mut blob,
+            wait_ms as u32,
+        );
+        if rc != HD_OK {
+            return rc;
+        }
+        match isf_data_to_video_frame(&blob) {
+            Ok(converted) => {
+                *frame = converted;
+                HD_OK
+            }
+            Err(e) => {
+                let mut rel = IsfDataBlob::for_videoproc_release(blob.blk);
+                let _ = self.transport.flow_data_ioctl(
+                    ISF_FLOW_IOC_RELEASE_DATA,
+                    wire_out,
+                    &mut rel,
+                    0,
+                );
+                e
+            }
+        }
+    }
+
+    fn videoproc_release_out_buf(&self, path_id: HdPathId, frame: &HdVideoFrame) -> HdResult {
+        let Some(wire_out) = hdal_path_to_wire_out(path_id) else {
+            return HD_ERR_EINVAL;
+        };
+        let mut blob = IsfDataBlob::for_videoproc_release(frame.blk);
+        self.transport
+            .flow_data_ioctl(ISF_FLOW_IOC_RELEASE_DATA, wire_out, &mut blob, 0)
     }
 
     // -----------------------------------------------------------------------
@@ -3618,7 +3727,8 @@ impl KernelIoctlTransport for MockKernelTransport {
                 let valid_sign = data.sign == ISF_DATA_SIGN
                     && (data.data_sign == ISF_DATA_VDOENC_SIGN
                         || data.data_sign == ISF_DATA_AUDENC_SIGN
-                        || data.data_sign == HD_AUDIO_BS_SIGN);
+                        || data.data_sign == HD_AUDIO_BS_SIGN
+                        || data.data_sign == HD_VIDEO_FRAME_SIGN);
                 if !valid_sign {
                     HD_ERR_EINVAL
                 } else if st.held_blks.remove(&data.blk).is_some() {

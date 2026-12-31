@@ -25,6 +25,21 @@ pub const ENV_DIRECT_IOCTL: &str = "CAM_DIRECT_IOCTL";
 /// Environment variable providing an optional SNTP server (`host` or `host:port`, disabled when unset).
 pub const ENV_NTP_SERVER: &str = "CAM_NTP_SERVER";
 
+/// Environment variable providing an optional local `.nvtm` NPU model path.
+pub const ENV_NPU_MODEL: &str = "CAM_NPU_MODEL";
+
+/// Environment variable providing an optional HTTP URL to download a `.nvtm` NPU model on startup.
+pub const ENV_NPU_MODEL_URL: &str = "CAM_NPU_MODEL_URL";
+
+/// Environment variable overriding NPU inference rate (`0.1..=10.0`, default `2.0`).
+pub const ENV_NPU_FPS: &str = "CAM_NPU_FPS";
+
+/// Environment variable toggling ONVIF Profile S (`0`/`false`/`no` disables ONVIF).
+pub const ENV_ONVIF: &str = "CAM_ONVIF";
+
+/// Default NPU inference rate stored in tenths of FPS (`20` = `2.0 fps`).
+pub const DEFAULT_NPU_FPS_TENTHS: u16 = 20;
+
 /// Default directory containing Novatek ISP `.cfg` profiles.
 pub const DEFAULT_ISP_CFG_DIR: &str = "/usr";
 
@@ -81,6 +96,14 @@ pub struct CliArgs {
     pub direct_ioctl: bool,
     /// Optional SNTP server (`--ntp-server` or `CAM_NTP_SERVER`; disabled when `None`).
     pub ntp_server: Option<String>,
+    /// Optional local `.nvtm` v1 NPU model path (`--npu-model` or `CAM_NPU_MODEL`).
+    pub npu_model: Option<PathBuf>,
+    /// Optional HTTP `.nvtm` v1 NPU model URL (`--npu-model-url` or `CAM_NPU_MODEL_URL`).
+    pub npu_model_url: Option<String>,
+    /// NPU inference rate cap in tenths of FPS (`1..=100` = `0.1..=10.0 fps`, default `20` = `2.0 fps`).
+    pub npu_fps_tenths: u16,
+    /// Enable ONVIF Profile S SOAP endpoints on HTTP `:8080` (default: `true`; disable via `--no-onvif` / `CAM_ONVIF=0`).
+    pub onvif_enabled: bool,
     /// Directory containing ISP `.cfg` profiles (default `/usr`).
     pub isp_cfg_dir: PathBuf,
     /// Initial IR day/night mode (default `auto`).
@@ -103,6 +126,13 @@ pub struct CliArgs {
     pub dry_run_mock: bool,
 }
 
+impl CliArgs {
+    /// Configured NPU inference rate limit in frames per second (`0.1..=10.0`).
+    pub fn npu_fps(&self) -> f32 {
+        f32::from(self.npu_fps_tenths) / 10.0
+    }
+}
+
 impl Default for CliArgs {
     fn default() -> Self {
         Self {
@@ -117,6 +147,10 @@ impl Default for CliArgs {
             hdal_lib: None,
             direct_ioctl: true,
             ntp_server: None,
+            npu_model: None,
+            npu_model_url: None,
+            npu_fps_tenths: DEFAULT_NPU_FPS_TENTHS,
+            onvif_enabled: true,
             isp_cfg_dir: PathBuf::from(DEFAULT_ISP_CFG_DIR),
             ir_mode: IrModeArg::Auto,
             ir_led_percent: DEFAULT_IR_LED_PERCENT,
@@ -155,6 +189,10 @@ Options:
   --direct-ioctl           Use pure-Rust /dev/isf_flow0 + /dev/nvtmpp ioctls (default)
   --libhdal                Roll back to vendor libhdal.so backend (or env CAM_DIRECT_IOCTL=0)
   --ntp-server <HOST[:P]>  Optional SNTP server for periodic clock sync (or env CAM_NTP_SERVER)
+  --npu-model <PATH>       Optional local .nvtm v1 NPU model loaded on startup (or env CAM_NPU_MODEL)
+  --npu-model-url <URL>    Optional http:// URL to download .nvtm model on startup (or env CAM_NPU_MODEL_URL)
+  --npu-fps <0.1..10.0>    NPU inference rate cap in FPS (or env CAM_NPU_FPS; default: 2.0)
+  --no-onvif               Disable ONVIF Profile S SOAP endpoints on HTTP (or env CAM_ONVIF=0)
   --isp-cfg-dir <DIR>      Directory containing ISP .cfg files (default: /usr)
   --ir-mode <MODE>         IR mode: auto|day|night (default: auto)
   --ir-led-percent <0..100> IR LED brightness percent (default: 100)
@@ -179,7 +217,21 @@ where
     let env_pass = std::env::var(ENV_AUTH_PASS).ok();
     let env_direct = std::env::var(ENV_DIRECT_IOCTL).ok();
     let env_ntp = std::env::var(ENV_NTP_SERVER).ok();
-    parse_args_with_env_all(iter, env_user, env_pass, env_direct, env_ntp)
+    let env_npu_model = std::env::var(ENV_NPU_MODEL).ok();
+    let env_npu_url = std::env::var(ENV_NPU_MODEL_URL).ok();
+    let env_npu_fps = std::env::var(ENV_NPU_FPS).ok();
+    let env_onvif = std::env::var(ENV_ONVIF).ok();
+    parse_args_with_env_v6(
+        iter,
+        env_user,
+        env_pass,
+        env_direct,
+        env_ntp,
+        env_npu_model,
+        env_npu_url,
+        env_npu_fps,
+        env_onvif,
+    )
 }
 
 /// Parse CLI arguments with explicit optional `ARGUS_RL_USER` and `ARGUS_RL_PASS` values (test-friendly).
@@ -197,12 +249,42 @@ where
 }
 
 /// Parse CLI arguments with explicit optional environment variables.
+#[cfg(test)]
 pub fn parse_args_with_env_all<I, T>(
     iter: I,
     env_user: Option<String>,
     env_pass: Option<String>,
     env_direct_ioctl: Option<String>,
     env_ntp_server: Option<String>,
+) -> Result<ParseOutcome, String>
+where
+    I: IntoIterator<Item = T>,
+    T: Into<OsString>,
+{
+    parse_args_with_env_v6(
+        iter,
+        env_user,
+        env_pass,
+        env_direct_ioctl,
+        env_ntp_server,
+        None,
+        None,
+        None,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn parse_args_with_env_v6<I, T>(
+    iter: I,
+    env_user: Option<String>,
+    env_pass: Option<String>,
+    env_direct_ioctl: Option<String>,
+    env_ntp_server: Option<String>,
+    env_npu_model: Option<String>,
+    env_npu_model_url: Option<String>,
+    env_npu_fps: Option<String>,
+    env_onvif: Option<String>,
 ) -> Result<ParseOutcome, String>
 where
     I: IntoIterator<Item = T>,
@@ -225,21 +307,37 @@ where
     if let Some(d) = env_direct_ioctl {
         let trimmed = d.trim();
         if !trimmed.is_empty() {
-            args.direct_ioctl = match trimmed.to_ascii_lowercase().as_str() {
-                "1" | "true" | "yes" => true,
-                "0" | "false" | "no" => false,
-                _ => {
-                    return Err(format!(
-                        "invalid {ENV_DIRECT_IOCTL} value {trimmed:?} (expected 0|1)"
-                    ));
-                }
-            };
+            args.direct_ioctl = parse_env_bool(ENV_DIRECT_IOCTL, trimmed)?;
         }
     }
     if let Some(ntp) = env_ntp_server {
         let trimmed = ntp.trim();
         if !trimmed.is_empty() {
             args.ntp_server = Some(trimmed.to_owned());
+        }
+    }
+    if let Some(m) = env_npu_model {
+        let trimmed = m.trim();
+        if !trimmed.is_empty() {
+            args.npu_model = Some(PathBuf::from(trimmed));
+        }
+    }
+    if let Some(u) = env_npu_model_url {
+        let trimmed = u.trim();
+        if !trimmed.is_empty() {
+            args.npu_model_url = Some(trimmed.to_owned());
+        }
+    }
+    if let Some(fps) = env_npu_fps {
+        let trimmed = fps.trim();
+        if !trimmed.is_empty() {
+            args.npu_fps_tenths = parse_npu_fps_tenths(trimmed)?;
+        }
+    }
+    if let Some(onv) = env_onvif {
+        let trimmed = onv.trim();
+        if !trimmed.is_empty() {
+            args.onvif_enabled = parse_env_bool(ENV_ONVIF, trimmed)?;
         }
     }
 
@@ -260,6 +358,10 @@ where
         }
         if s == "--no-audio" {
             args.no_audio = true;
+            continue;
+        }
+        if s == "--no-onvif" {
+            args.onvif_enabled = false;
             continue;
         }
         if s == "--direct-ioctl" {
@@ -300,8 +402,8 @@ where
 
         match s {
             "--rtsp-bind" | "--http-bind" | "--auth-user" | "--auth-pass" | "--hdal-lib"
-            | "--ntp-server" | "--isp-cfg-dir" | "--ir-mode" | "--ir-led-percent"
-            | "--ota-mtd9-device" => {
+            | "--ntp-server" | "--npu-model" | "--npu-model-url" | "--npu-fps"
+            | "--isp-cfg-dir" | "--ir-mode" | "--ir-led-percent" | "--ota-mtd9-device" => {
                 let val = it.next().ok_or_else(|| format!("missing value for {s}"))?;
                 apply_value_flag(&mut args, s, val)?;
             }
@@ -313,6 +415,9 @@ where
 
     if args.dry_run_mock && args.ota_mtd9_device.is_some() {
         return Err("--ota-mtd9-device cannot be combined with --dry-run-mock".to_owned());
+    }
+    if args.npu_model.is_some() && args.npu_model_url.is_some() {
+        return Err("--npu-model cannot be combined with --npu-model-url".to_owned());
     }
     if explicit_direct_ioctl && explicit_libhdal {
         return Err("--direct-ioctl cannot be combined with --libhdal".to_owned());
@@ -334,10 +439,30 @@ fn split_eq_arg(arg: &str) -> Option<(&str, &str)> {
     let (flag, val) = arg.split_once('=')?;
     match flag {
         "--rtsp-bind" | "--http-bind" | "--auth-user" | "--auth-pass" | "--hdal-lib"
-        | "--ntp-server" | "--isp-cfg-dir" | "--ir-mode" | "--ir-led-percent"
-        | "--ota-mtd9-device" => Some((flag, val)),
+        | "--ntp-server" | "--npu-model" | "--npu-model-url" | "--npu-fps" | "--isp-cfg-dir"
+        | "--ir-mode" | "--ir-led-percent" | "--ota-mtd9-device" => Some((flag, val)),
         _ => None,
     }
+}
+
+fn parse_env_bool(name: &str, trimmed: &str) -> Result<bool, String> {
+    match trimmed.to_ascii_lowercase().as_str() {
+        "1" | "true" | "yes" => Ok(true),
+        "0" | "false" | "no" => Ok(false),
+        _ => Err(format!("invalid {name} value {trimmed:?} (expected 0|1)")),
+    }
+}
+
+fn parse_npu_fps_tenths(raw: &str) -> Result<u16, String> {
+    let v: f32 = raw
+        .parse()
+        .map_err(|_| format!("invalid --npu-fps value {raw:?} (expected 0.1..=10.0)"))?;
+    if !v.is_finite() || !(0.1..=10.0).contains(&v) {
+        return Err(format!(
+            "--npu-fps value {raw:?} out of range (expected 0.1..=10.0)"
+        ));
+    }
+    Ok((v * 10.0).round().clamp(1.0, 100.0) as u16)
 }
 
 fn apply_value_flag(args: &mut CliArgs, flag: &str, val: OsString) -> Result<(), String> {
@@ -392,6 +517,28 @@ fn apply_value_flag(args: &mut CliArgs, flag: &str, val: OsString) -> Result<(),
             } else {
                 args.ntp_server = Some(trimmed.to_owned());
             }
+        }
+        "--npu-model" => {
+            if val.is_empty() {
+                return Err("--npu-model must not be empty".to_owned());
+            }
+            args.npu_model = Some(PathBuf::from(val));
+        }
+        "--npu-model-url" => {
+            let s = val
+                .to_str()
+                .ok_or_else(|| "--npu-model-url value must be UTF-8".to_owned())?;
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                return Err("--npu-model-url must not be empty".to_owned());
+            }
+            args.npu_model_url = Some(trimmed.to_owned());
+        }
+        "--npu-fps" => {
+            let s = val
+                .to_str()
+                .ok_or_else(|| "--npu-fps value must be UTF-8".to_owned())?;
+            args.npu_fps_tenths = parse_npu_fps_tenths(s.trim())?;
         }
         "--isp-cfg-dir" => {
             if val.is_empty() {
@@ -472,6 +619,9 @@ mod tests {
                 "--hdal-lib",
                 "/usr/lib/libhdal.so",
                 "--ntp-server=192.0.2.1",
+                "--npu-model=/mnt/tmp/yolov8n.nvtm",
+                "--npu-fps=2.5",
+                "--no-onvif",
                 "--isp-cfg-dir=/mnt/isp",
                 "--ir-mode=night",
                 "--ir-led-percent",
@@ -498,6 +648,10 @@ mod tests {
                 hdal_lib: Some(PathBuf::from("/usr/lib/libhdal.so")),
                 direct_ioctl: false,
                 ntp_server: Some("192.0.2.1".to_owned()),
+                npu_model: Some(PathBuf::from("/mnt/tmp/yolov8n.nvtm")),
+                npu_model_url: None,
+                npu_fps_tenths: 25,
+                onvif_enabled: false,
                 isp_cfg_dir: PathBuf::from("/mnt/isp"),
                 ir_mode: IrModeArg::Night,
                 ir_led_percent: 75,
@@ -582,6 +736,21 @@ mod tests {
         assert!(
             parse_args_with_env(
                 ["--direct-ioctl", "--hdal-lib", "/usr/lib/libhdal.so"],
+                None,
+                None
+            )
+            .is_err()
+        );
+        assert!(parse_args_with_env(["--npu-fps", "10.5"], None, None).is_err());
+        assert!(parse_args_with_env(["--npu-fps", "0"], None, None).is_err());
+        assert!(
+            parse_args_with_env(
+                [
+                    "--npu-model",
+                    "/tmp/a.nvtm",
+                    "--npu-model-url",
+                    "http://127.0.0.1/a.nvtm"
+                ],
                 None,
                 None
             )

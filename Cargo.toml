@@ -6,15 +6,16 @@ members = [
     "crates/nvt-board",
     "crates/nvt-pak",
     "crates/rtsp-server",
+    "crates/onvif-lite",
     "crates/hdal-smoke",
     "crates/argus-rl",
 ]
 
 [workspace.package]
-version = "0.5.1"
+version = "0.6.0"
 edition = "2024"
 authors = ["Sub-Net e.U. <office@sub-net.at>"]
-license = "MIT"
+license-file = "LICENSE"
 publish = false
 repository = "https://git.exil.es/Sub-Net-Public/argus-rl"
 

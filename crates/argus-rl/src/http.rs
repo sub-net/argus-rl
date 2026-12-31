@@ -23,6 +23,10 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use nvt_board::ImageSettings;
+use onvif_lite::{
+    MAX_SOAP_BODY_BYTES, ONVIF_DEVICE_PATH, ONVIF_MEDIA_PATH, ONVIF_PTZ_PATH, OnvifRequest,
+    OnvifResponse,
+};
 use rtsp_server::BasicAuth;
 
 use crate::api_json::{
@@ -35,6 +39,7 @@ use crate::cli::IrModeArg;
 use crate::ir_json::{IrUpdate, format_ir_status_json, parse_ir_update};
 use crate::metrics::{DaemonMetrics, escape_json_str};
 use crate::net::{bind_tcp_with_ipv6_fallback, configure_client_socket, poll_readable};
+use crate::npu_runner::{MAX_NPU_MODEL_BYTES, NpuLoadError, NpuSnapshot};
 use crate::ota::{OtaError, OtaOutcome, stage_ota_pak, validate_ota_content_length};
 use crate::ptz_json::{
     LightStatusView, PtzCommand, PtzStatusView, ZoomCommand, ZoomStatusView,
@@ -59,6 +64,9 @@ const CLIENT_IO_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Socket read timeout while streaming a multi-MiB `.pak` OTA upload into NAND.
 const OTA_IO_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Socket read timeout while uploading a `.nvtm` NPU model (`<= 16 MiB`).
+const NPU_UPLOAD_IO_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Poll interval for the accept loop so graceful shutdown completes promptly.
 const ACCEPT_POLL_MS: i32 = 100;
@@ -87,12 +95,30 @@ impl IrStatusView {
     }
 }
 
-/// Error returned by optional hardware capability hooks (`/api/v1/{ptz,zoom,light}`).
+/// Error returned by optional hardware capability hooks (`/api/v1/{ptz,zoom,light,af}`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CapabilityError {
     NotSupported,
     InvalidInput(String),
     Hardware(String),
+}
+
+/// Live VA sharpness/focus telemetry returned by `GET /api/v1/focus/stats`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FocusStatsView {
+    pub weighted_score: u64,
+    pub total_score: u64,
+    pub peak_cell: u32,
+    pub af_state: &'static str,
+}
+
+/// Result of a contrast-AF sweep returned by `POST /api/v1/af/sweep`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AfSweepView {
+    pub outcome: &'static str,
+    pub best_pos: u16,
+    pub best_score: u64,
+    pub steps: u32,
 }
 
 /// Runtime callbacks wired into the HTTP server by the daemon.
@@ -152,6 +178,37 @@ pub trait HttpHooks: Send + Sync + 'static {
     /// Clear one privacy mask region (`Some(0..=7)`) or all regions (`None`) (`DELETE /api/v1/mask`).
     fn clear_mask(&self, _region: Option<u32>) -> Result<Vec<MaskRegionView>, String> {
         Err("privacy masks unavailable".to_owned())
+    }
+
+    /// Load a binary `.nvtm` v1 model into the opt-in NPU engine (`POST /api/v1/npu/model`).
+    fn load_npu_model(&self, _name: String, _bytes: &[u8]) -> Result<NpuSnapshot, NpuLoadError> {
+        Err(NpuLoadError::Hardware("NPU unavailable".to_owned()))
+    }
+
+    /// Unload the active NPU model and release `OUT_5` + CMA pool (`DELETE /api/v1/npu/model`).
+    fn unload_npu_model(&self) -> Result<(), String> {
+        Err("NPU unavailable".to_owned())
+    }
+
+    /// Read latest NPU state & detections (`GET /api/v1/npu/detections`).
+    fn get_npu_detections(&self) -> NpuSnapshot {
+        NpuSnapshot::default()
+    }
+
+    /// Read live ISP VA sharpness/focus telemetry (`GET /api/v1/focus/stats`).
+    fn get_focus_stats(&self) -> Result<FocusStatsView, String> {
+        Err("VA focus stats unavailable".to_owned())
+    }
+
+    /// Run a contrast-AF focus sweep (`POST /api/v1/af/sweep`, `501` if board has no lens motor).
+    fn trigger_af_sweep(&self) -> Result<AfSweepView, CapabilityError> {
+        Err(CapabilityError::NotSupported)
+    }
+
+    /// Dispatch an ONVIF Profile S SOAP request (`/onvif/{device,media,ptz}_service`).
+    /// Returns `Some((response, reboot_requested))` when ONVIF is enabled, or `None` if disabled.
+    fn handle_onvif(&self, _req: &OnvifRequest<'_>) -> Option<(OnvifResponse, bool)> {
+        None
     }
 
     /// Read current motion-detector configuration (`GET /api/v1/motion/config`).
@@ -467,6 +524,9 @@ struct ParsedHead {
     method: String,
     path: String,
     query: Option<String>,
+    host: Option<String>,
+    content_type: Option<String>,
+    soap_action: Option<String>,
     authorization: Option<String>,
     content_length: Option<u64>,
     expect_continue: bool,
@@ -615,6 +675,9 @@ fn read_http_head_with_deadline<R: Read>(
         None => (raw_target.to_owned(), None),
     };
 
+    let mut host: Option<String> = None;
+    let mut content_type: Option<String> = None;
+    let mut soap_action: Option<String> = None;
     let mut authorization: Option<String> = None;
     let mut content_length: Option<u64> = None;
     let mut expect_continue = false;
@@ -628,7 +691,13 @@ fn read_http_head_with_deadline<R: Read>(
         };
         let name = name.trim();
         let value = value.trim();
-        if name.eq_ignore_ascii_case("authorization") {
+        if name.eq_ignore_ascii_case("host") {
+            host = Some(value.to_owned());
+        } else if name.eq_ignore_ascii_case("content-type") {
+            content_type = Some(value.to_owned());
+        } else if name.eq_ignore_ascii_case("soapaction") {
+            soap_action = Some(value.to_owned());
+        } else if name.eq_ignore_ascii_case("authorization") {
             authorization = Some(value.to_owned());
         } else if name.eq_ignore_ascii_case("content-length") {
             let parsed: u64 = value
@@ -647,6 +716,9 @@ fn read_http_head_with_deadline<R: Read>(
         method,
         path,
         query,
+        host,
+        content_type,
+        soap_action,
         authorization,
         content_length,
         expect_continue,
@@ -655,8 +727,16 @@ fn read_http_head_with_deadline<R: Read>(
 }
 
 fn read_small_body(stream: &mut TcpStream, head: &ParsedHead) -> Result<Vec<u8>, ParseError> {
+    read_bounded_body(stream, head, MAX_BODY_BYTES)
+}
+
+fn read_bounded_body(
+    stream: &mut TcpStream,
+    head: &ParsedHead,
+    max_bytes: usize,
+) -> Result<Vec<u8>, ParseError> {
     let content_length = head.content_length.unwrap_or(0);
-    if content_length > MAX_BODY_BYTES as u64 {
+    if content_length > max_bytes as u64 {
         return Err(ParseError::PayloadTooLarge);
     }
     let content_length = content_length as usize;
@@ -664,7 +744,7 @@ fn read_small_body(stream: &mut TcpStream, head: &ParsedHead) -> Result<Vec<u8>,
     if content_length > 0 {
         let take = head.buffered_body.len().min(content_length);
         body.extend_from_slice(&head.buffered_body[..take]);
-        let mut tmp = [0u8; 1024];
+        let mut tmp = [0u8; 4096];
         while body.len() < content_length {
             let remaining = content_length - body.len();
             let to_read = remaining.min(tmp.len());
@@ -1199,6 +1279,228 @@ fn dispatch_request<H: HttpHooks>(
                 return false;
             }
         }
+        "/api/v1/npu/model" => {
+            if head.method == "POST" {
+                // Fail-closed auth BEFORE reading up to 16 MiB body!
+                if !check_admin_auth(stream, &head, state) {
+                    return false;
+                }
+                let Some(content_length) = head.content_length else {
+                    let _ = write_json_error(
+                        stream,
+                        400,
+                        "Bad Request",
+                        "missing Content-Length header",
+                    );
+                    return false;
+                };
+                if content_length == 0 {
+                    let _ = write_json_error(stream, 400, "Bad Request", "empty .nvtm upload");
+                    return false;
+                }
+                if content_length > MAX_NPU_MODEL_BYTES as u64 {
+                    let _ = write_json_error(
+                        stream,
+                        413,
+                        "Payload Too Large",
+                        "NPU model exceeds 16 MiB limit",
+                    );
+                    return false;
+                }
+                let _ = stream.set_read_timeout(Some(NPU_UPLOAD_IO_TIMEOUT));
+                if head.expect_continue
+                    && head.buffered_body.is_empty()
+                    && (stream.write_all(b"HTTP/1.1 100 Continue\r\n\r\n").is_err()
+                        || stream.flush().is_err())
+                {
+                    return false;
+                }
+                let body = match read_bounded_body(stream, &head, MAX_NPU_MODEL_BYTES) {
+                    Ok(b) => b,
+                    Err(ParseError::PayloadTooLarge) => {
+                        let _ = write_json_error(
+                            stream,
+                            413,
+                            "Payload Too Large",
+                            "NPU model exceeds 16 MiB limit",
+                        );
+                        return false;
+                    }
+                    Err(ParseError::BadRequest(msg)) => {
+                        let _ = write_json_error(stream, 400, "Bad Request", msg);
+                        return false;
+                    }
+                    Err(_) => return false,
+                };
+                let model_name = parse_npu_model_name(head.query.as_deref());
+                match state.hooks.load_npu_model(model_name, &body) {
+                    Ok(snap) => {
+                        let json = snap.to_json();
+                        let _ = write_response(
+                            stream,
+                            200,
+                            "OK",
+                            "application/json",
+                            None,
+                            json.as_bytes(),
+                        );
+                    }
+                    Err(NpuLoadError::BadModel(msg)) => {
+                        let _ = write_json_error(stream, 400, "Bad Request", &msg);
+                    }
+                    Err(NpuLoadError::Hardware(msg)) => {
+                        let _ = write_json_error(stream, 503, "Service Unavailable", &msg);
+                    }
+                }
+            } else if head.method == "DELETE" {
+                if !check_admin_auth(stream, &head, state) {
+                    return false;
+                }
+                match state.hooks.unload_npu_model() {
+                    Ok(()) => {
+                        let _ = write_response(
+                            stream,
+                            200,
+                            "OK",
+                            "application/json",
+                            None,
+                            b"{\"loaded\":false}",
+                        );
+                    }
+                    Err(err) => {
+                        let _ = write_json_error(stream, 503, "Service Unavailable", &err);
+                    }
+                }
+            } else {
+                let _ = write_method_not_allowed(stream);
+                return false;
+            }
+        }
+        "/api/v1/npu/detections" => {
+            if head.method != "GET" {
+                let _ = write_method_not_allowed(stream);
+                return false;
+            }
+            if !check_auth(&head, state) {
+                let _ = write_unauthorized(stream);
+                return false;
+            }
+            let json = state.hooks.get_npu_detections().to_json();
+            let _ = write_response(stream, 200, "OK", "application/json", None, json.as_bytes());
+        }
+        "/api/v1/focus/stats" => {
+            if head.method != "GET" {
+                let _ = write_method_not_allowed(stream);
+                return false;
+            }
+            if !check_auth(&head, state) {
+                let _ = write_unauthorized(stream);
+                return false;
+            }
+            match state.hooks.get_focus_stats() {
+                Ok(st) => {
+                    let body = format!(
+                        "{{\"weighted_score\":{},\"total_score\":{},\"peak_cell\":{},\"af_state\":\"{}\"}}",
+                        st.weighted_score, st.total_score, st.peak_cell, st.af_state
+                    );
+                    let _ = write_response(
+                        stream,
+                        200,
+                        "OK",
+                        "application/json",
+                        None,
+                        body.as_bytes(),
+                    );
+                }
+                Err(err) => {
+                    let _ = write_json_error(stream, 503, "Service Unavailable", &err);
+                }
+            }
+        }
+        "/api/v1/af/sweep" => {
+            if head.method != "POST" {
+                let _ = write_method_not_allowed(stream);
+                return false;
+            }
+            if !check_admin_auth(stream, &head, state) {
+                return false;
+            }
+            match state.hooks.trigger_af_sweep() {
+                Ok(st) => {
+                    let body = format!(
+                        "{{\"outcome\":\"{}\",\"best_pos\":{},\"best_score\":{},\"steps\":{}}}",
+                        st.outcome, st.best_pos, st.best_score, st.steps
+                    );
+                    let _ = write_response(
+                        stream,
+                        200,
+                        "OK",
+                        "application/json",
+                        None,
+                        body.as_bytes(),
+                    );
+                }
+                Err(err) => write_capability_error(stream, err),
+            }
+        }
+        ONVIF_DEVICE_PATH | ONVIF_MEDIA_PATH | ONVIF_PTZ_PATH => {
+            if head.method != "POST" {
+                let _ = write_method_not_allowed(stream);
+                return false;
+            }
+            // Pass straight to `onvif-lite` WITHOUT HTTP Basic middleware so
+            // `GetSystemDateAndTime` stays unauthenticated per ONVIF Core Spec §5.12.2
+            // and WS-Security `UsernameToken` `PasswordDigest` is verified cleanly.
+            let body = match read_bounded_body(stream, &head, MAX_SOAP_BODY_BYTES) {
+                Ok(b) => b,
+                Err(ParseError::PayloadTooLarge) => {
+                    let _ = write_json_error(
+                        stream,
+                        413,
+                        "Payload Too Large",
+                        "SOAP request body exceeds 64 KiB limit",
+                    );
+                    return false;
+                }
+                Err(ParseError::BadRequest(msg)) => {
+                    let _ = write_json_error(stream, 400, "Bad Request", msg);
+                    return false;
+                }
+                Err(_) => return false,
+            };
+            let req = OnvifRequest {
+                path: head.path.as_str(),
+                host: head.host.as_deref().unwrap_or(""),
+                content_type: head.content_type.as_deref(),
+                soap_action: head.soap_action.as_deref(),
+                authorization: head.authorization.as_deref(),
+                body: &body,
+            };
+            match state.hooks.handle_onvif(&req) {
+                Some((resp, trigger_reboot)) => {
+                    let reason = http_reason(resp.status);
+                    let _ = write_response(
+                        stream,
+                        resp.status,
+                        reason,
+                        resp.content_type,
+                        resp.www_authenticate,
+                        resp.body.as_bytes(),
+                    );
+                    return trigger_reboot;
+                }
+                None => {
+                    let _ = write_response(
+                        stream,
+                        404,
+                        "Not Found",
+                        "application/json",
+                        None,
+                        b"{\"error\":\"ONVIF disabled\"}\n",
+                    );
+                }
+            }
+        }
         "/api/v1/ptz" => {
             if head.method != "GET" && head.method != "POST" {
                 let _ = write_method_not_allowed(stream);
@@ -1562,6 +1864,39 @@ pub fn parse_snapshot_quality(query: Option<&str>) -> Result<u32, &'static str> 
 }
 
 /// Parse optional region (`0..=7`) from `DELETE /api/v1/mask/<id>` or `DELETE /api/v1/mask?region=<id>`.
+fn parse_npu_model_name(query: Option<&str>) -> String {
+    if let Some(q) = query {
+        for pair in q.split('&') {
+            if let Some((k, v)) = pair.split_once('=')
+                && k == "name"
+                && !v.is_empty()
+                && v.len() <= 64
+                && v.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+            {
+                return v.to_owned();
+            }
+        }
+    }
+    "uploaded.nvtm".to_owned()
+}
+
+fn http_reason(status: u16) -> &'static str {
+    match status {
+        200 => "OK",
+        400 => "Bad Request",
+        401 => "Unauthorized",
+        403 => "Forbidden",
+        404 => "Not Found",
+        405 => "Method Not Allowed",
+        413 => "Payload Too Large",
+        500 => "Internal Server Error",
+        501 => "Not Implemented",
+        503 => "Service Unavailable",
+        _ => "Error",
+    }
+}
+
 fn parse_mask_delete_region(
     path_suffix: Option<&str>,
     query: Option<&str>,
@@ -2064,7 +2399,7 @@ mod tests {
             );
         }
 
-        // All 14 admin/mutating endpoints MUST fail closed with 403 Forbidden.
+        // All 18 admin/mutating endpoints MUST fail closed with 403 Forbidden.
         let admin_reqs = [
             "GET /api/v1/diag HTTP/1.1\r\nHost: localhost\r\n\r\n",
             "POST /api/v1/smoke HTTP/1.1\r\nHost: localhost\r\n\r\n",
@@ -2078,6 +2413,9 @@ mod tests {
             "POST /api/v1/mask HTTP/1.1\r\nHost: localhost\r\nContent-Length: 52\r\n\r\n{\"region\":0,\"x\":0,\"y\":0,\"width\":10,\"height\":10}",
             "DELETE /api/v1/mask HTTP/1.1\r\nHost: localhost\r\n\r\n",
             "DELETE /api/v1/mask/0 HTTP/1.1\r\nHost: localhost\r\n\r\n",
+            "POST /api/v1/npu/model HTTP/1.1\r\nHost: localhost\r\nContent-Length: 32\r\n\r\n",
+            "DELETE /api/v1/npu/model HTTP/1.1\r\nHost: localhost\r\n\r\n",
+            "POST /api/v1/af/sweep HTTP/1.1\r\nHost: localhost\r\n\r\n",
             "POST /api/v1/ptz HTTP/1.1\r\nHost: localhost\r\nContent-Length: 17\r\n\r\n{\"action\":\"stop\"}",
             "POST /api/v1/zoom HTTP/1.1\r\nHost: localhost\r\nContent-Length: 17\r\n\r\n{\"action\":\"stop\"}",
             "POST /api/v1/light HTTP/1.1\r\nHost: localhost\r\nContent-Length: 14\r\n\r\n{\"percent\":50}",
