@@ -17,7 +17,7 @@ REPO_ROOT="$(CDPATH='' cd -- "$SCRIPT_DIR/.." && pwd)"
 
 BIN_DIR="$REPO_ROOT/target/armv7-unknown-linux-gnueabihf/release"
 NVT_PAK="$REPO_ROOT/target/release/nvt-pak"
-VERSION="v0.5.0"
+VERSION="v0.5.1"
 OUT_DIR="$REPO_ROOT/target/pak"
 BOARD_VER="0x4002"
 AUTH_ENV=""
@@ -35,7 +35,7 @@ Build and verify an mtd5-only v1 .pak firmware image for IPC_56064M8MP.
 Options:
   --bin-dir DIR     Directory with ARMv7 argus-rl and hdal-smoke
   --nvt-pak PATH    Path to host nvt-pak CLI binary
-  --version VER     Version string (default: v0.5.0)
+  --version VER     Version string (default: v0.5.1)
   --out-dir DIR     Output directory (default: target/pak)
   --auth-env PATH   Optional auth.env to bake into /mnt/app/auth.env (0600)
   -h, --help        Show this help
@@ -93,6 +93,7 @@ command -v ubinize >/dev/null 2>&1 || die "ubinize not found (install mtd-utils)
 [ -f "$BIN_DIR/argus-rl" ] || die "missing $BIN_DIR/argus-rl"
 [ -f "$BIN_DIR/hdal-smoke" ] || die "missing $BIN_DIR/hdal-smoke"
 [ -f "$REPO_ROOT/deploy/mtd5/vg_boot.sh" ] || die "missing deploy/mtd5/vg_boot.sh"
+[ -f "$REPO_ROOT/deploy/mtd5/udhcpc-hook.sh" ] || die "missing deploy/mtd5/udhcpc-hook.sh"
 [ -f "$REPO_ROOT/deploy/mtd5/ubinize.cfg" ] || die "missing deploy/mtd5/ubinize.cfg"
 [ -f "$REPO_ROOT/scripts/ram-smoke.sh" ] || die "missing scripts/ram-smoke.sh"
 
@@ -111,6 +112,7 @@ trap cleanup EXIT
 stage="$work/stage"
 mkdir -p "$stage"
 install -m 0755 "$REPO_ROOT/deploy/mtd5/vg_boot.sh" "$stage/vg_boot.sh"
+install -m 0755 "$REPO_ROOT/deploy/mtd5/udhcpc-hook.sh" "$stage/udhcpc-hook.sh"
 install -m 0755 "$BIN_DIR/argus-rl" "$stage/argus-rl"
 install -m 0755 "$BIN_DIR/hdal-smoke" "$stage/hdal-smoke"
 install -m 0755 "$REPO_ROOT/scripts/ram-smoke.sh" "$stage/ram-smoke.sh"

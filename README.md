@@ -90,7 +90,7 @@ chmod 600 /tmp/auth.env
 ./scripts/build-mtd5-pak.sh \
   --bin-dir target/armv7-unknown-linux-gnueabihf/release \
   --nvt-pak target/release/nvt-pak \
-  --version v0.5.0 \
+  --version v0.5.1 \
   --auth-env /tmp/auth.env \
   --out-dir target/pak
 
@@ -111,7 +111,7 @@ rm -f /tmp/auth.env
 Key `v0.5.0` runtime environment variables:
 
 - `CAM_DIRECT_IOCTL="1"` *(default)* — runs `argus-rl --direct-ioctl` (zero `libhdal.so`). Set `CAM_DIRECT_IOCTL="0"` in `/mnt/para/argus-rl.env` or SD `net.env` to roll back to `--libhdal`.
-- `CAM_NTP_SERVER=""` *(default empty/disabled)* — optional SNTPv4 server IP or hostname (`UDP :123`, 1 h resync with backoff).
+- `CAM_NTP_SERVER=""` *(default empty)* — automatically uses DHCP Option 42 (`ntpsrv`, captured via `udhcpc-hook.sh`) when offered by your DHCP server (`UDP :123`, 1 h resync with backoff), stays disabled if none is offered, or set `CAM_NTP_SERVER="off"` to opt out explicitly (or set an explicit IP/hostname to override DHCP).
 - `/mnt/para/argus-rl.conf` (`0600`) — atomically persisted runtime settings (image controls, video RC/FPS, privacy masks, motion config, IR mode).
 - **Hardware factory reset:** hold the camera reset button (**GPIO 49**, active-low) continuously for **`>= 5 s`** to wipe `/mnt/para/argus-rl.conf` and `/mnt/para/auth.env` and reboot.
 

@@ -22,6 +22,8 @@ SD_MOUNT="/mnt/tmp/sd"
 PARA_ENV="/mnt/para/argus-rl.env"
 PARA_AUTH_ENV="/mnt/para/auth.env"
 PARA_CONF="/mnt/para/argus-rl.conf"
+DHCP_NTP_FILE="/mnt/tmp/dhcp_ntp"
+UDHCPC_HOOK="/mnt/app/udhcpc-hook.sh"
 
 # Universal fleet defaults: restore factory MAC from mtd7, run DHCP first via udhcpc,
 # and fall back to generic static CAM_IP (192.168.0.3) only if DHCP fails (never bricks).
@@ -251,6 +253,30 @@ load_env_file() {
     done < "$env_file"
 }
 
+# Resolve effective SNTP server (zero hardcoded network addresses):
+# - "off"/"none"/"disabled" explicitly disables SNTP.
+# - Any other non-empty CAM_NTP_SERVER overrides DHCP Option 42.
+# - Empty CAM_NTP_SERVER auto-uses DHCP Option 42 (/mnt/tmp/dhcp_ntp) if offered.
+resolve_ntp_server() {
+    case "$CAM_NTP_SERVER" in
+        off|OFF|none|NONE|disabled|DISABLED)
+            EFFECTIVE_NTP_SERVER=""
+            return 0
+            ;;
+        ?*)
+            EFFECTIVE_NTP_SERVER="$CAM_NTP_SERVER"
+            return 0
+            ;;
+    esac
+    EFFECTIVE_NTP_SERVER=""
+    if [ -r "$DHCP_NTP_FILE" ]; then
+        IFS= read -r dhcp_ntp < "$DHCP_NTP_FILE" || true
+        if [ -n "${dhcp_ntp:-}" ]; then
+            EFFECTIVE_NTP_SERVER="$dhcp_ntp"
+        fi
+    fi
+}
+
 # Atomically persist microSD auth.env to dedicated YAFFS2 flash (/mnt/para/auth.env)
 # so it never clobbers static network/runtime config in /mnt/para/argus-rl.env.
 # Uses verified BusyBox applets only. Never logs file contents.
@@ -345,13 +371,18 @@ fi
 if [ "$CAM_DHCP" = "1" ]; then
     # Truncate /mnt/tmp/resolv.conf (default.script appends) and clear S25_Net's 192.168.0.3.
     : > /mnt/tmp/resolv.conf
+    rm -f "$DHCP_NTP_FILE" 2>/dev/null || true
+    UDHCPC_SCRIPT="/usr/share/udhcpc/default.script"
+    if [ -x "$UDHCPC_HOOK" ]; then
+        UDHCPC_SCRIPT="$UDHCPC_HOOK"
+    fi
     ifconfig eth0 0.0.0.0 up >> "$LOG_FILE" 2>&1 || true
-    printf '[vg_boot] running foreground udhcpc on eth0\n' >> "$LOG_FILE"
-    udhcpc -n -q -t 5 -T 2 -i eth0 -s /usr/share/udhcpc/default.script >> "$LOG_FILE" 2>&1 || true
+    printf '[vg_boot] running foreground udhcpc on eth0 (script=%s)\n' "$UDHCPC_SCRIPT" >> "$LOG_FILE"
+    udhcpc -n -q -t 5 -T 2 -O ntpsrv -i eth0 -s "$UDHCPC_SCRIPT" >> "$LOG_FILE" 2>&1 || true
     ETH0_IP="$(ifconfig eth0 2>/dev/null | grep -F "inet addr:" | awk '{ sub(/.*inet addr:/, ""); sub(/[[:space:]].*/, ""); print; exit }')"
     if [ -n "$ETH0_IP" ] && [ "$ETH0_IP" != "0.0.0.0" ]; then
         printf '[vg_boot] dhcp bound eth0 %s\n' "$ETH0_IP" >> "$LOG_FILE"
-        udhcpc -b -i eth0 -r "$ETH0_IP" -s /usr/share/udhcpc/default.script >/dev/null 2>&1 &
+        udhcpc -b -O ntpsrv -i eth0 -r "$ETH0_IP" -s "$UDHCPC_SCRIPT" >/dev/null 2>&1 &
     else
         printf '[vg_boot] dhcp failed; falling back to static %s/%s\n' "$CAM_IP" "$CAM_NETMASK" >> "$LOG_FILE"
         apply_static_ip
@@ -359,6 +390,11 @@ if [ "$CAM_DHCP" = "1" ]; then
 else
     printf '[vg_boot] configuring static eth0 %s/%s\n' "$CAM_IP" "$CAM_NETMASK" >> "$LOG_FILE"
     apply_static_ip
+fi
+
+resolve_ntp_server
+if [ -n "$EFFECTIVE_NTP_SERVER" ]; then
+    printf '[vg_boot] ntp server: %s\n' "$EFFECTIVE_NTP_SERVER" >> "$LOG_FILE"
 fi
 
 # 6. Optional microSD boot override hook (runs in background so start_app completes cleanly).
@@ -375,9 +411,9 @@ fi
 (
     trap - EXIT
     export ARGUS_RL_PASS
-    export CAM_NTP_SERVER
     while true; do
         rotate_log_if_needed
+        resolve_ntp_server
 
         BIN="/mnt/app/argus-rl"
         if [ "$CAM_USE_SD_BIN" = "1" ] && [ -r "$SD_MOUNT/argus-rl/argus-rl" ]; then
@@ -409,7 +445,7 @@ fi
         fi
 
         printf '[vg_boot] starting %s\n' "$BIN" >> "$LOG_FILE" 2>&1
-        "$@" >> "$LOG_FILE" 2>&1
+        CAM_NTP_SERVER="$EFFECTIVE_NTP_SERVER" "$@" >> "$LOG_FILE" 2>&1
         rc=$?
         rotate_log_if_needed
         printf '[vg_boot] %s exited rc=%s; restarting in 2s\n' "$BIN" "$rc" >> "$LOG_FILE" 2>&1

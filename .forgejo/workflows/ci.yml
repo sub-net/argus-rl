@@ -49,7 +49,7 @@ jobs:
           cargo fmt --all -- --check
           cargo metadata --locked --format-version 1 --no-deps >/dev/null
           cargo audit --deny warnings
-          shellcheck -s sh scripts/ram-smoke.sh scripts/build-mtd5-pak.sh deploy/mtd5/vg_boot.sh
+          shellcheck -s sh scripts/ram-smoke.sh scripts/build-mtd5-pak.sh deploy/mtd5/vg_boot.sh deploy/mtd5/udhcpc-hook.sh
 
       - name: Clippy lint (host x86_64)
         run: |
