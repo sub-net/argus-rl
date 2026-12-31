@@ -25,6 +25,8 @@ pub struct CliArgs {
     pub no_isp: bool,
     /// Run pipeline against `nvt-hdal`'s `MockBackend` (no hardware / `libhdal.so` required).
     pub dry_run_mock: bool,
+    /// Use pure-Rust `DirectIoctlBackend` (`/dev/isf_flow0` + `/dev/nvtmpp`, no `libhdal.so`).
+    pub direct_ioctl: bool,
 }
 
 impl Default for CliArgs {
@@ -36,6 +38,7 @@ impl Default for CliArgs {
             dump_dir: None,
             no_isp: false,
             dry_run_mock: false,
+            direct_ioctl: false,
         }
     }
 }
@@ -61,6 +64,7 @@ Options:
   --dump-dir <DIR>      Dump raw main.h265 and sub.h264 streams to DIR
   --no-isp              Skip /dev/nvt_isp day profile reload
   --dry-run-mock        Run end-to-end smoke pipeline using MockBackend
+  --direct-ioctl        Use pure-Rust DirectIoctlBackend (/dev/isf_flow0 + /dev/nvtmpp)
   -h, --help            Print this help message
   -V, --version         Print version information";
 
@@ -92,6 +96,10 @@ where
             args.dry_run_mock = true;
             continue;
         }
+        if s == "--direct-ioctl" {
+            args.direct_ioctl = true;
+            continue;
+        }
 
         if let Some((flag, val)) = split_eq_arg(s) {
             apply_value_flag(&mut args, flag, OsString::from(val))?;
@@ -107,6 +115,13 @@ where
                 return Err(format!("unknown argument: {other}"));
             }
         }
+    }
+
+    if args.direct_ioctl && args.dry_run_mock {
+        return Err("--direct-ioctl cannot be combined with --dry-run-mock".to_owned());
+    }
+    if args.direct_ioctl && args.hdal_lib.is_some() {
+        return Err("--direct-ioctl cannot be combined with --hdal-lib".to_owned());
     }
 
     Ok(ParseOutcome::Run(args))
@@ -190,8 +205,30 @@ mod tests {
                 dump_dir: Some(PathBuf::from("/tmp/dump")),
                 no_isp: true,
                 dry_run_mock: true,
+                direct_ioctl: false,
             })
         );
+    }
+
+    #[test]
+    fn parses_direct_ioctl_and_rejects_conflicts() {
+        let out = parse_args(["--direct-ioctl", "--frames", "25", "--no-isp"]).unwrap();
+        assert_eq!(
+            out,
+            ParseOutcome::Run(CliArgs {
+                frames: 25,
+                no_isp: true,
+                direct_ioctl: true,
+                ..CliArgs::default()
+            })
+        );
+
+        let err_mock = parse_args(["--direct-ioctl", "--dry-run-mock"]).unwrap_err();
+        assert!(err_mock.contains("--direct-ioctl") && err_mock.contains("--dry-run-mock"));
+
+        let err_lib =
+            parse_args(["--direct-ioctl", "--hdal-lib", "/usr/lib/libhdal.so"]).unwrap_err();
+        assert!(err_lib.contains("--direct-ioctl") && err_lib.contains("--hdal-lib"));
     }
 
     #[test]

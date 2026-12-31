@@ -26,7 +26,7 @@ use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
 use nvt_board::{BoardPaths, IrCutController};
-use nvt_hdal::{LibHdalBackend, MockBackend};
+use nvt_hdal::{DirectIoctlBackend, LibHdalBackend, MockBackend};
 
 use crate::cli::{ParseOutcome, USAGE, parse_args};
 use crate::daemon::{
@@ -139,6 +139,35 @@ fn run_live(args: &cli::CliArgs, shutdown: Arc<AtomicBool>) -> Result<(), String
         },
         ..DaemonRuntime::default()
     };
+
+    if args.direct_ioctl {
+        let backend = match DirectIoctlBackend::open() {
+            Ok(b) => Arc::new(b),
+            Err(e) => {
+                let err_msg = format!("failed to open direct ioctl backend: {e}");
+                if args.recovery_on_hdal_error {
+                    return run_degraded_recovery(
+                        err_msg,
+                        args,
+                        &runtime,
+                        shutdown,
+                        Some(signal::shutdown_requested),
+                        |ep| log_listening("direct-ioctl", ep),
+                    );
+                }
+                return Err(err_msg);
+            }
+        };
+        return run_live_daemon(
+            backend,
+            args,
+            &runtime,
+            shutdown,
+            Some(signal::shutdown_requested),
+            |ep| log_listening("direct-ioctl", ep),
+        );
+    }
+
     let backend = match LibHdalBackend::load(args.hdal_lib.as_deref()) {
         Ok(b) => Arc::new(b),
         Err(e) => {

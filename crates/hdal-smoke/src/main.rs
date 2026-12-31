@@ -8,7 +8,7 @@ use std::process::ExitCode;
 use std::sync::Arc;
 
 use nvt_board::{BoardPaths, detect_sensor};
-use nvt_hdal::{LibHdalBackend, MockBackend};
+use nvt_hdal::{DirectIoctlBackend, LibHdalBackend, MockBackend};
 
 use crate::cli::{CliArgs, DEFAULT_PULL_TIMEOUT_MS, ParseOutcome, USAGE, parse_args};
 use crate::pipeline::{PipelineConfig, SmokeReport, run_smoke_pipeline};
@@ -95,11 +95,6 @@ fn run(args: CliArgs) -> Result<SmokeReport, String> {
         sensor.driver_name, sensor.short_name
     );
 
-    let backend = Arc::new(
-        LibHdalBackend::load(args.hdal_lib.as_deref())
-            .map_err(|e| format!("failed to load libhdal.so: {e}"))?,
-    );
-
     let cfg = PipelineConfig {
         sensor_driver_name: &sensor.driver_name,
         target_frames: args.frames,
@@ -108,6 +103,19 @@ fn run(args: CliArgs) -> Result<SmokeReport, String> {
         board_paths: &board_paths,
         dump_dir: args.dump_dir.as_deref(),
     };
+
+    if args.direct_ioctl {
+        let backend = Arc::new(
+            DirectIoctlBackend::open()
+                .map_err(|e| format!("failed to open direct kernel ioctl backend: {e}"))?,
+        );
+        return run_smoke_pipeline(backend, &cfg, shutdown_requested);
+    }
+
+    let backend = Arc::new(
+        LibHdalBackend::load(args.hdal_lib.as_deref())
+            .map_err(|e| format!("failed to load libhdal.so: {e}"))?,
+    );
 
     run_smoke_pipeline(backend, &cfg, shutdown_requested)
 }

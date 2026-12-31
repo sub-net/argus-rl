@@ -4,6 +4,7 @@
 
 pub mod audio;
 pub mod backend;
+pub mod direct;
 pub mod error;
 pub mod mock;
 pub mod pipeline;
@@ -16,6 +17,10 @@ pub use audio::{
     AudioEncPath, AudioPreset, StartedAudioCap, StartedAudioEnc,
 };
 pub use backend::{HdalBackend, LibHdalBackend};
+pub use direct::{
+    DirectIoctlBackend, KernelDev, KernelIoctlRecord, KernelIoctlTransport, LinuxKernelTransport,
+    MockKernelTransport, isf_data_to_videoenc_bs, translate_mem_init_config,
+};
 pub use error::{HdalError, Result};
 pub use mock::{MOCK_AAC_RAW_PAYLOAD, MOCK_JPEG_BYTES, MockBackend, MockOp, build_mock_adts_frame};
 pub use pipeline::{

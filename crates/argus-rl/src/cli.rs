@@ -71,6 +71,8 @@ pub struct CliArgs {
     pub auth_pass: Option<String>,
     /// Optional override path for `libhdal.so`.
     pub hdal_lib: Option<PathBuf>,
+    /// Use pure-Rust direct `/dev/isf_flow0` + `/dev/nvtmpp` ioctls instead of `libhdal.so`.
+    pub direct_ioctl: bool,
     /// Directory containing ISP `.cfg` profiles (default `/usr`).
     pub isp_cfg_dir: PathBuf,
     /// Initial IR day/night mode (default `auto`).
@@ -105,6 +107,7 @@ impl Default for CliArgs {
             auth_user: DEFAULT_AUTH_USER.to_owned(),
             auth_pass: None,
             hdal_lib: None,
+            direct_ioctl: false,
             isp_cfg_dir: PathBuf::from(DEFAULT_ISP_CFG_DIR),
             ir_mode: IrModeArg::Auto,
             ir_led_percent: DEFAULT_IR_LED_PERCENT,
@@ -139,6 +142,7 @@ Options:
   --auth-user <USER>       Basic auth username (or env ARGUS_RL_USER; default: admin)
   --auth-pass <PASS>       Basic auth password (or env ARGUS_RL_PASS; disabled if unset)
   --hdal-lib <PATH>        Override libhdal.so path
+  --direct-ioctl           Use pure-Rust /dev/isf_flow0 + /dev/nvtmpp ioctls (no libhdal.so)
   --isp-cfg-dir <DIR>      Directory containing ISP .cfg files (default: /usr)
   --ir-mode <MODE>         IR mode: auto|day|night (default: auto)
   --ir-led-percent <0..100> IR LED brightness percent (default: 100)
@@ -204,6 +208,10 @@ where
             args.no_audio = true;
             continue;
         }
+        if s == "--direct-ioctl" {
+            args.direct_ioctl = true;
+            continue;
+        }
         if s == "--watchdog" {
             args.watchdog = true;
             continue;
@@ -244,6 +252,12 @@ where
 
     if args.dry_run_mock && args.ota_mtd9_device.is_some() {
         return Err("--ota-mtd9-device cannot be combined with --dry-run-mock".to_owned());
+    }
+    if args.direct_ioctl && args.dry_run_mock {
+        return Err("--direct-ioctl cannot be combined with --dry-run-mock".to_owned());
+    }
+    if args.direct_ioctl && args.hdal_lib.is_some() {
+        return Err("--direct-ioctl cannot be combined with --hdal-lib".to_owned());
     }
 
     Ok(ParseOutcome::Run(args))
@@ -404,6 +418,7 @@ mod tests {
                 auth_user: "argus".to_owned(),
                 auth_pass: Some("cli-pass".to_owned()),
                 hdal_lib: Some(PathBuf::from("/usr/lib/libhdal.so")),
+                direct_ioctl: false,
                 isp_cfg_dir: PathBuf::from("/mnt/isp"),
                 ir_mode: IrModeArg::Night,
                 ir_led_percent: 75,
@@ -425,6 +440,16 @@ mod tests {
                 ..CliArgs::default()
             })
         );
+
+        let direct_out = parse_args_with_env(["--direct-ioctl", "--no-audio"], None, None).unwrap();
+        assert_eq!(
+            direct_out,
+            ParseOutcome::Run(CliArgs {
+                direct_ioctl: true,
+                no_audio: true,
+                ..CliArgs::default()
+            })
+        );
     }
 
     #[test]
@@ -441,6 +466,15 @@ mod tests {
         assert!(
             parse_args_with_env(
                 ["--dry-run-mock", "--ota-mtd9-device=/dev/mtd9"],
+                None,
+                None
+            )
+            .is_err()
+        );
+        assert!(parse_args_with_env(["--direct-ioctl", "--dry-run-mock"], None, None).is_err());
+        assert!(
+            parse_args_with_env(
+                ["--direct-ioctl", "--hdal-lib", "/usr/lib/libhdal.so"],
                 None,
                 None
             )
