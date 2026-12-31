@@ -9,6 +9,7 @@ use core::fmt;
 use core::ptr;
 use core::slice;
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 use nvt_hdal_sys::{
     AI_ENGINE_CNN0, AI_IOC_CLOSE, AI_IOC_ENG_INIT, AI_IOC_ENG_UNINIT, AI_IOC_OPEN, AI_IOC_SET_LL,
@@ -380,6 +381,27 @@ impl NvtmModel {
     pub fn relocations(&self) -> &[NvtmReloc] {
         &self.relocations
     }
+
+    /// Drops weight/program blobs and relocation tables once copied into the CMA arena,
+    /// freeing several MiB of duplicate userspace heap RAM while retaining tensor metadata.
+    pub fn release_load_buffers(&mut self) {
+        self.blobs = Vec::new();
+        self.relocations = Vec::new();
+    }
+}
+
+#[inline]
+fn trim_glibc_heap() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    {
+        unsafe extern "C" {
+            fn malloc_trim(pad: libc::size_t) -> libc::c_int;
+        }
+        // SAFETY: `malloc_trim(0)` is a thread-safe glibc hint to return freed heap pages to OS.
+        unsafe {
+            let _ = malloc_trim(0);
+        }
+    }
 }
 
 /// Applies `.nvtm` v1 physical-address relocations in place onto an arena buffer (`13` §5).
@@ -509,16 +531,59 @@ pub fn nv12_to_planar_rgb_u8(
     let y_s = y_stride as usize;
     let uv_s = uv_stride as usize;
     let dw = dst_w as usize;
+    let pad_x = tf.pad_x as usize;
+    let pad_y = tf.pad_y as usize;
 
+    if tf.scaled_w == src_w && tf.scaled_h == src_h {
+        // 1:1 zero-division fast path (e.g. 640x360 -> 640x384 letterbox).
+        let sw = src_w as usize;
+        let sh = src_h as usize;
+        for y in 0..sh {
+            let out_row = (pad_y + y) * dw + pad_x;
+            let y_row = &y_plane[y * y_s..y * y_s + sw];
+            let uv_row = &uv_plane[(y >> 1) * uv_s..(y >> 1) * uv_s + sw];
+            let r_row = &mut r_plane[out_row..out_row + sw];
+            let g_row = &mut g_plane[out_row..out_row + sw];
+            let b_row = &mut b_plane[out_row..out_row + sw];
+            let mut x = 0usize;
+            while x + 1 < sw {
+                let u_val = i32::from(uv_row[x]) - 128;
+                let v_val = i32::from(uv_row[x + 1]) - 128;
+                let r_add = (359 * v_val) >> 8;
+                let g_sub = (88 * u_val + 183 * v_val) >> 8;
+                let b_add = (454 * u_val) >> 8;
+
+                let y0 = i32::from(y_row[x]);
+                r_row[x] = (y0 + r_add).clamp(0, 255) as u8;
+                g_row[x] = (y0 - g_sub).clamp(0, 255) as u8;
+                b_row[x] = (y0 + b_add).clamp(0, 255) as u8;
+
+                let y1 = i32::from(y_row[x + 1]);
+                r_row[x + 1] = (y1 + r_add).clamp(0, 255) as u8;
+                g_row[x + 1] = (y1 - g_sub).clamp(0, 255) as u8;
+                b_row[x + 1] = (y1 + b_add).clamp(0, 255) as u8;
+                x += 2;
+            }
+        }
+        return Ok(tf);
+    }
+
+    // General scaled path using 16.16 fixed-point stepping (zero u64 software division).
+    let step_x = ((src_w as u64) << 16) / u64::from(tf.scaled_w);
+    let step_y = ((src_h as u64) << 16) / u64::from(tf.scaled_h);
+    let max_sx = (src_w - 1) as usize;
+    let max_sy = (src_h - 1) as usize;
+    let mut acc_y = 0u64;
     for dy in 0..tf.scaled_h {
-        let sy = ((u64::from(dy) * u64::from(src_h)) / u64::from(tf.scaled_h))
-            .min(u64::from(src_h - 1)) as usize;
-        let out_row = (tf.pad_y + dy) as usize * dw + tf.pad_x as usize;
+        let sy = ((acc_y >> 16) as usize).min(max_sy);
+        acc_y += step_y;
+        let out_row = (pad_y + dy as usize) * dw + pad_x;
         let y_row = sy * y_s;
         let uv_row = (sy >> 1) * uv_s;
+        let mut acc_x = 0u64;
         for dx in 0..tf.scaled_w {
-            let sx = ((u64::from(dx) * u64::from(src_w)) / u64::from(tf.scaled_w))
-                .min(u64::from(src_w - 1)) as usize;
+            let sx = ((acc_x >> 16) as usize).min(max_sx);
+            acc_x += step_x;
             let y_val = i32::from(y_plane[y_row + sx]);
             let uv_idx = uv_row + (sx & !1);
             let u_val = i32::from(uv_plane[uv_idx]) - 128;
@@ -566,16 +631,24 @@ pub fn nv12_to_planar_yuv_i8(
     let y_s = y_stride as usize;
     let uv_s = uv_stride as usize;
     let dw = dst_w as usize;
+    let pad_x = tf.pad_x as usize;
+    let pad_y = tf.pad_y as usize;
+    let step_x = ((src_w as u64) << 16) / u64::from(tf.scaled_w);
+    let step_y = ((src_h as u64) << 16) / u64::from(tf.scaled_h);
+    let max_sx = (src_w - 1) as usize;
+    let max_sy = (src_h - 1) as usize;
+    let mut acc_y = 0u64;
 
     for dy in 0..tf.scaled_h {
-        let sy = ((u64::from(dy) * u64::from(src_h)) / u64::from(tf.scaled_h))
-            .min(u64::from(src_h - 1)) as usize;
-        let out_row = (tf.pad_y + dy) as usize * dw + tf.pad_x as usize;
+        let sy = ((acc_y >> 16) as usize).min(max_sy);
+        acc_y += step_y;
+        let out_row = (pad_y + dy as usize) * dw + pad_x;
         let y_row = sy * y_s;
         let uv_row = (sy >> 1) * uv_s;
+        let mut acc_x = 0u64;
         for dx in 0..tf.scaled_w {
-            let sx = ((u64::from(dx) * u64::from(src_w)) / u64::from(tf.scaled_w))
-                .min(u64::from(src_w - 1)) as usize;
+            let sx = ((acc_x >> 16) as usize).min(max_sx);
+            acc_x += step_x;
             let y_val = (i32::from(y_plane[y_row + sx]) - 128) as i8 as u8;
             let uv_idx = uv_row + (sx & !1);
             let u_val = (i32::from(uv_plane[uv_idx]) - 128) as i8 as u8;
@@ -987,11 +1060,11 @@ impl NpuTransport for LinuxNpuTransport {
         if aligned_len == 0 {
             return Ok(());
         }
-        let dir = if to_device {
-            nvt_hdal_sys::NVTMPP_CACHE_SYNC_TO_DEVICE
-        } else {
-            nvt_hdal_sys::NVTMPP_CACHE_SYNC_FROM_DEVICE
-        };
+        // Use verified bidirectional clean+invalidate (`0` = `VOS_DMA_BIDIRECTIONAL`, matching
+        // `hd_common_mem_flush_cache` in `04` §4 `[V]`) over 64 B-aligned bounds so dirty lines
+        // are always flushed before DMA and stale lines are always evicted before CPU reads.
+        let _ = to_device;
+        let dir = nvt_hdal_sys::NVTMPP_CACHE_SYNC_BIDIR;
         #[cfg(target_pointer_width = "32")]
         let rc = {
             let mut rec = nvt_hdal_sys::NvtmppCacheSyncIoctl32 {
@@ -1376,6 +1449,7 @@ pub struct NpuEngine<T: NpuTransport = LinuxNpuTransport> {
     eng_inited: bool,
     eng_opened: bool,
     net_id: u32,
+    diag_count: u32,
 }
 
 impl<T: NpuTransport> NpuEngine<T> {
@@ -1404,6 +1478,7 @@ impl<T: NpuTransport> NpuEngine<T> {
             eng_inited: false,
             eng_opened: false,
             net_id: 0,
+            diag_count: 0,
         };
 
         // Populate arena: zero, copy blobs, apply PA relocations, write in-arena `AiLlHead`.
@@ -1430,6 +1505,10 @@ impl<T: NpuTransport> NpuEngine<T> {
             buf[head_off + 8..head_off + 12].copy_from_slice(&ll_head.parm_size.to_le_bytes());
             buf[head_off + 12..head_off + 16].copy_from_slice(&ll_head.engine.to_le_bytes());
         }
+
+        // Release duplicate heap copy of model blobs/relocations (~4–5 MiB) now that CMA holds them.
+        engine.model.release_load_buffers();
+        trim_glibc_heap();
 
         // Flush full arena to RAM before `SET_LL` (`13` §3.3, §4 step 1).
         {
@@ -1536,6 +1615,7 @@ impl<T: NpuTransport> NpuEngine<T> {
         let dst_h = u32::from(in_t.h);
         let fmt = in_t.input_format();
 
+        let t_prep = Instant::now();
         let tf = {
             let arena = self.arena.as_mut().expect("arena live");
             let dst = &mut arena.as_mut_slice()[in_off..in_off + in_len];
@@ -1548,7 +1628,15 @@ impl<T: NpuTransport> NpuEngine<T> {
                 )?,
             }
         };
-        let outputs = self.trigger_and_read_outputs(in_off, in_len, timeout_ms)?;
+        let prep_us = t_prep.elapsed().as_micros();
+        let y_sample = [
+            y_plane.first().copied().unwrap_or(0),
+            y_plane.get(y_plane.len() / 2).copied().unwrap_or(0),
+            uv_plane.first().copied().unwrap_or(0),
+            uv_plane.get(1).copied().unwrap_or(0),
+        ];
+        let outputs =
+            self.trigger_and_read_outputs_with_diag(in_off, in_len, timeout_ms, prep_us, y_sample)?;
         Ok((outputs, tf))
     }
 
@@ -1558,9 +1646,21 @@ impl<T: NpuTransport> NpuEngine<T> {
         in_len: usize,
         timeout_ms: u32,
     ) -> NpuResult<Vec<OutputTensorData>> {
+        self.trigger_and_read_outputs_with_diag(in_off, in_len, timeout_ms, 0, [0; 4])
+    }
+
+    fn trigger_and_read_outputs_with_diag(
+        &mut self,
+        in_off: usize,
+        in_len: usize,
+        timeout_ms: u32,
+        prep_us: u128,
+        y_sample: [u8; 4],
+    ) -> NpuResult<Vec<OutputTensorData>> {
         let arena = self.arena.as_ref().expect("arena live");
         self.transport.sync_cache(arena, in_off, in_len, true)?;
 
+        let t_trig = Instant::now();
         self.transport.ioctl_trigger(&AiTrigInfo {
             nonblock: 0,
             timeout_ms: if timeout_ms == 0 {
@@ -1572,8 +1672,11 @@ impl<T: NpuTransport> NpuEngine<T> {
             engine: AI_ENGINE_CNN0,
             net_id: self.net_id,
         })?;
+        let trig_us = t_trig.elapsed().as_micros();
 
+        let t_deq = Instant::now();
         let mut results = Vec::new();
+        let mut last_raw_stats: Option<(&str, i16, i16, [i16; 4])> = None;
         for t in self.model.tensors() {
             if t.is_input() {
                 continue;
@@ -1582,6 +1685,24 @@ impl<T: NpuTransport> NpuEngine<T> {
             let len = t.byte_len();
             self.transport.sync_cache(arena, off, len, false)?;
             let raw = &arena.as_slice()[off..off + len];
+            if self.diag_count < 3 && t.elem_bytes == 2 && t.is_signed() {
+                let mut lo = i16::MAX;
+                let mut hi = i16::MIN;
+                let mut first4 = [0i16; 4];
+                for (idx, &chunk) in raw.as_chunks::<2>().0.iter().enumerate() {
+                    let v = i16::from_le_bytes(chunk);
+                    if v < lo {
+                        lo = v;
+                    }
+                    if v > hi {
+                        hi = v;
+                    }
+                    if idx < 4 {
+                        first4[idx] = v;
+                    }
+                }
+                last_raw_stats = Some((t.name.as_str(), lo, hi, first4));
+            }
             let data = dequantize_tensor(raw, t);
             results.push(OutputTensorData {
                 name: t.name.clone(),
@@ -1590,6 +1711,27 @@ impl<T: NpuTransport> NpuEngine<T> {
                 w: usize::from(t.w),
                 data,
             });
+        }
+        let deq_us = t_deq.elapsed().as_micros();
+
+        if self.diag_count < 3 {
+            self.diag_count += 1;
+            if let Some((tname, lo, hi, first4)) = last_raw_stats {
+                eprintln!(
+                    "nvt-hdal: [npu] diag #{} pa={:#010x} kva={:#010x} prep={:.2}ms trig={:.2}ms deq={:.2}ms yuv={:?} {}_i16=[{}..{}] first4={:?}",
+                    self.diag_count,
+                    arena.pa,
+                    arena.kva,
+                    prep_us as f64 / 1000.0,
+                    trig_us as f64 / 1000.0,
+                    deq_us as f64 / 1000.0,
+                    y_sample,
+                    tname,
+                    lo,
+                    hi,
+                    first4,
+                );
+            }
         }
         Ok(results)
     }
@@ -1612,6 +1754,7 @@ impl<T: NpuTransport> Drop for NpuEngine<T> {
         if let Some(arena) = self.arena.take() {
             let _ = self.transport.free_arena(arena);
         }
+        trim_glibc_heap();
     }
 }
 
@@ -2235,5 +2378,23 @@ mod tests {
             align_arena_mmap_range(0x0b00_0800, 4_644_864),
             (0x0b00_0000, 0x800, 4_648_960)
         );
+    }
+
+    #[test]
+    fn nv12_to_planar_rgb_1to1_fast_path_preserves_letterbox_and_pixels() {
+        let (sw, sh, dw, dh) = (8u32, 6u32, 8u32, 10u32);
+        let y = vec![200u8; (sw * sh) as usize];
+        let uv = vec![128u8; (sw * (sh / 2)) as usize];
+        let mut rgb = vec![0u8; (3 * dw * dh) as usize];
+        let tf = nv12_to_planar_rgb_u8(&y, &uv, sw, sh, sw, sw, dw, dh, &mut rgb).unwrap();
+        assert_eq!((tf.scaled_w, tf.scaled_h, tf.pad_x, tf.pad_y), (8, 6, 0, 2));
+        let plane = (dw * dh) as usize;
+        // Top letterbox rows 0..2 and bottom rows 8..10 must be grey 114.
+        assert_eq!(rgb[0], 114);
+        assert_eq!(rgb[9 * dw as usize], 114);
+        // Active rows 2..8 must convert Y=200, U=V=128 -> R=G=B=200.
+        assert_eq!(rgb[2 * dw as usize], 200);
+        assert_eq!(rgb[plane + 2 * dw as usize], 200);
+        assert_eq!(rgb[2 * plane + 2 * dw as usize], 200);
     }
 }
