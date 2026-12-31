@@ -1203,7 +1203,30 @@ impl<'a, B: HdalBackend> VideoFrameGuard<'a, B> {
             .min(map_len_u32);
         let flush_len = flush_end_off.saturating_sub(flush_start_off);
         if flush_len > 0 {
+            // Double cache flush for ARMv7 PL310 L1/L2 ordering safety (`04` §4 `[V]`):
+            // 1st call flushes/invalidates PL310 L2; 2nd clears any Cortex-A9 L1 speculative
+            // prefetch pulled from stale L2 before CPU reads the NV12 planes.
             let _ = mapped.flush_cache_range(flush_pa, flush_len);
+            let _ = mapped.flush_cache_range(flush_pa, flush_len);
+        }
+
+        #[cfg(all(target_os = "linux", not(test)))]
+        {
+            static NV12_DIAG_COUNT: std::sync::atomic::AtomicU32 =
+                std::sync::atomic::AtomicU32::new(0);
+            let n = NV12_DIAG_COUNT.fetch_add(1, Ordering::Relaxed);
+            if n < 3 {
+                eprintln!(
+                    "nvt-hdal: [nv12] diag #{} dim={}x{} stride={}/{} y_pa={:#010x} uv_pa={:#010x}",
+                    n + 1,
+                    w,
+                    h,
+                    y_stride,
+                    uv_stride,
+                    y_pa,
+                    uv_pa
+                );
+            }
         }
 
         Ok(MappedNv12Frame {

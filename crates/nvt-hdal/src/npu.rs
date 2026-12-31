@@ -734,6 +734,11 @@ impl NpuArena {
 
 /// Low-level `/dev/nvt_ai_module0` + DMA arena transport abstraction.
 pub trait NpuTransport: Send + 'static {
+    /// Returns `true` for live kernel hardware transports (enables load-time determinism self-test).
+    fn is_hardware(&self) -> bool {
+        false
+    }
+
     fn alloc_arena(&self, size: usize) -> NpuResult<NpuArena>;
     fn free_arena(&self, arena: NpuArena) -> NpuResult<()>;
     fn sync_cache(
@@ -784,6 +789,58 @@ impl LinuxNpuTransport {
         Self {
             ai_fd: std::sync::atomic::AtomicI32::new(-1),
             mem_fd: std::sync::atomic::AtomicI32::new(-1),
+        }
+    }
+
+    fn issue_cache_sync_ioctl(fd: i32, va: usize, aligned_len: usize, dir: u32) -> NpuResult<()> {
+        #[cfg(target_pointer_width = "32")]
+        let rc = {
+            let mut rec = nvt_hdal_sys::NvtmppCacheSyncIoctl32 {
+                virt_addr: va as u32,
+                size: aligned_len as u32,
+                dir,
+                reserved: 0,
+            };
+            unsafe {
+                libc::ioctl(
+                    fd,
+                    nvt_hdal_sys::NVTMPP_IOC_VB_CACHE_SYNC as libc::Ioctl,
+                    &raw mut rec,
+                )
+            }
+        };
+        #[cfg(target_pointer_width = "64")]
+        let rc = {
+            let mut rec = nvt_hdal_sys::NvtmppCacheSyncIoctl64 {
+                virt_addr: va as u64,
+                len: aligned_len as u64,
+                dma_dir: dir,
+                pad: 0,
+            };
+            unsafe {
+                libc::ioctl(
+                    fd,
+                    nvt_hdal_sys::NVTMPP_IOC_VB_CACHE_SYNC_64 as libc::Ioctl,
+                    &raw mut rec,
+                )
+            }
+        };
+        #[cfg(not(any(target_pointer_width = "32", target_pointer_width = "64")))]
+        let rc = {
+            let _ = (fd, va, aligned_len, dir);
+            -1
+        };
+
+        if rc == 0 {
+            Ok(())
+        } else {
+            let err = std::io::Error::last_os_error()
+                .raw_os_error()
+                .unwrap_or(libc::EIO);
+            Err(NpuError::Driver {
+                op: "nvtmpp_cache_sync",
+                code: -err,
+            })
         }
     }
 
@@ -867,6 +924,10 @@ impl Drop for LinuxNpuTransport {
 }
 
 impl NpuTransport for LinuxNpuTransport {
+    fn is_hardware(&self) -> bool {
+        true
+    }
+
     fn alloc_arena(&self, size: usize) -> NpuResult<NpuArena> {
         #[cfg(not(target_pointer_width = "32"))]
         {
@@ -1060,56 +1121,27 @@ impl NpuTransport for LinuxNpuTransport {
         if aligned_len == 0 {
             return Ok(());
         }
-        // Use verified bidirectional clean+invalidate (`0` = `VOS_DMA_BIDIRECTIONAL`, matching
-        // `hd_common_mem_flush_cache` in `04` §4 `[V]`) over 64 B-aligned bounds so dirty lines
-        // are always flushed before DMA and stale lines are always evicted before CPU reads.
-        let _ = to_device;
-        let dir = nvt_hdal_sys::NVTMPP_CACHE_SYNC_BIDIR;
-        #[cfg(target_pointer_width = "32")]
-        let rc = {
-            let mut rec = nvt_hdal_sys::NvtmppCacheSyncIoctl32 {
-                virt_addr: va as u32,
-                size: aligned_len as u32,
-                dir,
-                reserved: 0,
-            };
-            unsafe {
-                libc::ioctl(
-                    fd,
-                    nvt_hdal_sys::NVTMPP_IOC_VB_CACHE_SYNC as libc::Ioctl,
-                    &raw mut rec,
-                )
-            }
-        };
-        #[cfg(target_pointer_width = "64")]
-        let rc = {
-            let mut rec = nvt_hdal_sys::NvtmppCacheSyncIoctl64 {
-                virt_addr: va as u64,
-                len: aligned_len as u64,
-                dma_dir: dir,
-                pad: 0,
-            };
-            unsafe {
-                libc::ioctl(
-                    fd,
-                    nvt_hdal_sys::NVTMPP_IOC_VB_CACHE_SYNC_64 as libc::Ioctl,
-                    &raw mut rec,
-                )
-            }
-        };
-        #[cfg(not(any(target_pointer_width = "32", target_pointer_width = "64")))]
-        let rc = -1;
-
-        if rc == 0 {
-            Ok(())
+        // ARMv7 PL310 ordering caveat in kernel `fmem_dcache_sync_op` (`04` §4, `13` §4 `[V]`):
+        // - `TO_DEVICE`: issue `NVTMPP_CACHE_SYNC_BIDIR` (`0`, clean+inv L1 then PL310 L2).
+        // - `FROM_DEVICE`: `dir = 2` invalidates L1 before PL310 L2, letting Cortex-A9
+        //   speculative prefetch pull stale L2 lines back into L1 between the two ops; call
+        //   `NVTMPP_CACHE_SYNC_FROM_DEVICE` (`2`) TWICE so the 1st call invalidates PL310 L2
+        //   and the 2nd clears any L1 speculative prefetch.
+        if to_device {
+            Self::issue_cache_sync_ioctl(fd, va, aligned_len, nvt_hdal_sys::NVTMPP_CACHE_SYNC_BIDIR)
         } else {
-            let err = std::io::Error::last_os_error()
-                .raw_os_error()
-                .unwrap_or(libc::EIO);
-            Err(NpuError::Driver {
-                op: "nvtmpp_cache_sync",
-                code: -err,
-            })
+            Self::issue_cache_sync_ioctl(
+                fd,
+                va,
+                aligned_len,
+                nvt_hdal_sys::NVTMPP_CACHE_SYNC_FROM_DEVICE,
+            )?;
+            Self::issue_cache_sync_ioctl(
+                fd,
+                va,
+                aligned_len,
+                nvt_hdal_sys::NVTMPP_CACHE_SYNC_FROM_DEVICE,
+            )
         }
     }
 
@@ -1554,7 +1586,81 @@ impl<T: NpuTransport> NpuEngine<T> {
             net_id: engine.net_id,
         })?;
 
+        if engine.transport.is_hardware() {
+            let _ = engine.run_zero_input_self_test();
+        }
+
         Ok(engine)
+    }
+
+    /// Runs 2 back-to-back synchronous CNN0 triggers on an all-zero input tensor (`T[0]`) and
+    /// compares FNV-1a 64-bit output hashes to verify hardware determinism and cache coherency.
+    pub fn run_zero_input_self_test(&mut self) -> NpuResult<bool> {
+        let in_t = self.model.input_tensor();
+        let in_off = in_t.arena_offset as usize;
+        let in_len = in_t.byte_len();
+        {
+            let arena = self.arena.as_mut().expect("arena live");
+            arena.as_mut_slice()[in_off..in_off + in_len].fill(0);
+        }
+
+        let mut pass1_all_hash = 0u64;
+        let mut deterministic = false;
+
+        for pass in 1..=2u32 {
+            let arena = self.arena.as_ref().expect("arena live");
+            self.transport.sync_cache(arena, in_off, in_len, true)?;
+
+            let t_trig = Instant::now();
+            self.transport.ioctl_trigger(&AiTrigInfo {
+                nonblock: 0,
+                timeout_ms: DEFAULT_NPU_TIMEOUT_MS,
+                isr_trig: 0,
+                engine: AI_ENGINE_CNN0,
+                net_id: self.net_id,
+            })?;
+            let trig_ms = t_trig.elapsed().as_micros() as f64 / 1000.0;
+
+            let mut all_hash = FNV1A_OFFSET_BASIS;
+            let mut last_hash = FNV1A_OFFSET_BASIS;
+            let mut summary = String::new();
+
+            for t in self.model.tensors() {
+                if t.is_input() {
+                    continue;
+                }
+                let off = t.arena_offset as usize;
+                let len = t.byte_len();
+                self.transport.sync_cache(arena, off, len, false)?;
+                let raw = &arena.as_slice()[off..off + len];
+                all_hash = fnv1a64_update(all_hash, raw);
+                if t.elem_bytes == 2 && t.is_signed() {
+                    last_hash = fnv1a64_update(FNV1A_OFFSET_BASIS, raw);
+                    if t.c != 64 {
+                        let (lo, hi, _) = summarize_i16_slice(raw);
+                        if !summary.is_empty() {
+                            summary.push(' ');
+                        }
+                        use std::fmt::Write as _;
+                        let _ = write!(summary, "{}=[{lo}..{hi}]", t.name);
+                    }
+                }
+            }
+
+            if pass == 1 {
+                pass1_all_hash = all_hash;
+                eprintln!(
+                    "nvt-hdal: [npu] self-test #1 trig={trig_ms:.2}ms {summary} p2c_fnv64={last_hash:#018x}"
+                );
+            } else {
+                deterministic = all_hash == pass1_all_hash;
+                eprintln!(
+                    "nvt-hdal: [npu] self-test #2 trig={trig_ms:.2}ms {summary} p2c_fnv64={last_hash:#018x} deterministic={deterministic}"
+                );
+            }
+        }
+
+        Ok(deterministic)
     }
 
     #[inline]
@@ -1635,8 +1741,14 @@ impl<T: NpuTransport> NpuEngine<T> {
             uv_plane.first().copied().unwrap_or(0),
             uv_plane.get(1).copied().unwrap_or(0),
         ];
-        let outputs =
-            self.trigger_and_read_outputs_with_diag(in_off, in_len, timeout_ms, prep_us, y_sample)?;
+        let outputs = self.trigger_and_read_outputs_with_diag(
+            in_off,
+            in_len,
+            timeout_ms,
+            prep_us,
+            y_sample,
+            (src_w, src_h, y_stride, uv_stride),
+        )?;
         Ok((outputs, tf))
     }
 
@@ -1646,7 +1758,7 @@ impl<T: NpuTransport> NpuEngine<T> {
         in_len: usize,
         timeout_ms: u32,
     ) -> NpuResult<Vec<OutputTensorData>> {
-        self.trigger_and_read_outputs_with_diag(in_off, in_len, timeout_ms, 0, [0; 4])
+        self.trigger_and_read_outputs_with_diag(in_off, in_len, timeout_ms, 0, [0; 4], (0, 0, 0, 0))
     }
 
     fn trigger_and_read_outputs_with_diag(
@@ -1656,6 +1768,7 @@ impl<T: NpuTransport> NpuEngine<T> {
         timeout_ms: u32,
         prep_us: u128,
         y_sample: [u8; 4],
+        src_geom: (u32, u32, u32, u32),
     ) -> NpuResult<Vec<OutputTensorData>> {
         let arena = self.arena.as_ref().expect("arena live");
         self.transport.sync_cache(arena, in_off, in_len, true)?;
@@ -1676,7 +1789,8 @@ impl<T: NpuTransport> NpuEngine<T> {
 
         let t_deq = Instant::now();
         let mut results = Vec::new();
-        let mut last_raw_stats: Option<(&str, i16, i16, [i16; 4])> = None;
+        let mut head_summary = String::new();
+        let mut last_first4: Option<(&str, [i16; 4])> = None;
         for t in self.model.tensors() {
             if t.is_input() {
                 continue;
@@ -1686,22 +1800,15 @@ impl<T: NpuTransport> NpuEngine<T> {
             self.transport.sync_cache(arena, off, len, false)?;
             let raw = &arena.as_slice()[off..off + len];
             if self.diag_count < 3 && t.elem_bytes == 2 && t.is_signed() {
-                let mut lo = i16::MAX;
-                let mut hi = i16::MIN;
-                let mut first4 = [0i16; 4];
-                for (idx, &chunk) in raw.as_chunks::<2>().0.iter().enumerate() {
-                    let v = i16::from_le_bytes(chunk);
-                    if v < lo {
-                        lo = v;
+                let (lo, hi, first4) = summarize_i16_slice(raw);
+                if t.c != 64 {
+                    if !head_summary.is_empty() {
+                        head_summary.push(' ');
                     }
-                    if v > hi {
-                        hi = v;
-                    }
-                    if idx < 4 {
-                        first4[idx] = v;
-                    }
+                    use std::fmt::Write as _;
+                    let _ = write!(head_summary, "{}=[{lo}..{hi}]", t.name);
                 }
-                last_raw_stats = Some((t.name.as_str(), lo, hi, first4));
+                last_first4 = Some((t.name.as_str(), first4));
             }
             let data = dequantize_tensor(raw, t);
             results.push(OutputTensorData {
@@ -1716,19 +1823,23 @@ impl<T: NpuTransport> NpuEngine<T> {
 
         if self.diag_count < 3 {
             self.diag_count += 1;
-            if let Some((tname, lo, hi, first4)) = last_raw_stats {
+            if let Some((tname, first4)) = last_first4 {
+                let (sw, sh, ys, uvs) = src_geom;
                 eprintln!(
-                    "nvt-hdal: [npu] diag #{} pa={:#010x} kva={:#010x} prep={:.2}ms trig={:.2}ms deq={:.2}ms yuv={:?} {}_i16=[{}..{}] first4={:?}",
+                    "nvt-hdal: [npu] diag #{} pa={:#010x} kva={:#010x} src={}x{}({}/{}) prep={:.2}ms trig={:.2}ms deq={:.2}ms yuv={:?} {} {}_first4={:?}",
                     self.diag_count,
                     arena.pa,
                     arena.kva,
+                    sw,
+                    sh,
+                    ys,
+                    uvs,
                     prep_us as f64 / 1000.0,
                     trig_us as f64 / 1000.0,
                     deq_us as f64 / 1000.0,
                     y_sample,
+                    head_summary,
                     tname,
-                    lo,
-                    hi,
                     first4,
                 );
             }
@@ -1756,6 +1867,37 @@ impl<T: NpuTransport> Drop for NpuEngine<T> {
         }
         trim_glibc_heap();
     }
+}
+
+const FNV1A_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
+const FNV1A_PRIME: u64 = 0x0100_0000_01b3;
+
+#[inline]
+fn fnv1a64_update(mut hash: u64, bytes: &[u8]) -> u64 {
+    for &b in bytes {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(FNV1A_PRIME);
+    }
+    hash
+}
+
+fn summarize_i16_slice(raw: &[u8]) -> (i16, i16, [i16; 4]) {
+    let mut lo = i16::MAX;
+    let mut hi = i16::MIN;
+    let mut first4 = [0i16; 4];
+    for (idx, &chunk) in raw.as_chunks::<2>().0.iter().enumerate() {
+        let v = i16::from_le_bytes(chunk);
+        if v < lo {
+            lo = v;
+        }
+        if v > hi {
+            hi = v;
+        }
+        if idx < 4 {
+            first4[idx] = v;
+        }
+    }
+    (lo, hi, first4)
 }
 
 fn dequantize_tensor(raw: &[u8], t: &NvtmTensor) -> Vec<f32> {
@@ -2396,5 +2538,48 @@ mod tests {
         assert_eq!(rgb[2 * dw as usize], 200);
         assert_eq!(rgb[plane + 2 * dw as usize], 200);
         assert_eq!(rgb[2 * plane + 2 * dw as usize], 200);
+    }
+
+    #[test]
+    fn zero_input_self_test_detects_deterministic_and_nondeterministic_outputs() {
+        let nvtm = build_test_nvtm(
+            8192,
+            0x40,
+            &[0x11, 0x22, 0x33, 0x44, 0, 0, 0, 0],
+            &[
+                (
+                    "images",
+                    0x200,
+                    3,
+                    4,
+                    4,
+                    1,
+                    NVTM_TENSOR_FLAG_INPUT | NVTM_TENSOR_FLAG_PLANAR_RGB_U8,
+                    1.0 / 255.0,
+                ),
+                ("p2c", 0x1000, 8, 2, 2, 2, NVTM_TENSOR_FLAG_SIGNED, 0.001),
+            ],
+            &[0x40],
+        );
+
+        let transport = MockNpuTransport::new();
+        transport.set_trigger_hook(|arena| {
+            for i in 0..32 {
+                let off = 0x1000 + i * 2;
+                arena[off..off + 2].copy_from_slice(&(-5000i16 + i as i16).to_le_bytes());
+            }
+            Ok(())
+        });
+        let mut engine = NpuEngine::from_bytes(transport.clone(), &nvtm).unwrap();
+        assert!(engine.run_zero_input_self_test().unwrap());
+
+        let counter = std::sync::Arc::new(std::sync::atomic::AtomicI16::new(0));
+        let c2 = std::sync::Arc::clone(&counter);
+        transport.set_trigger_hook(move |arena| {
+            let n = c2.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            arena[0x1000..0x1002].copy_from_slice(&n.to_le_bytes());
+            Ok(())
+        });
+        assert!(!engine.run_zero_input_self_test().unwrap());
     }
 }
